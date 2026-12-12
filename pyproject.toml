@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "router-agent-mesh"
+version = "0.1.0"
+description = "Local authenticated CLI orchestration with explicit process-lifecycle evidence"
+readme = "docs/agent_mesh/README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Router Agent Mesh contributors" }]
+keywords = ["agents", "cli", "mcp", "orchestration", "windows"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows :: Windows 10",
+  "Operating System :: Microsoft :: Windows :: Windows 11",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Topic :: System :: Distributed Computing",
+]
+dependencies = ["pydantic>=2.10,<3", "websockets>=15,<17", "jsonschema>=4.20,<5"]
+
+[project.optional-dependencies]
+codex = ["websockets>=15.0"]
+dev = ["build>=1.2", "pytest>=8", "wheel", "ruff>=0.9"]
+
+[project.scripts]
+agent-mesh = "agent_mesh.cli:main"
+agent-mesh-mcp = "agent_mesh.router_bus_mcp:main"
+agent-mesh-acp = "agent_mesh.acp_a2a_bridge:main"
+
+[tool.setuptools]
+packages = ["agent_mesh", "agent_mesh.adapters", "agent_mesh.registry", "agent_mesh.contracts", "agent_mesh.storage"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+agent_mesh = ["gui_assets/*.html", "gui_assets/*.js", "gui_assets/*.css"]
+"agent_mesh.storage" = ["*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/product"]
+addopts = "-ra"
+norecursedirs = [".git", ".worktrees", "artifacts", "build", "dist", "*.egg-info"]
+markers = ["windows_live: coordinator-owned live Windows process tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

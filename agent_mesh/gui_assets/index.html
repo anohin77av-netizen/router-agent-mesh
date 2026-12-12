@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Router Agent Mesh Inspector</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <!-- Login Panel (shown when unauthenticated) -->
+  <div id="login-panel" class="login-wrapper">
+    <div class="login-card">
+      <div class="login-header">
+        <div class="login-icon">⚡</div>
+        <h1 class="login-title">Agent Mesh Inspector</h1>
+        <p class="login-subtitle">Режим GUI-01: только чтение (Read-Only Observer)</p>
+      </div>
+
+      <div id="login-error-banner" class="banner error-banner" hidden></div>
+
+      <form id="login-form" class="login-form" novalidate>
+        <label id="operator-login-choice" hidden><input type="checkbox" id="operator-login-mode"> Войти отдельным operator-токеном (GUI-02)</label>
+        <div class="form-group">
+          <label for="observer-token-input">Токен наблюдателя (observer token):</label>
+          <input
+            type="password"
+            id="observer-token-input"
+            name="token"
+            autocomplete="off"
+            placeholder="Вставьте observer token..."
+            required
+          >
+          <span class="field-hint">Токен из observer.token (fallback к operator credentials запрещён).</span>
+        </div>
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block">Войти в панель наблюдения</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell (hidden until session verified) -->
+  <div id="app-shell" class="app-shell" hidden>
+    <!-- Operator Actions GUI-02 Warning Banner -->
+    <div id="inspector-mode-notice" class="notice-bar">
+      <span class="notice-badge">[GUI-01]</span>
+      <span class="notice-text">Режим GUI-01: только чтение (Read-Only Inspector). Операторские действия GUI-02 отключены.</span>
+    </div>
+
+    <!-- App Header -->
+    <header class="app-header">
+      <div class="header-left">
+        <span class="header-logo">⚡</span>
+        <h1 class="header-title">Agent Mesh Inspector</h1>
+        <span id="connection-badge" class="badge connection-badge" data-connection-state="connecting">[...] Подключение</span>
+        <span id="rejected-snapshots-badge" class="badge rejected-badge" data-rejected-snapshots="0">Отклонено снимков: 0</span>
+      </div>
+      <div class="header-right">
+        <span id="freshness-timestamp" class="timestamp-display">Снимок: --:--:--</span>
+        <button type="button" id="refresh-btn" class="btn btn-secondary">Обновить</button>
+        <button type="button" id="logout-btn" class="btn btn-danger">Выйти</button>
+      </div>
+    </header>
+
+    <!-- Source State Banner -->
+    <div id="source-state-banner" class="source-banner" data-source-status="connecting">
+      <div id="source-message-text" class="source-message">Инициализация соединения с хранилищем состояния...</div>
+      <div id="source-warnings-container" class="source-warnings" hidden></div>
+    </div>
+
+    <!-- Main Layout Container -->
+    <div class="main-layout">
+      <!-- Sidebar Panel: Capabilities, Profiles, Sessions, Supervisor -->
+      <aside id="sidebar-panel" class="sidebar-panel">
+        <!-- Capabilities Section -->
+        <section class="sidebar-section">
+          <h2 class="sidebar-heading">Возможности ядра (Capabilities)</h2>
+          <ul id="capabilities-list" class="capabilities-list"></ul>
+        </section>
+
+        <!-- Profiles Section -->
+        <section class="sidebar-section">
+          <h2 class="sidebar-heading">Профили агентов (Profiles)</h2>
+          <div id="profiles-list" class="profiles-list"></div>
+        </section>
+
+        <!-- Sessions Section -->
+        <section id="sessions-panel" class="sidebar-section">
+          <h2 class="sidebar-heading">Сессии агентов (Sessions)</h2>
+          <div id="sessions-unavailable-msg" class="unavailable-notice" hidden></div>
+          <div id="sessions-list" class="sessions-list"></div>
+        </section>
+
+        <!-- Supervisor Section -->
+        <section id="supervisor-panel" class="sidebar-section">
+          <h2 class="sidebar-heading">Супервизор Qwen</h2>
+          <div id="supervisor-info" class="supervisor-info"></div>
+        </section>
+      </aside>
+
+      <!-- Center Tasks Panel: Summary, Filters, Table, Pagination -->
+      <main id="tasks-panel" class="tasks-panel">
+        <!-- Summary Counts -->
+        <section class="summary-section">
+          <h2 class="section-heading">Сводка состояния задач</h2>
+          <div id="summary-counts" class="summary-grid"></div>
+        </section>
+
+        <!-- Tasks Filter Bar -->
+        <section class="filters-section">
+          <form id="filters-form" class="filters-form">
+            <div class="filter-group">
+              <label for="filter-status">Состояние:</label>
+              <select id="filter-status">
+                <option value="">Все состояния</option>
+                <option value="queued">queued (в очереди)</option>
+                <option value="running">running (выполняется)</option>
+                <option value="working">working (в работе)</option>
+                <option value="input-required">input-required (требуется ввод)</option>
+                <option value="completed">completed (завершено)</option>
+                <option value="failed">failed (с ошибкой)</option>
+                <option value="canceled">canceled (отменено)</option>
+                <option value="cancel_unconfirmed">cancel_unconfirmed</option>
+                <option value="unknown">unknown (неизвестно)</option>
+              </select>
+            </div>
+
+            <div class="filter-group">
+              <label for="filter-outcome">Результат:</label>
+              <select id="filter-outcome">
+                <option value="">Все результаты</option>
+                <option value="completed">completed (успех)</option>
+                <option value="failed">failed (ошибка)</option>
+                <option value="canceled">canceled (отменено)</option>
+                <option value="timed_out">timed_out (таймаут)</option>
+                <option value="none">none (не задан)</option>
+              </select>
+            </div>
+
+            <div class="filter-group">
+              <label for="filter-cleanup">Очистка:</label>
+              <select id="filter-cleanup">
+                <option value="">Все статусы очистки</option>
+                <option value="verified">verified (подтверждена)</option>
+                <option value="unverified">unverified (не подтверждена)</option>
+                <option value="failed">failed (ошибка очистки)</option>
+                <option value="quarantined">quarantined (карантин)</option>
+                <option value="unknown">unknown (неизвестно)</option>
+              </select>
+            </div>
+
+            <div class="filter-group">
+              <label for="filter-agent">Агент:</label>
+              <input type="text" id="filter-agent" placeholder="ID агента...">
+            </div>
+
+            <div class="filter-group filter-query-group">
+              <label for="filter-query">Поиск:</label>
+              <input type="text" id="filter-query" placeholder="Поиск по ID, агенту, контексту...">
+            </div>
+
+            <div class="filter-group">
+              <label for="filter-limit">Лимит:</label>
+              <select id="filter-limit">
+                <option value="25">25</option>
+                <option value="50">50</option>
+                <option value="100" selected>100</option>
+                <option value="250">250</option>
+                <option value="500">500</option>
+              </select>
+            </div>
+
+            <div class="filter-actions">
+              <button type="button" id="filter-apply-btn" class="btn btn-primary">Применить</button>
+              <button type="button" id="filter-reset-btn" class="btn btn-secondary">Сбросить</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Tasks Table Section -->
+        <section class="table-section">
+          <div class="table-toolbar">
+            <h2 class="section-heading">Список задач</h2>
+            <div class="pagination-controls">
+              <button type="button" id="page-prev-btn" class="btn btn-sm btn-secondary" disabled>Назад</button>
+              <span id="pagination-info" class="pagination-info">0 из 0</span>
+              <button type="button" id="page-next-btn" class="btn btn-sm btn-secondary" disabled>Вперёд</button>
+            </div>
+          </div>
+
+          <div id="tasks-empty-state" class="empty-state" hidden></div>
+
+          <div class="table-responsive">
+            <table id="tasks-table" class="tasks-table">
+              <thead>
+                <tr>
+                  <th scope="col">ID задачи</th>
+                  <th scope="col">Состояние / Результат</th>
+                  <th scope="col">Очистка процесса</th>
+                  <th scope="col">Агент / Контекст</th>
+                  <th scope="col">Бюджет</th>
+                  <th scope="col">Создана</th>
+                </tr>
+              </thead>
+              <tbody id="tasks-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      <!-- Task Detail Panel -->
+      <aside id="task-detail-panel" class="detail-panel" data-selected-task-id="">
+        <div class="detail-panel-header">
+          <h2 class="detail-panel-title">Детали выбранной задачи</h2>
+          <div id="detail-empty-placeholder" class="detail-placeholder">Выберите задачу из таблицы для просмотра подробностей</div>
+        </div>
+
+        <div id="detail-content-area" class="detail-content-area" hidden>
+          <!-- Task Header Card -->
+          <div class="detail-card">
+            <div class="detail-row">
+              <span class="detail-prop-label">ID задачи:</span>
+              <span id="detail-task-id" class="detail-prop-value mono-val">--</span>
+            </div>
+
+            <div class="detail-badges-row">
+              <span id="detail-status-badge" class="badge status-badge" data-severity="neutral">[?] Статус: --</span>
+              <span id="detail-cleanup-badge" class="badge cleanup-badge">[?] Очистка: --</span>
+            </div>
+
+            <div class="detail-props-grid">
+              <div class="detail-prop-item">
+                <span class="detail-prop-label">Состояние (state):</span>
+                <span id="detail-state" class="detail-prop-value">--</span>
+              </div>
+              <div class="detail-prop-item">
+                <span class="detail-prop-label">Результат (outcome):</span>
+                <span id="detail-outcome" class="detail-prop-value">--</span>
+              </div>
+              <div class="detail-prop-item">
+                <span class="detail-prop-label">Остановка подтверждена:</span>
+                <span id="detail-stop-confirmed" class="detail-prop-value">--</span>
+              </div>
+              <div class="detail-prop-item">
+                <span class="detail-prop-label">Запрошена отмена:</span>
+                <span id="detail-cancel-requested" class="detail-prop-value">--</span>
+              </div>
+            </div>
+
+            <div class="detail-section-block">
+              <span class="detail-prop-label">Бюджет исполнения:</span>
+              <div id="detail-budget" class="budget-display-box">--</div>
+            </div>
+
+            <div class="detail-section-block">
+              <span class="detail-prop-label">Причина ошибки (error cause):</span>
+              <div id="detail-error-cause" class="error-cause-box">--</div>
+            </div>
+
+            <div class="detail-section-block">
+              <span class="detail-prop-label">Артефакты (метаданные):</span>
+              <div id="detail-artifact-refs" class="artifacts-box">--</div>
+            </div>
+          </div>
+
+          <!-- Detail Tabs Navigation -->
+          <div class="detail-tabs-bar" role="tablist">
+            <button type="button" id="tab-btn-timeline" class="tab-btn is-active" role="tab" aria-selected="true">Журнал событий</button>
+            <button type="button" id="tab-btn-output" class="tab-btn" role="tab" aria-selected="false">Попытки и выводы</button>
+          </div>
+
+          <!-- Tab Panels -->
+          <div id="tab-panel-timeline" class="tab-panel is-active" role="tabpanel">
+            <div id="events-unavailable-msg" class="unavailable-notice" hidden></div>
+            <div class="event-filters"><label>Происхождение <select id="event-provenance-filter"><option value="">Все</option><option>agent_reported</option><option>client_executed</option><option>guardian_observed</option><option>independently_verified</option></select></label><label>Источник <input id="event-producer-filter"></label><label>Тип <input id="event-kind-filter"></label><button id="event-filter-apply" type="button">Применить</button></div>
+            <ol id="events-list" class="events-list"></ol>
+            <button type="button" id="events-load-more-btn" class="btn btn-secondary btn-block" hidden>Загрузить ещё события</button>
+          </div>
+
+          <div id="tab-panel-output" class="tab-panel" role="tabpanel" hidden>
+            <div id="attempts-container" class="attempts-container"></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <section id="core-observer-panels" class="core-observer-panels" aria-label="Источники ядра" hidden>
+    <h2>Источники ядра — только чтение</h2>
+    <nav aria-label="Панели наблюдения" id="observer-tabs"></nav>
+    <div id="observer-sections"></div>
+  </section>
+<section id="operator-panel" class="operator-panel" hidden>
+  <h2>GUI-02 — подтверждаемые команды оператора</h2>
+  <p>Только профили, разрешённые при запуске сервера. AI-инструменты действуют по политике выбранного профиля; workspace не является OS sandbox.</p>
+  <label>Профиль <select id="operator-profile"></select></label>
+  <label>Запрос <textarea id="operator-prompt" maxlength="4096"></textarea></label>
+  <label>Бюджет, с <input id="operator-budget" type="number" value="120" min="1" max="3600"></label>
+  <button class="btn btn-primary" id="operator-start" type="button">Подготовить запуск</button>
+  <button class="btn" id="operator-cancel" type="button">Подготовить отмену выбранной задачи</button>
+  <hr>
+  <label>Ожидающее разрешение <select id="operator-permission"></select></label>
+  <label>Однократное решение <select id="operator-option"></select></label>
+  <button class="btn" id="operator-permissions-refresh" type="button">Обновить разрешения</button>
+  <button class="btn" id="operator-resolve" type="button">Подготовить решение</button>
+  <pre id="operator-preview">Нет подготовленной команды</pre>
+  <button class="btn btn-primary" id="operator-confirm" type="button" disabled>Подтвердить показанную команду</button>
+  <p id="operator-result" role="status"></p>
+</section>
+<script src="/assets/app.js"></script>
+</body>
+</html>

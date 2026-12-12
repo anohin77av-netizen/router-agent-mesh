@@ -1,0 +1,9 @@
+Router Agent Mesh
+Copyright 2026 Router Agent Mesh contributors
+
+Licensed under the Apache License, Version 2.0.
+See LICENSE for the complete license text.
+
+This distribution contains the standalone agent_mesh implementation.
+Agent command-line programs and optional transports are separately installed
+software and retain their own licenses and account requirements.

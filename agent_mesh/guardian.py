@@ -1,0 +1,283 @@
+"""One attempt's model-free guardian: atomic containment and local deadline.
+
+The target process and its descendants belong to a kernel Job from creation.
+Only this guardian owns that Job while it is alive. Supervisors communicate
+through versioned atomic records and a persistent cancellation marker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+from pathlib import Path
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from agent_mesh.process_control import current_process_identity  # noqa: E402
+from agent_mesh.windows_job import WindowsJob  # noqa: E402
+
+_NONCE = re.compile(r"\A[a-zA-Z0-9_-]{8,128}\Z")
+
+
+def atomic_json(path: Path, value: dict) -> None:
+    token = secrets.token_hex(4)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}_{threading.get_ident()}_{time.monotonic_ns()}_{token}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt_idx in range(6):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt_idx == 5:
+                    raise
+                time.sleep(0.005 * (attempt_idx + 1))
+    finally:
+        if temporary.exists():
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def register_active_launch(pid: int, create_time: int, job_name: str, *, label: str) -> str | None:
+    """Record a live launch in scripts.job_registry. Any failure is non-fatal."""
+    try:
+        pid_i = int(pid)
+        create_i = int(create_time)
+        name = str(job_name)
+        if type(pid) is bool or type(create_time) is bool or pid_i <= 0 or create_i <= 0 or not name:
+            return None
+        job_registry = importlib.import_module("scripts.job_registry")
+
+        job_id = job_registry.register(
+            pid_i,
+            owner="agent_mesh",
+            label=label,
+            creation_time_ft=create_i,
+            job_name=name,
+        )
+        return str(job_id)
+    except Exception:
+        return None
+
+
+def finish_active_launch(
+    job_id: str | None,
+    *,
+    outcome: str | None,
+    exit_code: int | None,
+    still_running: bool = False,
+) -> None:
+    """Update a registry row when the launch ends. A missing module is non-fatal."""
+    if not job_id or still_running:
+        return
+    if outcome == "completed":
+        status = "completed"
+    elif outcome in {"canceled", "timed_out"}:
+        status = "killed"
+    else:
+        status = "failed"
+    try:
+        job_registry = importlib.import_module("scripts.job_registry")
+
+        job_registry.mark_terminal(
+            str(job_id),
+            status,
+            exit_code=exit_code if type(exit_code) is int else None,
+        )
+    except Exception:
+        return
+
+
+def validate_config(cfg: dict) -> tuple[list[str], float, str, str]:
+    argv = cfg.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and "\0" not in x for x in argv):
+        raise ValueError("argv must be a nonempty list of strings without NUL")
+    budget = cfg.get("execution_budget_s")
+    from agent_mesh.bus_clocks import validate_budget
+    eff = validate_budget(budget, default_s=120.0, policy_max_s=3600.0, source="guardian")
+    budget = eff.budget_s
+    nonce = cfg.get("nonce")
+    if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
+        raise ValueError("invalid attempt nonce")
+    job_name = cfg.get("job_name", "Local\\RouterAgentMesh_" + nonce)
+    if not isinstance(job_name, str) or job_name != "Local\\RouterAgentMesh_" + nonce:
+        raise ValueError("invalid owned job name")
+    return argv, float(budget), nonce, job_name
+
+
+def run_guardian(root: Path) -> int:
+    cfg = read_json(root / "spawn_argv.json")
+    if cfg is None:
+        raise ValueError("missing or invalid attempt configuration")
+    argv, budget, nonce, job_name = validate_config(cfg)
+    claim_path = root / "guardian.claim"
+    try:
+        descriptor = os.open(claim_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # An ambiguous or expired attempt is never launched a second time.
+        return 73
+    with os.fdopen(descriptor, "w", encoding="ascii") as claim:
+        claim.write(nonce)
+        claim.flush()
+        os.fsync(claim.fileno())
+    identity = current_process_identity()
+    result = {"version": 1, "nonce": nonce, "job_name": job_name, "outcome": "failed",
+              "cleanup_state": "unknown", "complete_tree": False, "cli_exit": None,
+              "reason": None, "pid": identity.pid, "create_time": identity.creation_time}
+    job = None
+    child = None
+    registry_job_id: str | None = None
+    started = time.monotonic()
+    try:
+        job = WindowsJob(job_name)
+        meta = {"version": 1, "nonce": nonce, "job_name": job_name, "pid": identity.pid,
+                "create_time": identity.creation_time, "child_pid": None, "child_create_time": None,
+                "phase": "ready", "containment": "windows_job_atomic_v1", "started_at": time.time(),
+                "monotonic_started": None, "execution_budget_s": budget}
+        atomic_json(root / "meta.json", meta)
+        if (root / "cancel.req").exists():
+            result.update(outcome="canceled", cleanup_state="verified", complete_tree=True,
+                          cli_exit=130, reason="canceled before target creation", no_launch=True)
+        else:
+            env = os.environ.copy()
+            for key in cfg.get("drop_env") or []:
+                env.pop(str(key), None)
+            env.update({str(key): str(value) for key, value in (cfg.get("env") or {}).items()})
+            stdin_path: Path | None = None
+            raw_stdin = cfg.get("stdin_file")
+            if isinstance(raw_stdin, str) and raw_stdin.strip():
+                candidate_stdin = Path(raw_stdin).resolve()
+                if not candidate_stdin.is_relative_to(root.resolve()) or not candidate_stdin.is_file():
+                    raise ValueError("stdin_file must exist inside attempt run_dir")
+                stdin_path = candidate_stdin
+            started = time.monotonic()
+            if stdin_path is not None:
+                child = job.spawn(
+                    argv,
+                    cwd=cfg.get("cwd") or None,
+                    env=env,
+                    stdout_path=root / "child_stdout.bin",
+                    stderr_path=root / "child_stderr.bin",
+                    stdin_path=stdin_path,
+                )
+            else:
+                child = job.spawn(
+                    argv,
+                    cwd=cfg.get("cwd") or None,
+                    env=env,
+                    stdout_path=root / "child_stdout.bin",
+                    stderr_path=root / "child_stderr.bin",
+                )
+            meta.update(child_pid=child.identity.pid, child_create_time=child.identity.creation_time,
+                        phase="running", monotonic_started=started)
+            atomic_json(root / "meta.json", meta)
+            registry_job_id = register_active_launch(
+                int(child.identity.pid),
+                int(child.identity.creation_time),
+                job_name,
+                label="mesh-guardian-child",
+            )
+            deadline = started + budget
+            cause = None
+            natural_code = None
+            poll_idx = 0
+            while True:
+                natural_code = child.poll()
+                if natural_code is not None:
+                    break
+                if (root / "cancel.req").exists():
+                    cause = "cancel"
+                    break
+                if time.monotonic() >= deadline:
+                    cause = "budget"
+                    break
+                poll_idx += 1
+                step = 0.005 if poll_idx <= 20 else (0.02 if poll_idx <= 50 else 0.05)
+                time.sleep(min(step, max(0.001, deadline - time.monotonic())))
+            result["stop_requested_elapsed_s"] = time.monotonic() - started
+            # Even a naturally exited CLI may have left a background child.
+            if job.active_count() > 0:
+                job.terminate(130 if cause == "cancel" else 124 if cause == "budget" else 1)
+            confirm_until = time.monotonic() + 5.0
+            while job.active_count() > 0 and time.monotonic() < confirm_until:
+                time.sleep(0.02)
+            empty = job.active_count() == 0
+            code = child.poll()
+            result.update(cli_exit=code, cleanup_state="verified" if empty else "unknown", complete_tree=empty,
+                          reason=cause, execution_elapsed_s=time.monotonic() - started)
+            if natural_code is not None or code == 0:
+                result["outcome"] = "completed" if code == 0 else "failed"
+            elif cause == "cancel":
+                result["outcome"] = "canceled"
+            elif cause == "budget":
+                result["outcome"] = "timed_out"
+            if not empty:
+                result["reason"] = "owned job is not confirmed empty; cleanup quarantined"
+    except Exception as exc:
+        result["reason"] = f"guardian {type(exc).__name__}: {exc}"
+        if job is not None:
+            try:
+                job.terminate(1)
+                confirm_until = time.monotonic() + 5.0
+                while job.active_count() > 0 and time.monotonic() < confirm_until:
+                    time.sleep(0.02)
+                empty = job.active_count() == 0
+                result.update(cleanup_state="verified" if empty else "unknown", complete_tree=empty)
+            except Exception:
+                pass
+        elif child is None:
+            # Job creation failed before the only child-creation operation.
+            result.update(cleanup_state="verified", complete_tree=True, no_launch=True)
+    finally:
+        finish_active_launch(
+            registry_job_id,
+            outcome=str(result.get("outcome") or "") or None,
+            exit_code=result.get("cli_exit") if type(result.get("cli_exit")) is int else None,
+        )
+        if child is not None:
+            child.close()
+        if job is not None:
+            job.close()
+    result["guardian_finished_at"] = time.time()
+    atomic_json(root / "result.json", result)
+    code = result["cli_exit"]
+    public_exit = (130 if result["outcome"] == "canceled" else 124 if result["outcome"] == "timed_out"
+                   else code if isinstance(code, int) else 1)
+    if not result["complete_tree"]:
+        public_exit = 1
+    exit_tmp = root / "exit_code.txt.tmp"
+    exit_tmp.write_text(str(public_exit), encoding="ascii")
+    os.replace(exit_tmp, root / "exit_code.txt")
+    return public_exit
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_dir", type=Path)
+    args = parser.parse_args(argv)
+    return run_guardian(args.run_dir.resolve())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,264 @@
+"""Stdio-to-HTTP MCP bridge for Antigravity/CLI clients connecting to Router Bus MCP (`/mcp`).
+
+Design invariants:
+- Single Execution Authority: forwards all JSON-RPC 2.0 MCP calls to the unified
+  `agent_mesh serve` daemon (`http://127.0.0.1:4940/mcp` by default).
+- MK7 secret safety: loads the bearer token dynamically in-memory at runtime via
+  `RuntimeConfig` and never persists or logs Bearer tokens in `mcp_config.json`,
+  stderr, or MCP responses.
+- MK4 leaf fail-closed: refuses to load operator credentials inside a leaf CLI
+  (`is_leaf_context()`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import sys
+import threading
+import urllib.error
+from pathlib import Path
+from typing import Any
+
+from .events import redact_secrets
+from .gemini_mcp_bridge import HttpPostFn, _KeepAliveHttpPoster
+from .router_bus_mcp import MCP_PROTOCOL_VERSION, _BOARD_INBOX_TOOLS
+from .runtime_config import RuntimeConfig, add_runtime_arguments, config_from_namespace
+
+_DEFAULT_HTTP_POSTER = _KeepAliveHttpPoster()
+_CONTROL_POSTER = _KeepAliveHttpPoster()
+
+def _default_http_post(url: str, headers: dict[str, str], body: bytes, timeout_s: float) -> tuple[int, bytes]:
+    return _DEFAULT_HTTP_POSTER(url, headers, body, timeout_s)
+
+
+class RouterBusMcpStdioBridge:
+    """Line-delimited JSON-RPC 2.0 MCP stdio bridge forwarding to `/mcp`."""
+
+    def __init__(
+        self,
+        *,
+        runtime_config: RuntimeConfig,
+        http_post: HttpPostFn | None = None,
+        call_timeout_s: float = 300.0,
+        control_timeout_s: float = 5.0,
+        board_only: bool = False,
+    ) -> None:
+        self.runtime_config = runtime_config
+        self.endpoint_url = f"{runtime_config.gateway_url.rstrip('/')}/mcp"
+        self.http_post: HttpPostFn = http_post or _default_http_post
+        self.call_timeout_s = float(call_timeout_s)
+        self.control_timeout_s = float(control_timeout_s)
+        self.board_only = bool(board_only)
+
+    def _forward_rpc(
+        self,
+        frame: dict[str, Any],
+        *,
+        timeout_s: float,
+    ) -> tuple[bool, dict[str, Any] | None, str | None]:
+        try:
+            token = self.runtime_config.read_token()
+        except Exception as exc:
+            return False, None, f"credential error: {redact_secrets(str(exc))}"
+
+        payload = json.dumps(frame, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        }
+        if self.runtime_config.hop_token:
+            headers["X-Router-Bus-Hop"] = self.runtime_config.hop_token
+
+        try:
+            poster = self.http_post
+            if poster is _default_http_post and frame.get("method") in {"ping", "initialize", "tools/list"}:
+                poster = _CONTROL_POSTER
+            status, resp_bytes = poster(self.endpoint_url, headers, payload, timeout_s)
+        except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as exc:
+            return (
+                False,
+                None,
+                (
+                    f"Agent Mesh Gateway is unreachable at {self.endpoint_url} ({redact_secrets(str(exc))}). "
+                    "Start it via Desktop shortcut 'Agent Mesh Gateway' or `python -B -m agent_mesh serve`."
+                ),
+            )
+
+        if status >= 400:
+            detail = redact_secrets(resp_bytes.decode("utf-8", errors="replace"))
+            return False, None, f"Gateway HTTP {status}: {detail}"
+        if status == 204 or not resp_bytes:
+            if frame.get("method") == "tools/list":
+                return False, None, "gateway returned no tools/list response"
+            return True, None, None
+        try:
+            parsed = json.loads(resp_bytes.decode("utf-8"))
+        except Exception as exc:
+            return False, None, f"invalid JSON from gateway: {redact_secrets(str(exc))}"
+        if not isinstance(parsed, dict):
+            return False, None, "gateway response is not a JSON object"
+        return True, redact_secrets(parsed), None
+
+    def handle_frame(self, frame: dict[str, Any]) -> dict[str, Any] | None:
+        """Forward a single JSON-RPC 2.0 frame to `/mcp` with offline control fallbacks."""
+        if not isinstance(frame, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+
+        req_id = frame.get("id")
+        method = str(frame.get("method") or "")
+        if method == "notifications/initialized":
+            return None
+
+        if self.board_only and method == "tools/call":
+            raw_params = frame.get("params")
+            tool_name = str(raw_params.get("name") or "") if isinstance(raw_params, dict) else ""
+            if tool_name not in _BOARD_INBOX_TOOLS:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"error": "Tool not permitted in board-only worker bridge"},
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+
+        timeout_s = self.call_timeout_s if method == "tools/call" else self.control_timeout_s
+        ok, resp, err_msg = self._forward_rpc(frame, timeout_s=timeout_s)
+        if ok:
+            if (
+                self.board_only
+                and method == "tools/list"
+                and isinstance(resp, dict)
+                and isinstance(resp.get("result"), dict)
+                and isinstance(resp["result"].get("tools"), list)
+            ):
+                filtered = [
+                    t
+                    for t in resp["result"]["tools"]
+                    if isinstance(t, dict) and t.get("name") in _BOARD_INBOX_TOOLS
+                ]
+                new_result = {**resp["result"], "tools": filtered}
+                if "count" in new_result:
+                    new_result["count"] = len(filtered)
+                return {**resp, "result": new_result}
+            return resp
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "router-v6-router-bus-mcp-bridge", "version": "1.0.0"},
+                },
+            }
+        if method == "tools/call":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"error": err_msg}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(err_msg or "bridge error")}}
+
+
+def serve_stdio_stream(
+    bridge: RouterBusMcpStdioBridge,
+    stdin: Any,
+    stdout: Any,
+    *,
+    max_workers: int = 8,
+) -> None:
+    """Process newline-delimited JSON-RPC frames concurrently so parallel tool calls never serialize."""
+    stdout_lock = threading.Lock()
+
+    def _emit(obj: dict[str, Any]) -> None:
+        line_out = json.dumps(obj, ensure_ascii=False) + "\n"
+        with stdout_lock:
+            stdout.write(line_out)
+            stdout.flush()
+
+    def _dispatch(frame_obj: dict[str, Any]) -> None:
+        try:
+            resp_obj = bridge.handle_frame(frame_obj)
+        except Exception as exc:
+            resp_obj = {
+                "jsonrpc": "2.0",
+                "id": frame_obj.get("id") if isinstance(frame_obj, dict) else None,
+                "error": {"code": -32000, "message": redact_secrets(str(exc))},
+            }
+        if resp_obj is not None:
+            _emit(resp_obj)
+
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix="router-bus-mcp") as pool:
+        in_flight: set[Any] = set()
+        in_flight_lock = threading.Lock()
+        for raw_line in stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError:
+                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                continue
+            method = str(frame.get("method") or "") if isinstance(frame, dict) else ""
+            if method == "initialize":
+                _dispatch(frame)
+            else:
+                fut = pool.submit(_dispatch, frame)
+                with in_flight_lock:
+                    in_flight.add(fut)
+
+                def _discard_done(done_fut: Any) -> None:
+                    with in_flight_lock:
+                        in_flight.discard(done_fut)
+
+                fut.add_done_callback(_discard_done)
+        with in_flight_lock:
+            pending = list(in_flight)
+        for fut in pending:
+            fut.result()
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description="Stdio-to-HTTP bridge for Router Bus MCP (/mcp)")
+    add_runtime_arguments(parser)
+    parser.add_argument(
+        "--board-only",
+        action="store_true",
+        help="Restrict exposed/callable tools to shared board and inbox tools only.",
+    )
+    args, _ = parser.parse_known_args(argv)
+    if getattr(args, "workspace", None) is None:
+        args.workspace = str(Path(__file__).resolve().parent.parent)
+    if getattr(args, "role", None) is None:
+        args.role = "operator"
+    cfg = config_from_namespace(args)
+    bridge = RouterBusMcpStdioBridge(runtime_config=cfg, board_only=bool(args.board_only))
+    serve_stdio_stream(bridge, sys.stdin, sys.stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

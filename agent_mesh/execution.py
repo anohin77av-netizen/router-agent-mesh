@@ -1,0 +1,308 @@
+"""Managed attempts with durable identity, no replay, and positive stop evidence."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .guardian import atomic_json, finish_active_launch, read_json, register_active_launch
+from .process_control import OwnedProcess, ProcessIdentity, ProcessState, observe_process
+from .transport_result import QwenTransportResult
+from .windows_job import inspect_named_job
+
+_NONCE = re.compile(r"\A[a-zA-Z0-9_-]{8,128}\Z")
+
+
+def _read_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b""
+
+
+class ExecutionManager:
+    """One explicit provider. Provider failure never retries a different launch."""
+
+    def __init__(self, state_dir: Path, *, workspace: Path, provider: str = "direct", supervisor=None):
+        if provider not in {"direct", "qwen"}:
+            raise ValueError("provider must be direct or qwen")
+        if provider == "qwen" and supervisor is None:
+            raise ValueError("qwen provider requires an explicit supervisor")
+        self.state_dir = Path(state_dir).resolve()
+        self.workspace = Path(workspace).resolve()
+        self.provider = provider
+        self.supervisor = supervisor
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.last_run_report: dict[str, Any] = {}
+
+    def start(self):
+        if self.supervisor is not None:
+            self.supervisor.start()
+
+    def stop(self, grace_s=1.0):
+        if self.supervisor is not None:
+            self.supervisor.stop(grace_s=grace_s)
+
+    def health_snapshot(self):
+        return {"state": "READY", "provider": self.provider, "workspace": str(self.workspace),
+                "qwen_model_used": False}
+
+    def prepare(self, task_id: str, *, nonce: str | None = None) -> dict[str, str]:
+        nonce = nonce or secrets.token_hex(16)
+        task_key = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+        root = self.state_dir / "attempts" / task_key / nonce
+        root.mkdir(parents=True, exist_ok=False)
+        return {"run_dir": str(root), "nonce": nonce, "job_name": "Local\\RouterAgentMesh_" + nonce,
+                "task_id": task_id}
+
+    def _validate_attempt(self, attempt: dict) -> Path:
+        nonce = attempt.get("nonce", "")
+        if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
+            raise ValueError("invalid attempt nonce")
+        root = Path(attempt["run_dir"]).resolve()
+        attempts_root = (self.state_dir / "attempts").resolve()
+        if not root.is_relative_to(attempts_root):
+            raise ValueError("attempt directory escapes runtime state")
+        current = root
+        while current != attempts_root and current != current.parent:
+            if current.is_symlink():
+                target = current.resolve()
+                if not target.is_relative_to(attempts_root):
+                    raise ValueError("attempt directory symlink escape detected")
+            current = current.parent
+        if root.name != nonce or attempt.get("job_name") != "Local\\RouterAgentMesh_" + nonce:
+            raise ValueError("attempt identity mismatch")
+        return root
+
+    def execute(self, argv, *, cwd, deadline_s, cancel_event=None, on_started=None,
+                extra_env=None, drop_env=None, attempt=None, stdin_bytes: bytes | None = None) -> QwenTransportResult:
+        if os.name != "nt":
+            raise RuntimeError("managed execution requires Windows 10+ atomic Job containment")
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and "\0" not in x for x in argv):
+            raise ValueError("argv must be a nonempty string list")
+        if stdin_bytes is not None and not isinstance(stdin_bytes, bytes):
+            raise ValueError("stdin_bytes must be bytes or None")
+        from .bus_clocks import validate_budget
+        eff = validate_budget(deadline_s, default_s=120.0, policy_max_s=3600.0, source="execution")
+        deadline_s = eff.budget_s
+        cwd = Path(cwd).resolve()
+        allowed_roots: list[Path] = [self.workspace]
+        for raw_root in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
+            clean = raw_root.strip()
+            if not clean:
+                continue
+            try:
+                extra = Path(clean).resolve()
+            except OSError:
+                continue
+            if extra.is_dir() and extra not in allowed_roots:
+                allowed_roots.append(extra)
+        if not cwd.is_dir() or not any(cwd.is_relative_to(root) for root in allowed_roots):
+            raise ValueError("execution cwd must be inside the configured workspace")
+        if os.name == "nt" and len(str(cwd)) >= 248:
+            # CreateProcess cannot use a cwd this long (WinError 267); fail up front with the reason.
+            raise ValueError(f"execution cwd is {len(str(cwd))} chars; Windows CreateProcess limit is 247")
+        attempt = attempt or self.prepare("standalone-" + secrets.token_hex(8))
+        root = self._validate_attempt(attempt)
+        if (root / "spawn_argv.json").exists() or (root / "guardian.claim").exists():
+            raise RuntimeError("attempt was already dispatched; reconcile instead of relaunching")
+        stdin_file: str | None = None
+        if stdin_bytes is not None:
+            stdin_path = root / "child_stdin.bin"
+            stdin_path.write_bytes(stdin_bytes)
+            stdin_file = str(stdin_path)
+        cfg = {"version": 1, **attempt, "argv": list(argv), "cwd": str(cwd),
+               "execution_budget_s": float(deadline_s), "drop_env": list(drop_env or []),
+               "env": dict(extra_env or {}), "guardian_script": str(Path(__file__).with_name("guardian.py")),
+               **({"stdin_file": stdin_file} if stdin_file is not None else {})}
+        atomic_json(root / "spawn_argv.json", cfg)
+        if cancel_event is not None and cancel_event.is_set():
+            return QwenTransportResult(130, b"", b"canceled before dispatch", {
+                "outcome": "canceled", "cleanup_state": "verified", "complete_tree": True,
+                "no_launch": True, "reason": "cancel before dispatch", **attempt})
+        launcher = [sys.executable, str(Path(__file__).with_name("qwen_detach_spawn.py")), str(root)]
+        transport_error = None
+        try:
+            if self.provider == "direct":
+                from .qwen_detach_spawn import _create_time, _launch_guardian_or_waiter
+                proc = _launch_guardian_or_waiter(root, cfg)
+                bootstrap = {
+                    "version": 1,
+                    "nonce": attempt["nonce"],
+                    "job_name": attempt["job_name"],
+                    "pid": int(proc.pid),
+                    "create_time": int(_create_time(int(proc.pid))),
+                    "started_at": time.time(),
+                    "phase": "spawned",
+                }
+                atomic_json(root / "bootstrap.json", bootstrap)
+            else:
+                launched = self.supervisor.execute(launcher, cwd=cwd, deadline_s=30,
+                                                   extra_env=dict(extra_env or {}), drop_env=list(drop_env or []))
+                if launched.exit_code != 0:
+                    transport_error = f"qwen launcher exited {launched.exit_code}"
+        except Exception as exc:
+            transport_error = f"{type(exc).__name__}: {exc}"
+        self.last_run_report = {"execution_budget_s": deadline_s, "shell_rpc_s": 30 if self.provider == "qwen" else None,
+                                "provider": self.provider, "transport_error": transport_error,
+                                "run_dir": str(root), "nonce": attempt["nonce"]}
+        return self.collect(attempt, cancel_event=cancel_event, on_started=on_started,
+                            wait_s=float(deadline_s) + 10, transport_error=transport_error,
+                            cancel_on_timeout=True)
+
+    def _bound_record(self, root: Path, name: str, attempt: dict) -> dict | None:
+        record = read_json(root / name)
+        if record is None:
+            return None
+        if record.get("nonce") != attempt["nonce"] or record.get("job_name") != attempt["job_name"] or record.get("version") != 1:
+            raise RuntimeError("stale or invalid guardian record")
+        return record
+
+    def collect(self, attempt: dict, *, cancel_event: threading.Event | None = None,
+                on_started: Callable | None = None, wait_s: float = 0,
+                transport_error: str | None = None,
+                cancel_on_timeout: bool = False) -> QwenTransportResult:
+        root = self._validate_attempt(attempt)
+        start_mono = time.monotonic()
+        end = start_mono + max(0.0, wait_s)
+        published = False
+        cancel_sent = False
+        handle = None
+        meta = None
+        result = None
+        guardian_dead = False
+        iters = 0
+        registry_job_id: str | None = None
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set() and not cancel_sent:
+                    self.request_cancel(attempt)
+                    cancel_sent = True
+                meta = self._bound_record(root, "meta.json", attempt)
+                bootstrap = None
+                if meta is None:
+                    bootstrap = self._bound_record(root, "bootstrap.json", attempt)
+                observed_record = meta or bootstrap
+                if registry_job_id is None and observed_record is not None:
+                    pid = observed_record.get("pid")
+                    create_time = observed_record.get("create_time")
+                    job_name = observed_record.get("job_name") or attempt.get("job_name")
+                    if type(pid) is int and type(create_time) is int and isinstance(job_name, str) and job_name:
+                        registry_job_id = register_active_launch(
+                            pid, create_time, job_name, label="mesh-execution",
+                        )
+                if observed_record is not None and not published:
+                    identity = ProcessIdentity(observed_record["pid"], observed_record["create_time"])
+                    if on_started is not None:
+                        try:
+                            on_started(identity.pid, identity.creation_time)
+                        except Exception as exc:
+                            # Never run an attempt the store could not record: cancel it and say why.
+                            transport_error = f"on_started failed: {type(exc).__name__}: {exc}"
+                            if not cancel_sent:
+                                self.request_cancel(attempt)
+                                cancel_sent = True
+                    published = True
+                    try:
+                        handle = OwnedProcess.open(identity, can_terminate=False)
+                    except Exception:
+                        handle = None
+                if handle is not None:
+                    guardian_dead = handle.poll() is not None
+                elif observed_record is not None:
+                    observation = observe_process(ProcessIdentity(observed_record["pid"], observed_record["create_time"]))
+                    guardian_dead = observation.state in {ProcessState.VERIFIED_EXITED, ProcessState.IDENTITY_MISMATCH}
+                result = self._bound_record(root, "result.json", attempt)
+                if result is not None and guardian_dead:
+                    break
+                if result is not None and result.get("cleanup_state") == "verified" and result.get("complete_tree") is True:
+                    # Result already committed with verified tree; allow brief poll for guardian handle exit
+                    if iters >= 5 or time.monotonic() >= end:
+                        break
+                if guardian_dead:
+                    # No Job observer handle exists before verified guardian death.
+                    job = inspect_named_job(attempt["job_name"], guardian_exited=True)
+                    empty = bool(getattr(job, "confirmed_empty", False))
+                    if empty:
+                        result = {"outcome": "failed", "cleanup_state": "verified", "complete_tree": True,
+                                  "cli_exit": None, "reason": "guardian exited without a committed outcome"}
+                        break
+                if transport_error is not None and meta is None and bootstrap is None and (time.monotonic() - start_mono) >= 1.0:
+                    break
+                if time.monotonic() >= end:
+                    break
+                iters += 1
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    break
+                if handle is not None and not guardian_dead:
+                    # Interruptible kernel wait. The slice rechecks cancel_event.
+                    step = min(0.05, remaining)
+                    try:
+                        handle.wait(timeout=step)
+                    except TimeoutError:
+                        pass
+                    except Exception:
+                        time.sleep(min(0.005, remaining))
+                else:
+                    step = 0.005 if iters <= 20 else (0.02 if iters <= 50 else 0.05)
+                    time.sleep(min(step, remaining))
+        finally:
+            if handle is not None:
+                handle.close()
+            if sys.exc_info()[0] is not None:
+                exit_code = result.get("cli_exit") if isinstance(result, dict) else None
+                finish_active_launch(
+                    registry_job_id,
+                    outcome="failed",
+                    exit_code=exit_code if type(exit_code) is int else None,
+                )
+        verified_result = (
+            result is not None
+            and result.get("cleanup_state") == "verified"
+            and result.get("complete_tree") is True
+        )
+        if result is None or (not guardian_dead and not verified_result):
+            if cancel_on_timeout:
+                self.request_cancel(attempt)
+                result = {"outcome": "failed", "cleanup_state": "unknown", "complete_tree": False,
+                          "cli_exit": None, "reason": "reconciliation deadline reached; attempt quarantined"}
+            else:
+                is_running = (meta is not None or bootstrap is not None) and not guardian_dead
+                result = {"outcome": "running" if is_running else "unknown",
+                          "cleanup_state": "in_progress" if is_running else "unknown",
+                          "complete_tree": False,
+                          "cli_exit": None,
+                          "reason": "in progress" if is_running else "observation pending"}
+        execution = {**result, **attempt, "guardian_exited": guardian_dead, "transport_error": transport_error}
+        code = result.get("cli_exit")
+        if result.get("cleanup_state") != "verified" or result.get("complete_tree") is not True:
+            code = 1
+        elif result.get("outcome") == "timed_out":
+            code = 124
+        elif result.get("outcome") == "canceled":
+            code = 130
+        elif not isinstance(code, int):
+            code = 1
+        self.last_run_report.update(execution)
+        outcome = result.get("outcome") if isinstance(result, dict) else None
+        exit_code = result.get("cli_exit") if isinstance(result, dict) else None
+        finish_active_launch(
+            registry_job_id,
+            outcome=str(outcome) if outcome is not None else None,
+            exit_code=exit_code if type(exit_code) is int else None,
+            still_running=outcome == "running",
+        )
+        return QwenTransportResult(code, _read_bytes(root / "child_stdout.bin"),
+                                   _read_bytes(root / "child_stderr.bin"), execution)
+
+    def request_cancel(self, attempt: dict) -> None:
+        root = self._validate_attempt(attempt)
+        atomic_json(root / "cancel.req", {"version": 1, "nonce": attempt["nonce"], "requested_at": time.time()})

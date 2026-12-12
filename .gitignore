@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.venv/
+artifacts/
+*.sqlite3*
+*.token
+.ruff_cache/

@@ -1,0 +1,18 @@
+{
+  "version": "1.0",
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 4940,
+    "provider": "direct"
+  },
+  "runtime": {
+    "workspace": "C:\\Work\\Projects\\app",
+    "state_dir": "C:\\Users\\User\\AppData\\Local\\agent_mesh",
+    "role": "operator"
+  },
+  "limits": {
+    "max_execution_budget_s": 620,
+    "default_deadline_s": 120,
+    "max_concurrency": 8
+  }
+}

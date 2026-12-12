@@ -1,0 +1,69 @@
+name: Router Agent Mesh CI
+
+on:
+  push:
+    branches: [ master, main, mcp, 'work/**', 'codex/**' ]
+  pull_request:
+    branches: [ master, main, mcp ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Install package and development tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+
+      - name: Run product test suite
+        run: |
+          python -m pytest -c pyproject.toml tests/product -v -ra --junitxml=artifacts/mesh_ci/pytest.xml
+
+      - name: Run linter
+        run: |
+          python -m ruff check agent_mesh tests/product scripts/build_mesh_release.py scripts/verify_mesh_install.py scripts/acceptance
+
+      - name: Build distribution packages
+        run: |
+          python scripts/build_mesh_release.py --output-dir dist/ci-proposal
+
+      - name: Install exact wheel outside repository imports
+        shell: pwsh
+        run: |
+          $meshVenv = Join-Path $env:RUNNER_TEMP 'mesh-clean-install'
+          python -m venv $meshVenv
+          $meshPython = Join-Path $meshVenv 'Scripts/python.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $meshWheels = @(Get-ChildItem dist/ci-proposal/*.whl)
+          if ($meshWheels.Count -ne 1) { throw "Expected a unique wheel" }
+          & $meshPython -I -m pip install $meshWheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $meshPython -I scripts/verify_mesh_install.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preserve test results and release proposal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesh-windows-py${{ matrix.python-version }}
+          path: |
+            artifacts/mesh_ci/pytest.xml
+            dist/ci-proposal/*
+          if-no-files-found: warn

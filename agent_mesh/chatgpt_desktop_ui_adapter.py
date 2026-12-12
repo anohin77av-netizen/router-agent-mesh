@@ -1,0 +1,1117 @@
+"""UIA adapter for the ChatGPT desktop app (WebCatalog Electron wrapper).
+
+Why UIA and not CDP
+-------------------
+The WebCatalog build ships its own Chromium and silently ignores
+'--remote-debugging-port' style switches (Electron fuse), so a DOM/CDP adapter is
+impossible without replacing the distribution. '--force-renderer-accessibility'
+*is* honoured: the page then exposes a real accessibility tree (Document 'ChatGPT',
+Edit 'Спросить ChatGPT', message texts), which is everything this adapter needs.
+Without the flag the window exposes browser chrome only (15 elements, no Document),
+so the adapter fails fast with ChatGptAccessibilityDisabledError and points at
+scripts/start_chatgpt_ui.cmd.
+
+Input
+-----
+Typing uses Win32 SendInput with KEYEVENTF_UNICODE: no clipboard involvement and no
+dependence on the active keyboard layout (Ctrl+V degrades to a literal 'ф' under a
+Russian layout, and SendKeys drops the Ctrl state).  The window is re-activated with
+AttachThreadInput because a plain SetForegroundWindow is silently refused by the
+Windows foreground lock.  Focus is verified before every input step; a stolen
+foreground raises UIUserInterruptedError - the desktop is interactive and a human
+may be using it.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wintypes
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Protocol
+
+from .events import redact_secrets
+from .gemini_desktop_ui_adapter import (
+    UIAdapterError,
+    UILeaseBusyError,
+    UITimeoutError,
+    UIUserInterruptedError,
+    assert_safe_for_ui,
+)
+
+CHATGPT_ACCESSIBILITY_FLAG = "--force-renderer-accessibility"
+CHATGPT_LAUNCHER = "scripts/start_chatgpt_ui.cmd"
+DEFAULT_CHATGPT_ARGS: tuple[str, ...] = (CHATGPT_ACCESSIBILITY_FLAG,)
+
+_POLL_S = 0.45
+_ACTIVATE_ATTEMPTS = 3
+#: Prompts at or above this length go through the clipboard instead of per-character typing.
+_PASTE_THRESHOLD = 400
+
+#: Chrome / suggestion-screen strings that are never part of a reply.
+_UI_TEXT_RE = re.compile(
+    r"^(?:"
+    r"Спросить\s+ChatGPT"
+    r"|Ask\s+anything"
+    r"|О\s+ч[её]м\s+вы\s+сегодня\s+думаете\?"
+    r"|Чем\s+вы\s+сегодня\s+думаете\?"
+    r"|What\s+can\s+I\s+help\s+with\?"
+    r"|ChatGPT\s+может\s+допускать\s+ошибки.*"
+    r"|ChatGPT\s+can\s+make\s+mistakes.*"
+    r"|Временный\s+чат"
+    r"|Temporary\s+chat"
+    r"|Работайте\s+с\s+ChatGPT"
+    r"|Над\s+чем\s+поработаем\?"
+    r"|GPT-\d+(?:\.\d+)?(?:\s+[A-Za-zА-Яа-яЁё0-9_-]+)*"
+    r"|(?:Л[её]гкое|Среднее|Высокое|Быстрое|Думает|Light|Fast|Medium|High|Pro)"
+    r"|Думает.*"
+    r"|Thinking.*"
+    r"|ChatGPT\s+(?:сказал|said):?"
+    r"|Вы\s+(?:сказали|said):?"
+    r"|Последний\s+ответ"
+    r"|Latest\s+answer"
+    r"|Ответ\s+готов"
+    r"|Answer\s+ready"
+    r"|Как\s+вам\s+разговор\?.*"
+    r"|Astra\s+создана\s+для\s+решения.*"
+    r"|Обновите\s+план\s+до\s+Pro.*"
+    r")$",
+    re.IGNORECASE,
+)
+
+_UIA_STATE_PS = r"""
+param([Parameter(Mandatory=$true)][long]$Hwnd)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+function SafeInt([double]$v) {
+  if ([double]::IsInfinity($v) -or [double]::IsNaN($v)) { return 0 }
+  if ($v -gt 2147483647) { return 2147483647 }
+  if ($v -lt -2147483648) { return -2147483648 }
+  return [int]$v
+}
+$result = [ordered]@{
+  ok = $false
+  title = ''
+  accessible = $false
+  documents = 0
+  composer = $null
+  texts = @()
+  buttons = @()
+  error = ''
+}
+try {
+  $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+  if (-not $root) {
+    $result.error = 'NO_UIA_ROOT'
+  } else {
+    $result.title = [string]$root.Current.Name
+    $docCond = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::Document)
+    $docs = $root.FindAll([System.Windows.Automation.TreeScope]::Subtree, $docCond)
+    $result.documents = [int]$docs.Count
+    if ($docs.Count -gt 0) {
+      $doc = $null
+      $all = $null
+      $bestCount = -1
+      $bestChatEditCount = -1
+      $addrBarRe = 'поисковый запрос|URL-адрес|Address and search bar|Search or enter web address'
+      foreach ($cand in $docs) {
+        try {
+          $candAll = $cand.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition)
+          $cnt = [int]$candAll.Count
+          $hasChatEdit = $false
+          foreach ($el in $candAll) {
+            try {
+              $ec = $el.Current
+              if ($ec.ControlType.ProgrammaticName -eq 'ControlType.Edit' -and -not $ec.IsOffscreen) {
+                $ename = [string]$ec.Name
+                if ($ename -notmatch $addrBarRe) {
+                  $hasChatEdit = $true
+                  break
+                }
+              }
+            } catch { }
+          }
+          if ($hasChatEdit) {
+            if ($cnt -gt $bestChatEditCount) {
+              $bestChatEditCount = $cnt
+              $doc = $cand
+              $all = $candAll
+            }
+          } elseif ($bestChatEditCount -lt 0 -and $cnt -gt $bestCount) {
+            $bestCount = $cnt
+            $doc = $cand
+            $all = $candAll
+          }
+        } catch { }
+      }
+      if (-not $doc) {
+        $doc = $docs[$docs.Count - 1]
+        $all = $doc.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+          [System.Windows.Automation.Condition]::TrueCondition)
+      }
+      $result.accessible = $true
+      $texts = New-Object System.Collections.ArrayList
+      $buttons = New-Object System.Collections.ArrayList
+      foreach ($el in $all) {
+        $c = $el.Current
+        $r = $c.BoundingRectangle
+        $ct = $c.ControlType.ProgrammaticName
+        if ($ct -eq 'ControlType.Edit') {
+          if (-not $result.composer -and -not $c.IsOffscreen -and ([string]$c.Name -notmatch $addrBarRe)) {
+            $val = ''
+            try {
+              if ($c.IsValuePatternAvailable) {
+                $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                $val = [string]$vp.Current.Value
+              }
+            } catch { }
+            $result.composer = [ordered]@{
+              name = [string]$c.Name
+              x = SafeInt $r.X; y = SafeInt $r.Y; w = SafeInt $r.Width; h = SafeInt $r.Height
+              value = $val
+            }
+          }
+        } elseif ($ct -in @('ControlType.Text', 'ControlType.ListItem', 'ControlType.Heading',
+            'ControlType.Paragraph', 'ControlType.Table', 'ControlType.DataItem', 'ControlType.HeaderItem',
+            'ControlType.Document', 'ControlType.Custom')) {
+          $value = ''
+          if ($ct -ne 'ControlType.Custom' -or $el.GetCurrentPropertyValue(
+              [System.Windows.Automation.AutomationElement]::IsGridItemPatternAvailableProperty)) {
+            $value = [string]$c.Name
+          }
+          if ([string]::IsNullOrWhiteSpace($value)) {
+            try {
+              $vp = $null
+              if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                $value = [string]$vp.Current.Value
+              }
+            } catch { }
+          }
+          if (-not [string]::IsNullOrWhiteSpace($value)) {
+            [void]$texts.Add([ordered]@{ t = $value; x = SafeInt $r.X; y = SafeInt $r.Y })
+          }
+        } elseif ($ct -in @('ControlType.Button', 'ControlType.MenuItem')) {
+          if ($c.Name) {
+            [void]$buttons.Add([ordered]@{
+              n = [string]$c.Name
+              x = SafeInt $r.X; y = SafeInt $r.Y; w = SafeInt $r.Width; h = SafeInt $r.Height
+            })
+          }
+        }
+      }
+      $result.texts = @($texts)
+      $result.buttons = @($buttons)
+      $result.ok = $true
+    }
+  }
+} catch {
+  $result.error = [string]$_.Exception.Message
+}
+$result | ConvertTo-Json -Depth 6 -Compress
+"""
+
+
+def default_chatgpt_exe() -> Path:
+    """Return the installed WebCatalog ChatGPT executable path (may not exist)."""
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local) / "Programs" / "WebCatalogApps" / "ChatGPT" / "ChatGPT.exe"
+
+
+class ChatGptAccessibilityDisabledError(UIAdapterError):
+    """The window exists but exposes no page accessibility tree."""
+
+    code = "CHATGPT_ACCESSIBILITY_DISABLED"
+
+
+class ChatGptWindowNotFoundError(UIAdapterError):
+    """No visible ChatGPT desktop window was found."""
+
+    code = "CHATGPT_WINDOW_NOT_FOUND"
+
+
+class ChatGptDriverError(UIAdapterError):
+    """The UIA bridge returned an unusable payload."""
+
+    code = "CHATGPT_DRIVER_ERROR"
+
+
+_GENERATING_RE = re.compile(
+    r"^(?:Думает|Думаю|Размышля|Генерир|Печатает|Ищет|Ищу|Thinking|Generating|Searching).*",
+    re.IGNORECASE,
+)
+_ASSISTANT_LABEL_RE = re.compile(r"^(?:ChatGPT\s+(?:сказал|said):?)$", re.IGNORECASE)
+_USER_LABEL_RE = re.compile(r"^(?:Вы\s+(?:сказали|said):?)$", re.IGNORECASE)
+_ANSWER_READY_RE = re.compile(r"(?:Ответ\s+готов|Answer\s+ready)", re.IGNORECASE)
+_STOP_GENERATING_RE = re.compile(r"(?:Остановить генерацию|Stop generating)", re.IGNORECASE)
+_PREAMBLE_RE = re.compile(
+    r"^(?:Проверю\b|Сначала проверю\b|I(?:['’]ll| will) (?:check|review)\b)",
+    re.IGNORECASE,
+)
+
+
+def _answer_ready_count(texts: list[str]) -> int:
+    return sum(bool(_ANSWER_READY_RE.fullmatch(text.strip())) for text in texts)
+
+
+def _join_fragments(parts: list[str]) -> str:
+    """Join accessibility text nodes: keep paragraphs, glue split sentences back together."""
+    out = ""
+    for part in parts:
+        if not out:
+            out = part
+        elif part[:1].islower() or part[:1] in ",.;:!?":
+            out = f"{out} {part}"
+        else:
+            out = f"{out}\n{part}"
+    return out.strip("\r\n")
+
+
+def _read_clipboard_text() -> str:
+    """Return the current clipboard text ('' when empty or unavailable)."""
+    if os.name != "nt":
+        return ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not handle:
+            return ""
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            return ""
+        try:
+            return ctypes.wstring_at(pointer)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def _write_clipboard_text(text: str) -> None:
+    """Replace the clipboard with the given text (CF_UNICODETEXT)."""
+    if os.name != "nt":
+        raise ChatGptDriverError("clipboard access requires Windows")
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    if not user32.OpenClipboard(None):
+        raise ChatGptDriverError("cannot open the clipboard")
+    try:
+        user32.EmptyClipboard()
+        handle = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+        if not handle:
+            raise ChatGptDriverError("cannot allocate clipboard memory")
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            raise ChatGptDriverError("cannot lock clipboard memory")
+        ctypes.memmove(pointer, data, len(data))
+        kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(13, handle):
+            raise ChatGptDriverError("cannot set clipboard data")
+    finally:
+        user32.CloseClipboard()
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).casefold()
+
+
+_LATEST_ANSWER_RE = re.compile(r"^(?:Последний\s+ответ|Latest\s+answer)$", re.IGNORECASE)
+_UI_MODEL_EFFORT_BADGE_RE = re.compile(
+    r"^(?:"
+    r"GPT-\d+(?:\.\d+)?(?:\s*[·•|/,-]\s*|\s+)(?:[A-Za-zА-Яа-яЁё0-9_-]+(?:\s*[·•|/,-]\s*|\s+)?){0,6}"
+    r"|(?:o[134](?:-mini|-pro|-preview)?)"
+    r"|(?:Авто|Auto|Instant|Standard|Extended)"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def extract_reply_texts(texts: list[str], prompt: str) -> str:
+    """Return the reply candidate from page texts, dropping chrome and turn labels.
+
+    The accessibility tree keeps older turns plus speaker labels ('Вы сказали:' /
+    'ChatGPT сказал:'), so the answer is everything after the last assistant label;
+    when the renderer exposes no labels the text after the prompt echo is used.
+    """
+    raw = [t for t in texts if t and t.strip()]
+    start = 0
+    target = _norm(prompt)
+    prompt_at = None
+    if target:
+        for idx, item in enumerate(raw):
+            if _norm(item) == target:
+                prompt_at = idx
+    if prompt_at is not None:
+        # The newest turn always wins: older turns still carry their own labels.
+        start = prompt_at + 1
+    else:
+        assistant_at = None
+        for idx, item in enumerate(raw):
+            if _ASSISTANT_LABEL_RE.match(item.strip()):
+                assistant_at = idx
+        if assistant_at is not None:
+            start = assistant_at + 1
+        else:
+            user_at = None
+            for idx, item in enumerate(raw):
+                if _USER_LABEL_RE.match(item.strip()):
+                    user_at = idx
+            if user_at is not None:
+                start = user_at + 1
+    tail = raw[start:]
+    latest_at = None
+    for idx, item in enumerate(tail):
+        if _LATEST_ANSWER_RE.match(item.strip()):
+            latest_at = idx
+    if latest_at is not None:
+        after_latest = [item.strip() for item in tail[latest_at + 1 :] if item.strip()]
+        if all(_UI_TEXT_RE.match(s) or _UI_MODEL_EFFORT_BADGE_RE.match(s) for s in after_latest):
+            tail = tail[:latest_at]
+    cleaned: list[str] = []
+    for text in tail:
+        if _UI_TEXT_RE.match(text.strip()):
+            continue
+        fragment = text.strip("\r\n").rstrip()
+        if fragment.startswith(" ") and not fragment.startswith(("  ", " \t")):
+            fragment = fragment[1:]
+        if not cleaned or fragment != cleaned[-1]:
+            cleaned.append(fragment)
+    return _join_fragments(cleaned)
+
+
+class ChatGptDesktopDriver(Protocol):
+    """Everything the adapter needs from the desktop; tests supply a fake."""
+
+    def find_window(self) -> int | None: ...
+
+    def is_focused(self, hwnd: int) -> bool: ...
+
+    def activate(self, hwnd: int) -> bool: ...
+
+    def click(self, x: int, y: int) -> None: ...
+
+    def type_text(self, text: str) -> None: ...
+
+    def paste_text(self, text: str) -> None: ...
+
+    def press_enter(self) -> None: ...
+
+    def clear_composer(self) -> None: ...
+
+    def attach_file(self, hwnd: int, path: str) -> bool: ...
+
+    def probe_page(self, hwnd: int) -> dict[str, Any]: ...
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        (
+            "dwExtraInfo",
+            ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong,
+        ),
+    ]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        (
+            "dwExtraInfo",
+            ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong,
+        ),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    # The union must be at least as large as MOUSEINPUT, otherwise SendInput rejects
+    # the whole struct with ERROR_INVALID_PARAMETER and every keystroke silently dies.
+    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+_INPUT_KEYBOARD = 1
+
+
+class Win32ChatGptDriver:
+    """Real driver: Win32 window/input plumbing plus a one-shot PowerShell UIA probe."""
+
+    def __init__(self, *, exe: str | Path | None = None, ps_exe: str = "powershell") -> None:
+        if os.name != "nt":
+            raise ChatGptDriverError("ChatGPT desktop adapter requires Windows")
+        self.exe = Path(exe) if exe else default_chatgpt_exe()
+        self.ps_exe = ps_exe
+        self._script_path: Path | None = None
+        self._script_lock = threading.Lock()
+
+    # ---- window discovery -------------------------------------------------
+    def find_window(self) -> int | None:
+        user32 = ctypes.windll.user32
+        exe_norm = os.path.normcase(str(self.exe))
+        candidates: list[tuple[int, int]] = []
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _visit(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if "chatgpt" not in buf.value.casefold():
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not self._pid_matches(pid.value, exe_norm):
+                return True
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            area = max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+            if area > 0:
+                candidates.append((area, int(hwnd)))
+            return True
+
+        user32.EnumWindows(enum_proc(_visit), 0)
+        if not candidates:
+            return None
+        candidates.sort(reverse=True)
+        return candidates[0][1]
+
+    @staticmethod
+    def _pid_matches(pid: int, exe_norm: str) -> bool:
+        if pid <= 0:
+            return False
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            query = kernel32.QueryFullProcessImageNameW
+            if not query(handle, 0, buf, ctypes.byref(size)):
+                return False
+            return os.path.normcase(buf.value) == exe_norm
+        finally:
+            kernel32.CloseHandle(handle)
+
+    # ---- focus ------------------------------------------------------------
+    def is_focused(self, hwnd: int) -> bool:
+        return int(ctypes.windll.user32.GetForegroundWindow() or 0) == int(hwnd)
+
+    def activate(self, hwnd: int) -> bool:
+        """Force the window to the foreground.
+
+        A background process (the mesh gateway) is refused by the Windows foreground
+        lock even through AttachThreadInput, so each attempt first taps Alt: synthetic
+        input clears the lock and makes the following SetForegroundWindow stick.
+        """
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        for _ in range(3):
+            if self.is_focused(hwnd):
+                return True
+            self._tap_alt()
+            target = ctypes.c_void_p(int(hwnd))
+            if user32.IsIconic(target):
+                user32.ShowWindow(target, 9)  # SW_RESTORE
+            user32.ShowWindow(target, 5)  # SW_SHOW
+            current_tid = int(kernel32.GetCurrentThreadId())
+            foreground = user32.GetForegroundWindow()
+            attached: list[int] = []
+            thread_ids = [
+                int(user32.GetWindowThreadProcessId(foreground, None)) if foreground else 0,
+                int(user32.GetWindowThreadProcessId(target, None)),
+            ]
+            for tid in thread_ids:
+                if tid and tid != current_tid and user32.AttachThreadInput(current_tid, tid, True):
+                    attached.append(tid)
+            try:
+                user32.BringWindowToTop(target)
+                user32.SetForegroundWindow(target)
+                user32.SwitchToThisWindow(target, True)
+                user32.SetFocus(target)
+            finally:
+                for tid in attached:
+                    user32.AttachThreadInput(current_tid, tid, False)
+            time.sleep(0.2)
+            if self.is_focused(hwnd):
+                return True
+        return False
+
+    @staticmethod
+    def _tap_alt() -> None:
+        user32 = ctypes.windll.user32
+        user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
+        time.sleep(0.02)
+        user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
+
+    # ---- input ------------------------------------------------------------
+    def click(self, x: int, y: int) -> None:
+        user32 = ctypes.windll.user32
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.05)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+        time.sleep(0.03)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+
+    def type_text(self, text: str) -> None:
+        for ch in text:
+            self._send_unicode(ord(ch), key_up=False)
+            time.sleep(0.005)
+            self._send_unicode(ord(ch), key_up=True)
+            time.sleep(0.008)
+
+    def press_enter(self) -> None:
+        self._send_vk(0x0D, key_up=False)
+        time.sleep(0.04)
+        self._send_vk(0x0D, key_up=True)
+
+    def clear_composer(self) -> None:
+        self._send_vk(0x11, key_up=False)  # Ctrl
+        time.sleep(0.04)
+        self._send_vk(0x41, key_up=False)  # A
+        time.sleep(0.04)
+        self._send_vk(0x41, key_up=True)
+        time.sleep(0.04)
+        self._send_vk(0x11, key_up=True)
+        time.sleep(0.05)
+        self._send_vk(0x08, key_up=False)  # Backspace
+        time.sleep(0.03)
+        self._send_vk(0x08, key_up=True)
+
+    def paste_text(self, text: str) -> None:
+        """Paste the whole prompt through the clipboard (fast path for long text)."""
+        try:
+            previous = _read_clipboard_text()
+        except ChatGptDriverError:
+            previous = ""
+        try:
+            _write_clipboard_text(text)
+        except ChatGptDriverError:
+            self.type_text(text)  # clipboard unavailable: degrade to typing
+            return
+        try:
+            self._send_vk(0x11, key_up=False)  # Ctrl
+            self._send_vk(0x56, key_up=False)  # V
+            time.sleep(0.05)
+            self._send_vk(0x56, key_up=True)
+            time.sleep(0.05)
+            self._send_vk(0x11, key_up=True)
+            time.sleep(0.4)
+        finally:
+            time.sleep(0.2)
+            try:
+                _write_clipboard_text(previous)
+            except ChatGptDriverError:
+                pass
+
+    @staticmethod
+    def _send_vk(vk: int, *, key_up: bool) -> None:
+        user32 = ctypes.windll.user32
+        inp = _INPUT()
+        inp.type = _INPUT_KEYBOARD
+        inp.u.ki = _KEYBDINPUT(vk, 0, 2 if key_up else 0, 0, 0)
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+    @staticmethod
+    def _send_unicode(code_point: int, *, key_up: bool) -> None:
+        user32 = ctypes.windll.user32
+        inp = _INPUT()
+        inp.type = _INPUT_KEYBOARD
+        inp.u.ki = _KEYBDINPUT(0, code_point, 4 | (2 if key_up else 0), 0, 0)
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+    # ---- attachments ------------------------------------------------------
+    def attach_file(self, hwnd: int, path: str | Path) -> bool:
+        """Attach one local file through the page's "+" menu and the native file dialog."""
+        file_path = Path(path)
+        if not file_path.is_file():
+            raise UIAdapterError(f"CHATGPT_ATTACHMENT_NOT_FOUND: {file_path}")
+        state = self.probe_page(hwnd)
+        plus = self._find_button(state, ("добавить файлы и другое", "add files and more"))
+        if plus is None:
+            raise ChatGptDriverError("CHATGPT_ATTACH_BUTTON_NOT_FOUND")
+        self.click(plus["x"] + plus["w"] // 2, plus["y"] + plus["h"] // 2)
+        time.sleep(0.8)
+        state = self.probe_page(hwnd)
+        item = self._find_button(
+            state,
+            (
+                "добавить фото и файлы",
+                "add photos and files",
+                "загрузить с компьютера",
+                "upload from computer",
+            ),
+        )
+        if item is None:
+            raise ChatGptDriverError("CHATGPT_UPLOAD_MENU_ITEM_NOT_FOUND")
+        self.click(item["x"] + item["w"] // 2, item["y"] + item["h"] // 2)
+        dialog = self._wait_file_dialog(timeout_s=6.0)
+        if not dialog:
+            raise ChatGptDriverError("CHATGPT_FILE_DIALOG_NOT_FOUND")
+        ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(dialog))
+        time.sleep(0.4)
+        self._send_vk(0x11, key_up=False)  # Ctrl
+        self._send_vk(0x41, key_up=False)  # A
+        time.sleep(0.03)
+        self._send_vk(0x41, key_up=True)
+        time.sleep(0.03)
+        self._send_vk(0x11, key_up=True)
+        time.sleep(0.1)
+        self.type_text(str(file_path))
+        time.sleep(0.3)
+        self.press_enter()
+        time.sleep(2.0)
+        return self._attachment_visible(hwnd, file_path.name)
+
+    @staticmethod
+    def _find_button(state: dict[str, Any], prefixes: tuple[str, ...]) -> dict[str, Any] | None:
+        for button in state.get("buttons") or []:
+            name = str(button.get("n") or "").strip().casefold()
+            if any(name.startswith(prefix) for prefix in prefixes):
+                return button
+        return None
+
+    @staticmethod
+    def _wait_file_dialog(*, timeout_s: float) -> int:
+        user32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        titles = ("открытие", "open")
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            found: list[int] = []
+
+            def _visit(hwnd: int, _lparam: int) -> bool:
+                cls = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, cls, 64)
+                if cls.value != "#32770" or not user32.IsWindowVisible(hwnd):
+                    return True
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, 256)
+                if buf.value.strip().casefold() in titles:
+                    found.append(int(hwnd))
+                return True
+
+            user32.EnumWindows(enum_proc(_visit), 0)
+            if found:
+                return found[-1]
+            time.sleep(0.3)
+        return 0
+
+    def _attachment_visible(self, hwnd: int, file_name: str) -> bool:
+        try:
+            state = self.probe_page(hwnd)
+        except UIAdapterError:
+            return False
+        needle = file_name.casefold()
+        texts = [str(t.get("t") or "").casefold() for t in state.get("texts") or []]
+        buttons = [str(b.get("n") or "").casefold() for b in state.get("buttons") or []]
+        composer = str((state.get("composer") or {}).get("value") or "").casefold()
+        return any(needle in t for t in texts + buttons) or needle in composer
+
+    # ---- UIA probe --------------------------------------------------------
+    def probe_page(self, hwnd: int) -> dict[str, Any]:
+        script = self._ensure_script()
+        try:
+            completed = subprocess.run(
+                [
+                    self.ps_exe,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script),
+                    "-Hwnd",
+                    str(int(hwnd)),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=25,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ChatGptDriverError(f"UIA probe failed to run: {exc}") from exc
+        raw = (completed.stdout or "").strip()
+        if completed.returncode != 0:
+            stderr = (completed.stderr or "").strip()[:200]
+            raise ChatGptDriverError(
+                f"UIA probe exited with code {completed.returncode} (stderr: {stderr})"
+            )
+        if not raw:
+            stderr = (completed.stderr or "").strip()[:200]
+            raise ChatGptDriverError(f"UIA probe returned no output (stderr: {stderr})")
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise ChatGptDriverError(f"UIA probe returned invalid JSON: {raw[:200]}") from exc
+        if not isinstance(payload, dict):
+            raise ChatGptDriverError("UIA probe returned a non-object payload")
+        return payload
+
+    def _ensure_script(self) -> Path:
+        with self._script_lock:
+            if self._script_path and self._script_path.exists():
+                return self._script_path
+            fd, name = tempfile.mkstemp(prefix="chatgpt_uia_", suffix=".ps1")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8-sig") as handle:
+                    handle.write(_UIA_STATE_PS)
+            except Exception:
+                os.unlink(name)
+                raise
+            self._script_path = Path(name)
+            return self._script_path
+
+
+class ChatGptDesktopUIAdapter:
+    """Submit a prompt to the ChatGPT desktop window and return the stabilized reply."""
+
+    def __init__(
+        self,
+        *,
+        driver: ChatGptDesktopDriver | None = None,
+        reply_timeout_s: float = 90.0,
+        stable_ms: int = 1500,
+    ) -> None:
+        self._driver = driver or Win32ChatGptDriver()
+        self.default_reply_timeout_s = float(reply_timeout_s)
+        self.default_stable_ms = int(stable_ms)
+        self._busy = threading.Lock()
+
+    # ---- public API -------------------------------------------------------
+    def ask_desktop_chat(
+        self,
+        *,
+        workspace_id: str,
+        prompt: str,
+        new_chat: bool = False,
+        reply_timeout_s: float | None = None,
+        stable_ms: int | None = None,
+        attachments: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise UIAdapterError("prompt must be a non-empty string")
+        assert_safe_for_ui(prompt)
+        timeout_s = float(self.default_reply_timeout_s if reply_timeout_s is None else reply_timeout_s)
+        stable = int(self.default_stable_ms if stable_ms is None else stable_ms)
+        if not self._busy.acquire(blocking=False):
+            raise UILeaseBusyError("ChatGPT desktop UI roundtrip is already in progress")
+        try:
+            hwnd = self._require_window()
+            state = self._state(hwnd)
+            self._require_accessibility(state)
+            previous_texts = self._texts(state)
+            previous = extract_reply_texts(previous_texts, "")
+            attached = self._attach_all(hwnd, attachments)
+            self._submit(hwnd, prompt, keep_composer=bool(attached))
+            reply = self._await_reply(
+                hwnd,
+                prompt,
+                previous,
+                ready_before=_answer_ready_count(previous_texts),
+                timeout_s=timeout_s,
+                stable_ms=stable,
+            )
+            result: dict[str, Any] = {
+                "ok": True,
+                "app": "chatgpt",
+                "surface": "desktop-ui",
+                "workspace_id": workspace_id,
+                "hwnd": int(hwnd),
+                "window_title": str(state.get("title") or ""),
+                "reply": reply,
+            }
+            if new_chat:
+                result["new_chat"] = "ignored"
+            if attached:
+                result["attachments"] = attached
+            return redact_secrets(result)
+        finally:
+            self._busy.release()
+
+    def read_desktop_chat(self, *, workspace_id: str) -> dict[str, Any]:
+        if not self._busy.acquire(blocking=False):
+            raise UILeaseBusyError("ChatGPT desktop UI roundtrip is already in progress")
+        try:
+            hwnd = self._require_window()
+            state = self._state(hwnd)
+            self._require_accessibility(state)
+            texts = self._texts(state)
+            composer = state.get("composer") or {}
+            return redact_secrets(
+                {
+                    "ok": True,
+                    "app": "chatgpt",
+                    "surface": "desktop-ui",
+                    "workspace_id": workspace_id,
+                    "hwnd": int(hwnd),
+                    "window_title": str(state.get("title") or ""),
+                    "reply": extract_reply_texts(texts, ""),
+                    "composer_text": str(composer.get("value") or ""),
+                    "transcript": texts,
+                }
+            )
+        finally:
+            self._busy.release()
+
+    # ---- internals --------------------------------------------------------
+    def _require_window(self) -> int:
+        hwnd = self._driver.find_window()
+        if not hwnd:
+            raise ChatGptWindowNotFoundError(
+                "CHATGPT_WINDOW_NOT_FOUND: no visible ChatGPT desktop window. "
+                f"Launch it via {CHATGPT_LAUNCHER}."
+            )
+        return int(hwnd)
+
+    def _state(self, hwnd: int) -> dict[str, Any]:
+        state = self._driver.probe_page(hwnd)
+        if not isinstance(state, dict):
+            raise ChatGptDriverError("UIA probe returned a non-object payload")
+        if state.get("error") and not state.get("accessible"):
+            raise ChatGptDriverError(f"UIA probe error: {state.get('error')}")
+        return state
+
+    @staticmethod
+    def _require_accessibility(state: dict[str, Any]) -> None:
+        if not state.get("accessible"):
+            raise ChatGptAccessibilityDisabledError(
+                "CHATGPT_ACCESSIBILITY_DISABLED: the window exposes no page accessibility "
+                f"tree. Relaunch the app with {CHATGPT_ACCESSIBILITY_FLAG} via {CHATGPT_LAUNCHER}."
+            )
+
+    @staticmethod
+    def _texts(state: dict[str, Any]) -> list[str]:
+        raw = state.get("texts") or []
+        out: list[str] = []
+        for item in raw:
+            value = item.get("t") if isinstance(item, dict) else item
+            if isinstance(value, str) and value.strip() and (not out or value != out[-1]):
+                out.append(value)
+        return out
+
+    def _attach_all(self, hwnd: int, attachments: list[str] | None) -> list[str]:
+        names: list[str] = []
+        for raw in attachments or []:
+            if not isinstance(raw, str) or not raw.strip():
+                raise UIAdapterError("attachment paths must be non-empty strings")
+            self._ensure_focus(hwnd, action="attach")
+            if not self._driver.attach_file(hwnd, raw):
+                raise ChatGptDriverError(f"CHATGPT_ATTACHMENT_NOT_VISIBLE: {raw}")
+            names.append(Path(raw).name)
+        return names
+
+    def _submit(self, hwnd: int, prompt: str, *, keep_composer: bool = False) -> None:
+        state = self._state(hwnd)
+        composer = state.get("composer") or {}
+        if not composer or int(composer.get("w") or 0) <= 0:
+            raise ChatGptDriverError("CHATGPT_COMPOSER_NOT_FOUND: the page exposes no prompt field")
+        cx = int(composer["x"]) + int(composer["w"]) // 2
+        cy = int(composer["y"]) + int(composer["h"]) // 2
+        self._ensure_focus(hwnd, action="submit")
+        self._driver.click(cx, cy)
+        time.sleep(0.25)
+        self._ensure_focus(hwnd, action="type")
+        if not keep_composer:
+            # Attachments live in the composer: clearing would delete the chips.
+            self._driver.clear_composer()
+            time.sleep(0.15)
+        if len(prompt) >= _PASTE_THRESHOLD:
+            self._driver.paste_text(prompt)
+            time.sleep(0.3)
+            if not self._composer_contains(hwnd, prompt):
+                if keep_composer:
+                    # Clearing here would delete the attached chips: fail loudly instead.
+                    raise ChatGptDriverError(
+                        "CHATGPT_PASTE_FAILED: long prompt did not land while attachments are attached"
+                    )
+                # Paste did not land: fall back to per-character typing once.
+                self._driver.clear_composer()
+                time.sleep(0.15)
+                self._driver.type_text(prompt)
+        else:
+            self._driver.type_text(prompt)
+        time.sleep(0.25)
+        self._ensure_focus(hwnd, action="send")
+        self._driver.press_enter()
+        time.sleep(0.4)
+        if self._composer_still_holds(hwnd, prompt):
+            # Enter is occasionally swallowed when the page takes focus back; a second
+            # Enter after re-activation is the deterministic fallback.
+            self._ensure_focus(hwnd, action="send-fallback")
+            self._driver.press_enter()
+
+    def _composer_text(self, hwnd: int) -> str:
+        try:
+            state = self._state(hwnd)
+        except UIAdapterError:
+            return ""
+        return str((state.get("composer") or {}).get("value") or "")
+
+    def _composer_contains(self, hwnd: int, text: str) -> bool:
+        value = self._composer_text(hwnd)
+        return bool(value.strip()) and _norm(value) == _norm(text)
+
+    def _composer_still_holds(self, hwnd: int, prompt: str) -> bool:
+        return self._composer_contains(hwnd, prompt)
+
+    def _ensure_focus(self, hwnd: int, *, action: str) -> None:
+        for _ in range(_ACTIVATE_ATTEMPTS):
+            if self._driver.activate(hwnd) and self._driver.is_focused(hwnd):
+                return
+            time.sleep(0.25)
+        raise UIUserInterruptedError(
+            f"USER_INPUT_INTERRUPTED: could not keep ChatGPT ({hwnd}) in the foreground before {action}"
+        )
+
+    def _await_reply(
+        self,
+        hwnd: int,
+        prompt: str,
+        previous: str,
+        *,
+        ready_before: int = 0,
+        timeout_s: float,
+        stable_ms: int,
+    ) -> str:
+        deadline = time.monotonic() + max(1.0, timeout_s)
+        stable_s = max(0.05, stable_ms / 1000.0)
+        last_seen = ""
+        last_change = time.monotonic()
+        saw_ready_drop = False
+        last_ready_count = ready_before
+        preamble_since: float | None = None
+        preamble_grace = min(timeout_s / 3.0, max(stable_s * 3.0, 6.0))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(_POLL_S, remaining))
+            # Reading the accessibility tree needs no foreground; only input does.
+            state = self._state(hwnd)
+            raw_texts = self._texts(state)
+            ready_count = _answer_ready_count(raw_texts)
+            saw_ready_drop = saw_ready_drop or ready_count < ready_before
+            now = time.monotonic()
+            if ready_count != last_ready_count:
+                last_ready_count = ready_count
+                last_change = now
+            if any(
+                _GENERATING_RE.match(t.strip()) or _STOP_GENERATING_RE.fullmatch(t.strip())
+                for t in raw_texts
+            ) or any(
+                _STOP_GENERATING_RE.fullmatch(str(button.get("n") or "").strip())
+                for button in state.get("buttons") or []
+            ):
+                last_change = now
+                continue
+            candidate = extract_reply_texts(raw_texts, prompt)
+            if not candidate or candidate == previous:
+                last_seen = ""
+                last_change = now
+                preamble_since = None
+                continue
+            fresh_ready = ready_count > ready_before or (saw_ready_drop and ready_count == ready_before)
+            if _PREAMBLE_RE.match(candidate.lstrip()):
+                if preamble_since is None:
+                    preamble_since = now
+            else:
+                preamble_since = None
+            waiting_for_preamble = (
+                preamble_since is not None and not fresh_ready and now - preamble_since < preamble_grace
+            )
+            if candidate != last_seen or ready_count < ready_before or waiting_for_preamble:
+                last_seen = candidate
+                last_change = now
+            elif now - last_change >= stable_s:
+                return last_seen
+        if last_seen:
+            raise UITimeoutError(
+                f"UI_REPLY_TIMEOUT: ChatGPT reply did not stabilize within {timeout_s}s"
+            )
+        raise UITimeoutError(f"UI_REPLY_TIMEOUT: ChatGPT produced no reply within {timeout_s}s")
+
+
+def probe_chatgpt_ui(driver: ChatGptDesktopDriver | None = None) -> dict[str, Any]:
+    """Return a compact health report for the ChatGPT desktop surface."""
+    drv = driver or Win32ChatGptDriver()
+    hwnd = drv.find_window()
+    if not hwnd:
+        return {
+            "ok": False,
+            "error_code": ChatGptWindowNotFoundError.code,
+            "hint": f"launch via {CHATGPT_LAUNCHER}",
+        }
+    try:
+        state = drv.probe_page(int(hwnd))
+    except UIAdapterError as exc:
+        return {"ok": False, "hwnd": int(hwnd), "error_code": exc.code, "reason": str(exc)}
+    if not state.get("accessible"):
+        return {
+            "ok": False,
+            "hwnd": int(hwnd),
+            "error_code": ChatGptAccessibilityDisabledError.code,
+            "hint": f"restart with {CHATGPT_ACCESSIBILITY_FLAG} via {CHATGPT_LAUNCHER}",
+        }
+    return {
+        "ok": True,
+        "hwnd": int(hwnd),
+        "title": str(state.get("title") or ""),
+        "documents": int(state.get("documents") or 0),
+        "composer": bool(state.get("composer")),
+        "texts": len(state.get("texts") or []),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Probe the ChatGPT desktop UIA surface")
+    parser.add_argument("--probe", action="store_true", help="print a JSON health report")
+    parser.parse_args(argv)
+    report = probe_chatgpt_ui()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get("ok") else 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
