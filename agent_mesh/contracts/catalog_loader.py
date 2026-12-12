@@ -8,16 +8,42 @@ Default schema:   schemas/capability_record_1.0.0.json
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 from .capability_catalog import CapabilityCatalog
 
-DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
+BUNDLED_SCHEMA_PATH = (Path(__file__).resolve().parent / "capability_record_1.0.0.json").resolve()
+
+
+def _detect_default_repo_root() -> Path:
+    env_root = os.environ.get("ROUTER_MESH_REPO_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    pkg_parent = Path(__file__).resolve().parents[2]
+    if (pkg_parent / "config" / "wp1_capability_catalog.json").is_file():
+        return pkg_parent
+    try:
+        spec = importlib.util.find_spec("router_mesh_extensions")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        ext_root = Path(spec.origin).resolve().parents[1]
+        if (ext_root / "config" / "wp1_capability_catalog.json").is_file():
+            return ext_root
+    cwd = Path.cwd().resolve()
+    if (cwd / "config" / "wp1_capability_catalog.json").is_file():
+        return cwd
+    return pkg_parent
+
+
+DEFAULT_REPO_ROOT = _detect_default_repo_root()
 DEFAULT_CATALOG_PATH = DEFAULT_REPO_ROOT / "config" / "wp1_capability_catalog.json"
-DEFAULT_SCHEMA_PATH = DEFAULT_REPO_ROOT / "schemas" / "capability_record_1.0.0.json"
+DEFAULT_SCHEMA_PATH = BUNDLED_SCHEMA_PATH
 
 _TOP_LEVEL_KEYS = frozenset({"catalog_version", "records"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -101,7 +127,10 @@ def load_capability_catalog(
     if repo_root is not None:
         root_path = Path(repo_root)
         cat_file = _assert_inside_repo(cat_file, root_path, label="catalog_path")
-        sch_file = _assert_inside_repo(sch_file, root_path, label="schema_path")
+        if sch_file.expanduser().resolve() == BUNDLED_SCHEMA_PATH:
+            sch_file = BUNDLED_SCHEMA_PATH
+        else:
+            sch_file = _assert_inside_repo(sch_file, root_path, label="schema_path")
     else:
         cat_file = cat_file.expanduser().resolve()
         sch_file = sch_file.expanduser().resolve()

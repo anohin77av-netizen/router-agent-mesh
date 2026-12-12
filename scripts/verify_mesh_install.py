@@ -154,7 +154,10 @@ def main():
             )
             if not ack["acknowledged"] or ack["delivery_id"] != delivery["delivery_id"]:
                 raise RuntimeError("Inbox acknowledgement missing")
+            from agent_mesh.contracts.catalog_loader import BUNDLED_SCHEMA_PATH, DEFAULT_SCHEMA_PATH
             from agent_mesh.storage import SQLiteV7AuthorityClient
+            if not BUNDLED_SCHEMA_PATH.is_file() or not DEFAULT_SCHEMA_PATH.is_file():
+                raise RuntimeError(f"Bundled schema missing: {BUNDLED_SCHEMA_PATH}")
 
             ledger_state = base / "ledger_state"
             authority_client = SQLiteV7AuthorityClient(
@@ -182,6 +185,7 @@ def main():
                         stop_confirmed=outcome["stop_confirmed"],
                         board=True,
                         inbox_ack=True,
+                        bundled_schema=BUNDLED_SCHEMA_PATH.name,
                         ledger_migrations=applied_migrations,
                     )
                 )

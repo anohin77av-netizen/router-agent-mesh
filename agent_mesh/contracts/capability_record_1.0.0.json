@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://router-v6.local/schemas/capability-record/1.0.0.json",
+  "title": "CapabilityRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name_mapping",
+    "schema_version",
+    "capability_owner",
+    "description",
+    "backend",
+    "principal_scope",
+    "effect",
+    "resource_class",
+    "session_modes",
+    "limits",
+    "fallback",
+    "evidence_profile",
+    "parity_v6_v7",
+    "input_schema",
+    "output_schema"
+  ],
+  "properties": {
+    "name_mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["canonical_id"],
+      "properties": {
+        "canonical_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*){2,4}$"
+        },
+        "v6_mcp_name": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "v6_a2a_skill_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "v7_capability_name": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "aliases": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "deprecated_aliases": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+      }
+    },
+    "schema_version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "schema_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "capability_owner": { "type": "string", "minLength": 2, "maxLength": 64 },
+    "description": { "type": "string", "minLength": 5, "maxLength": 512 },
+    "module": {
+      "type": "string",
+      "enum": [
+        "code_read",
+        "code_verify",
+        "code_edit",
+        "cad_kompas",
+        "data_sql_web",
+        "ops_desktop"
+      ],
+      "default": "code_read"
+    },
+    "exposure": {
+      "type": "string",
+      "enum": ["eager", "on_demand", "pipeline_only", "operator_only"],
+      "default": "eager"
+    },
+    "max_inline_bytes": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 1048576,
+      "default": 8192
+    },
+    "backend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "endpoint_ref"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "local_index",
+            "http_mcp_stateless",
+            "win32_named_pipe",
+            "headless_cli",
+            "acp_session",
+            "gpu_worker",
+            "gdrive_inbox",
+            "v7_rpc",
+            "disabled_stub"
+          ]
+        },
+        "endpoint_ref": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "plane": { "type": ["string", "null"], "maxLength": 64 },
+        "stateless": { "type": "boolean" },
+        "availability_status": {
+          "type": "string",
+          "enum": ["projected", "unverified_current_session", "verified_live"]
+        }
+      }
+    },
+    "principal_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowed_roles"],
+      "properties": {
+        "allowed_roles": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "required_scopes": { "type": "array", "items": { "type": "string" } },
+        "leaf_allowed": { "type": "boolean" },
+        "requires_permit": { "type": "boolean" },
+        "two_step_required": { "type": "boolean" },
+        "workspace_scoped": { "type": "boolean" }
+      }
+    },
+    "effect": {
+      "type": "string",
+      "enum": [
+        "read_only",
+        "staged_preview",
+        "write_two_step",
+        "quarantine_artifact",
+        "control_cancel",
+        "disabled"
+      ]
+    },
+    "resource_class": {
+      "type": "string",
+      "enum": [
+        "cpu_light",
+        "io_workspace",
+        "cli_slot",
+        "kompas_single_instance",
+        "gpu_compute",
+        "ui_desktop_lease",
+        "gdrive_sync"
+      ]
+    },
+    "session_modes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["supported", "default"],
+      "properties": {
+        "supported": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["stateless_rpc", "native_acp", "acp_emulated", "addressed_queue", "file_inbox"]
+          }
+        },
+        "default": {
+          "type": "string",
+          "enum": ["stateless_rpc", "native_acp", "acp_emulated", "addressed_queue", "file_inbox"]
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default_timeout_s", "max_timeout_s", "max_payload_bytes", "max_concurrency"],
+      "properties": {
+        "default_timeout_s": { "type": "number", "exclusiveMinimum": 0, "maximum": 3600 },
+        "max_timeout_s": { "type": "number", "exclusiveMinimum": 0, "maximum": 3600 },
+        "max_payload_bytes": { "type": "integer", "minimum": 1024, "maximum": 104857600 },
+        "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "queue_wait_s": { "type": "number", "minimum": 0, "maximum": 600 },
+        "single_instance_lock_id": { "type": ["string", "null"], "maxLength": 128 },
+        "vram_limit_mb": { "type": ["integer", "null"], "minimum": 256, "maximum": 65536 },
+        "calibration_status": { "type": "string", "enum": ["target", "hypothesis", "measured"] }
+      }
+    },
+    "fallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy"],
+      "properties": {
+        "policy": {
+          "type": "string",
+          "enum": ["none_fail_closed", "cpu_fallback", "plane_a_fallback", "manual_quarantine"]
+        },
+        "target_capability_id": { "type": ["string", "null"] },
+        "allowed_reasons": { "type": "array", "items": { "type": "string" } },
+        "require_explicit_flag": { "type": "boolean" },
+        "record_in_receipt": { "type": "boolean" }
+      }
+    },
+    "evidence_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile_id", "required_fields"],
+      "properties": {
+        "profile_id": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "required_fields": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "require_cleanup_proof": { "type": "boolean" },
+        "require_independent_verifier": { "type": "boolean" },
+        "require_gpu_profile": { "type": "boolean" },
+        "require_manifest_sha256": { "type": "boolean" },
+        "redact_mk7": { "type": "boolean" }
+      }
+    },
+    "parity_v6_v7": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["native_parity", "proxy_passthrough", "alias_or_stub", "unsupported_fail_closed"]
+        },
+        "v7_route": { "type": ["string", "null"], "maxLength": 128 },
+        "error_code_if_unsupported": { "type": ["string", "null"], "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "input_schema": { "type": "object" },
+    "output_schema": { "type": "object" }
+  }
+}

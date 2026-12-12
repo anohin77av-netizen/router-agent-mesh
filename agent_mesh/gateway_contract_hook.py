@@ -57,6 +57,7 @@ from .contracts.capability_catalog import (
     SessionModeSpec,
 )
 from .contracts.catalog_loader import (
+    BUNDLED_SCHEMA_PATH,
     DEFAULT_CATALOG_PATH,
     DEFAULT_REPO_ROOT,
     DEFAULT_SCHEMA_PATH,
@@ -194,6 +195,8 @@ def _resolve_trusted_file(
         resolved = target_path.expanduser().resolve(strict=True)
     except OSError as exc:
         raise CatalogLoadError(f"{label} file not found: {target_path}") from exc
+    if label == "schema_path" and resolved == BUNDLED_SCHEMA_PATH:
+        return BUNDLED_SCHEMA_PATH
     repo_res = repo_root.expanduser().resolve()
     default_res = DEFAULT_REPO_ROOT.expanduser().resolve()
     if resolved.is_relative_to(repo_res):
@@ -949,10 +952,13 @@ class GatewayContractHook:
             eff_sch_path = candidate_schema if candidate_schema.is_file() else DEFAULT_SCHEMA_PATH
         else:
             eff_sch_path = DEFAULT_SCHEMA_PATH
+        sch_resolved = eff_sch_path.resolve()
+        sch_trusted_for_repo = (
+            sch_resolved.is_relative_to(repo_path) or sch_resolved == BUNDLED_SCHEMA_PATH
+        )
         boundary_root = (
             repo_path
-            if eff_cat_path.resolve().is_relative_to(repo_path)
-            and eff_sch_path.resolve().is_relative_to(repo_path)
+            if eff_cat_path.resolve().is_relative_to(repo_path) and sch_trusted_for_repo
             else DEFAULT_REPO_ROOT
         )
 

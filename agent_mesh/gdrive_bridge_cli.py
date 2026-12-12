@@ -32,6 +32,7 @@ from typing import Any, Callable
 from .contracts.capability_catalog import CatalogConflictError
 from .contracts.catalog_loader import (
     DEFAULT_CATALOG_PATH,
+    DEFAULT_REPO_ROOT,
     DEFAULT_SCHEMA_PATH,
     CatalogLoadError,
     load_capability_catalog,
@@ -53,7 +54,6 @@ from .storage.ledger_init import (
     LedgerError,
 )
 
-DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 INGEST_CAPABILITY_ID = "exchange.gdrive.ingest"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 

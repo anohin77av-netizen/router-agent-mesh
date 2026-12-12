@@ -42,6 +42,7 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 agent_mesh = ["gui_assets/*.html", "gui_assets/*.js", "gui_assets/*.css"]
+"agent_mesh.contracts" = ["*.json"]
 "agent_mesh.storage" = ["*.sql"]
 
 [tool.pytest.ini_options]
