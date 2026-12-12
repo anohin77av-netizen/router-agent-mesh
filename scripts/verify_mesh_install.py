@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 
@@ -69,17 +70,25 @@ def main():
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             deadline = time.monotonic() + 35
+            last_error: str | None = None
             while proc.poll() is None and time.monotonic() < deadline:
                 try:
                     with opener.open(url + "/health", timeout=3) as response:
                         health = json.load(response)
                     if health.get("state") == "READY":
                         break
-                except OSError:
-                    pass
+                    last_error = f"state={health.get('state')!r}"
+                except urllib.error.HTTPError as exc:
+                    detail = exc.read(300).decode("utf-8", errors="replace")
+                    last_error = f"HTTP {exc.code}: {detail}"
+                except OSError as exc:
+                    last_error = repr(exc)
                 time.sleep(0.25)
             else:
-                raise RuntimeError(f"Gateway did not reach READY (exit={proc.poll()})")
+                raise RuntimeError(f"Gateway did not reach READY (exit={proc.poll()}, last_error={last_error})")
+            shared_mcp_state = (health.get("backends") or {}).get("shared_mcp", {}).get("state")
+            if shared_mcp_state != "SKIPPED":
+                raise RuntimeError(f"Standalone gateway probed shared_mcp unexpectedly: {shared_mcp_state!r}")
             run(*cli, "doctor", *args, "--offline", "--json", "--mcp-config", str(workspace / "mcp.json"))
             from agent_mesh.router_bus_mcp_bridge import RouterBusMcpStdioBridge
             from agent_mesh.runtime_config import RuntimeConfig
@@ -178,6 +187,7 @@ def main():
                         imports=len(modules),
                         scripts=sorted(required),
                         health=health["state"],
+                        shared_mcp=shared_mcp_state,
                         offline_doctor=0,
                         python=sys.version.split()[0],
                         pip_check=outcome["exit_code"],

@@ -2636,6 +2636,25 @@ def create_a2a_http_server(
     def _invalidate_health_cache_on_failure(_reason: str) -> None:
         default_shared_mcp_probe.invalidate()
 
+    def _should_probe_shared_mcp() -> bool:
+        raw_flag = (os.environ.get("ROUTER_HEALTH_PROBE_SHARED_MCP") or "").strip().lower()
+        if raw_flag in {"0", "false", "no", "off"}:
+            return False
+        if raw_flag in {"1", "true", "yes", "on"}:
+            return True
+        if _collect_shared_mcp_clients():
+            return True
+        return any(
+            (os.environ.get(name) or "").strip()
+            for name in (
+                "ROUTER_SHARED_MCP_HEALTH_URL",
+                "ROUTER_SHARED_MCP_PORT",
+                "ROUTER_SHARED_MCP_STATE_DIR",
+                "ROUTER_SHARED_MCP_TOKEN_FILE",
+                "ROUTER_V6_SHARED_MCP_TOKEN",
+            )
+        )
+
     for _client in _collect_shared_mcp_clients():
         _add_listener = getattr(_client, "add_failure_listener", None)
         if callable(_add_listener):
@@ -2699,7 +2718,7 @@ def create_a2a_http_server(
         query = parse_qs(urlsplit(path).query)
         force_probe = (query.get("force", [""])[0] or "").strip().lower() in {"1", "true", "yes"}
 
-        if shared_mcp_health_probe is None and os.environ.get("ROUTER_HEALTH_PROBE_SHARED_MCP", "1") == "0":
+        if shared_mcp_health_probe is None and not _should_probe_shared_mcp():
             with probe_lock:
                 skipped_last_ok = custom_last_ok_at
             probe_from_cache = True

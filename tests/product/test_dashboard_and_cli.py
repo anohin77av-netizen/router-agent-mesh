@@ -166,3 +166,84 @@ def test_observer_snapshot_read_only_and_pagination(tmp_path: Path):
     # Check next page
     snap_p2 = capture_observer_snapshot(state_dir, limit=3, offset=3)
     assert len(snap_p2["tasks"]) == 2
+
+
+def test_standalone_gateway_health_skips_shared_mcp_and_probes_when_configured(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from http.client import HTTPConnection
+    import socket
+    import threading
+    from unittest.mock import Mock
+
+    from agent_mesh.a2a_mk4_gateway import create_a2a_http_server
+    from agent_mesh.bus_config import ScopedTokenRegistry
+
+    for var in (
+        "ROUTER_HEALTH_PROBE_SHARED_MCP",
+        "ROUTER_SHARED_MCP_HEALTH_URL",
+        "ROUTER_SHARED_MCP_PORT",
+        "ROUTER_SHARED_MCP_STATE_DIR",
+        "ROUTER_SHARED_MCP_TOKEN_FILE",
+        "ROUTER_V6_SHARED_MCP_TOKEN",
+        "CAPABILITY_CATALOG_PATH",
+        "MODULAR_MCP_TOOLS",
+        "AUTHORITY_MODE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    reg = ScopedTokenRegistry(tokens_by_role={"operator": "op-tok"})
+    srv = create_a2a_http_server(
+        Mock(health_snapshot=lambda: {"state": "READY"}),
+        repo_root=ws,
+        state_dir=state_dir,
+        token_registry=reg,
+        port=0,
+        modular_mcp_tools=False,
+    )
+    gw_port = int(srv.server_address[1])
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    def _get_health() -> tuple[int, dict]:
+        conn = HTTPConnection("127.0.0.1", gw_port, timeout=5)
+        try:
+            conn.request("GET", "/health?force=1")
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            return resp.status, data
+        finally:
+            conn.close()
+
+    try:
+        # 1. Standalone mode without shared MCP config skips probe and reports READY.
+        status, body = _get_health()
+        assert status == 200
+        assert body["state"] == "READY"
+        assert body["backends"]["shared_mcp"]["state"] == "SKIPPED"
+
+        # 2. Explicit shared MCP URL enables probing and marks DOWN when unreachable.
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            closed_port = unused.getsockname()[1]
+        monkeypatch.setenv("ROUTER_HEALTH_CACHE_TTL_S", "0")
+        monkeypatch.setenv("ROUTER_SHARED_MCP_HEALTH_URL", f"http://127.0.0.1:{closed_port}/healthz")
+        status, body = _get_health()
+        assert status == 503
+        assert body["state"] == "DOWN"
+        assert body["backends"]["shared_mcp"]["state"] == "DOWN"
+
+        # 3. Explicit ROUTER_HEALTH_PROBE_SHARED_MCP=0 overrides and skips the probe.
+        monkeypatch.setenv("ROUTER_HEALTH_PROBE_SHARED_MCP", "0")
+        status, body = _get_health()
+        assert status == 200
+        assert body["state"] == "READY"
+        assert body["backends"]["shared_mcp"]["state"] == "SKIPPED"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)

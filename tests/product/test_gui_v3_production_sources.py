@@ -42,10 +42,10 @@ def test_real_owner_pool_transitions_to_stale_and_unavailable(tmp_path):
     reader = MeshGuiObserverReader(state_dir=state, workspace=tmp_path)
     assert reader.read_pool_observation()["availability"] == "unavailable"
     pool = AcpSessionPool(state, client_factory=lambda key: None)
-    owner = PoolObservationPublisher(pool, state, ttl_s=0.01)
+    owner = PoolObservationPublisher(pool, state, ttl_s=0.25)
     assert owner.publish_once() is not None
     assert reader.read_pool_observation()["availability"] == "available"
-    time.sleep(0.02)
+    time.sleep(0.35)
     assert reader.read_pool_observation()["availability"] == "stale"
 
 
