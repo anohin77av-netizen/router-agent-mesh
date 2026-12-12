@@ -47,6 +47,23 @@ def echo_script(tmp_path: Path) -> Path:
     return script
 
 
+def _wait_for_frames(
+    client: GuardianControlClient,
+    *,
+    stream: str = "stdout",
+    from_seq: int = 0,
+    min_count: int = 1,
+    max_frames: int = 10,
+    timeout_s: float = 10.0,
+) -> dict:
+    deadline = time.monotonic() + timeout_s
+    result = client.read_frames(stream, from_seq=from_seq, max_frames=max_frames)
+    while len(result.get("frames", [])) < min_count and time.monotonic() < deadline:
+        time.sleep(0.02)
+        result = client.read_frames(stream, from_seq=from_seq, max_frames=max_frames)
+    return result
+
+
 def test_invariant_1_second_turn_preserves_pid_and_integer_creation_time(tmp_path: Path, echo_script: Path):
     server = GuardianControlServer(
         session_id="sess_inv1",
@@ -68,8 +85,7 @@ def test_invariant_1_second_turn_preserves_pid_and_integer_creation_time(tmp_pat
         assert res1["deduplicated"] is False
 
         # Read frames for Turn 1
-        time.sleep(0.15)
-        frames1 = client.read_frames("stdout", from_seq=0)
+        frames1 = _wait_for_frames(client, stream="stdout", from_seq=0, min_count=1)
         assert len(frames1["frames"]) >= 1
         assert frames1["frames"][0]["frame"]["id"] == 1
 
@@ -89,8 +105,7 @@ def test_invariant_1_second_turn_preserves_pid_and_integer_creation_time(tmp_pat
         assert res2["status"] == "ok"
         assert res2["deduplicated"] is False
 
-        time.sleep(0.15)
-        frames2 = client.read_frames("stdout", from_seq=1)
+        frames2 = _wait_for_frames(client, stream="stdout", from_seq=1, min_count=1)
         assert len(frames2["frames"]) >= 1
         assert frames2["frames"][0]["frame"]["id"] == 2
 
@@ -121,7 +136,8 @@ def test_invariant_2_reconnect_deduplicates_operation_without_relaunch(tmp_path:
         )
         assert res1["status"] == "ok"
         assert res1["deduplicated"] is False
-        time.sleep(0.15)
+        initial_frames = _wait_for_frames(client1, stream="stdout", from_seq=0, min_count=1)
+        assert len(initial_frames["frames"]) == 1
 
         # Disconnect client1 simulating network/controller blip
         client1.disconnect()
@@ -193,10 +209,9 @@ def test_invariant_4_replay_restores_exact_frame_order(tmp_path: Path, echo_scri
 
         for i in range(5):
             client.submit_frame(f"op_{i}", f"turn_{i}", {"jsonrpc": "2.0", "id": i, "method": f"m_{i}"})
-        time.sleep(0.3)
 
         # Replay from 0
-        all_frames = client.read_frames("stdout", from_seq=0, max_frames=10)["frames"]
+        all_frames = _wait_for_frames(client, stream="stdout", from_seq=0, min_count=5, max_frames=10)["frames"]
         assert len(all_frames) == 5
         for i, f in enumerate(all_frames):
             assert f["seq"] == i
