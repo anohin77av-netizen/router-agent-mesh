@@ -45,6 +45,51 @@ def expired(error):
     )
 
 
+def failure_reason(*sources, limit=160):
+    """Extract a short reason from A2A status.message / MK6 summary / action_items."""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        status = src.get("status")
+        candidates = []
+        dict_state = None
+        if isinstance(status, dict):
+            msg = status.get("message")
+            if isinstance(msg, dict):
+                parts = msg.get("parts") or []
+                msg = " ".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)) or msg.get("text")
+            candidates.append(msg)
+            raw_state = status.get("state")
+            clean_state = raw_state.strip() if isinstance(raw_state, str) else ""
+            if clean_state and clean_state not in ("ok", "success", "completed"):
+                dict_state = clean_state
+        non_ok = bool(dict_state) or (
+            isinstance(status, str)
+            and bool(status.strip())
+            and status.strip() not in ("ok", "success", "completed")
+        )
+        if non_ok:
+            candidates.append(src.get("summary"))
+            items = src.get("action_items")
+            if isinstance(items, list) and items:
+                candidates.append("; ".join(str(v) for v in items[:3]))
+        candidates.append(src.get("message"))
+        err = src.get("error")
+        candidates.append(err.get("message") if isinstance(err, dict) else err)
+        if dict_state:
+            candidates.append(dict_state)
+        for c in candidates:
+            if isinstance(c, str) and c.strip():
+                from .forum_operator import sanitize_detail
+
+                return sanitize_detail(c, limit)
+    return ""
+
+
+def with_reason(prefix, reason):
+    return prefix + ": " + reason if reason else prefix
+
+
 class PreSendError(RuntimeError):
     """Raised when a transport fails before transmitting any prompt to the agent."""
 
@@ -162,7 +207,7 @@ class Transport:
             or item["status"] != "success"
             or not item["data"]["agent_run_gate"]["accepted"]
         ):
-            raise RuntimeError("DSH rejected")
+            raise RuntimeError(with_reason("DSH rejected", failure_reason(result.get("status"), item)))
         return json.dumps(
             dict(
                 status="ok",
@@ -378,10 +423,16 @@ if(!$placeholder){exit 2}"""
         if r["status"]["state"] != "completed":
             if session and expired([r["status"], r.get("error_cause"), r.get("error")]):
                 raise SessionExpiredError("session expired")
-            raise RuntimeError("task " + r["status"]["state"])
+            raise RuntimeError(with_reason("task " + r["status"]["state"], failure_reason(r)))
         item = r["artifacts"][0]["parts"][0]["data"]
-        if item.get("exitCode", 0) != 0 or item.get("status") in ("error", "failed", "timeout"):
-            raise RuntimeError("provider failed")
+        if item.get("exitCode", 0) != 0 or item.get("status") in (
+            "error",
+            "failed",
+            "timeout",
+            "rejected",
+            "needs_escalation",
+        ):
+            raise RuntimeError(with_reason("provider failed", failure_reason(item)))
         if item.get("profile_id") != name + "_acp":
             raise RuntimeError("profile mismatch")
         if session and item.get("session_id") != session:

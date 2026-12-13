@@ -158,3 +158,40 @@ def test_release_wheel_and_source_zip_include_v10_forum_assets():
             and entry in REQUIRED_SOURCE_ENTRIES
             and entry in REQUIRED_WHEEL_MODULES
         )
+
+
+def test_forum_js_is_xss_safe_and_has_v10_1_ui():
+    import shutil
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "agent_mesh" / "gui_assets"
+    js = (root / "forum.js").read_text(encoding="utf-8")
+    css = (root / "forum.css").read_text(encoding="utf-8")
+    for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
+        assert bad not in js
+    for cls in ("code-block", "seq-ref", "run-latency", "run-detail"):
+        assert cls in js and "." + cls in css
+    assert "function renderBody" in js and "function scrollToSeq" in js
+    if shutil.which("node"):
+        subprocess.run(["node", "--check", str(root / "forum.js")], check=True, timeout=30)
+
+
+def test_forum_js_guards_null_details_mentions():
+    import re
+    import shutil
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[2] / "agent_mesh" / "gui_assets" / "forum.js").read_text(
+        encoding="utf-8"
+    )
+    assert "p.details?.mentions?.length" in js and "p.details.mentions?.length" not in js
+    match = re.search(r"if\((p\.details[^)]+)\)", js)
+    assert match
+    if shutil.which("node"):
+        script = (
+            "const assert=require('node:assert/strict');"
+            "for(const p of [{},{details:null},{details:{}},{details:{mentions:null}},{details:{mentions:[]}}])"
+            f"{{assert.ok(!({match.group(1)}))}}"
+            f"const p={{details:{{mentions:['codex']}}}};assert.equal({match.group(1)},1);"
+        )
+        subprocess.run(["node", "-e", script], check=True, timeout=30)
