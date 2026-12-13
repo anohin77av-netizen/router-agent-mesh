@@ -937,3 +937,53 @@ def test_failure_reason_handles_dict_status_without_message():
         == "ask owner"
     )
     assert failure_reason({"status": {"state": "completed"}, "summary": "done"}) == ""
+
+
+def test_deliver_preserves_session_and_metrics_when_confirm_deliveries_races(tmp_path, offline_tok):
+    op = _op(tmp_path / "race", Fake())
+    op.open("race", "race test", 10000, ["api"])
+    raced = []
+    orig_save = op.transport.save
+
+    def racing_save(name, receipt):
+        orig_save(name, receipt)
+        if name.endswith("-receipt"):
+            op.confirm_deliveries()
+            with op.db() as db:
+                row = db.execute(
+                    "SELECT state,session,finished,latency_s FROM forum_runs "
+                    "WHERE project='test' AND topic='race' AND agent='codex' AND seq=1"
+                ).fetchone()
+            raced.append(tuple(row))
+
+    op.transport.save = racing_save
+    op.tick()
+    assert raced == [("posted", None, None, None)]
+    (run,) = op.snapshot("race")["runs"]
+    assert run["state"] == "posted" and run["has_session"] is True
+    assert 0 < run["actual"] < run["reserve"]
+    assert run["finished"] is not None and run["latency_s"] >= 0
+    with op.db() as db:
+        assert (
+            db.execute(
+                "SELECT session FROM forum_runs WHERE project='test' AND topic='race' AND agent='codex' AND seq=1"
+            ).fetchone()[0]
+            == "codex-session"
+        )
+    op.write("question", topic="race", text="Followup", key="race-next", mentions=["codex"])
+    op.tick()
+    assert op.transport.calls[-1][:2] == ("codex", "codex-session")
+
+    for outcome in ("not_sent", "rejected"):
+        op_res = _op(tmp_path / outcome, Fake())
+        op_res.open("t", "resolve race", 10000, ["api"])
+
+        def resolve_mid_run(name, task, prompt, session, _op=op_res, _out=outcome):
+            _op.resolve_run("t", "codex", 1, outcome=_out)
+            raise RuntimeError("late failure")
+
+        op_res.transport.run = resolve_mid_run
+        op_res.tick()
+        (res_run,) = op_res.snapshot("t")["runs"]
+        assert res_run["state"] == outcome and res_run["error"] == "operator_cleared_" + outcome
+        assert not res_run["has_session"]

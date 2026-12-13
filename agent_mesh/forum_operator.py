@@ -409,10 +409,31 @@ class Operator:
         latency = round(time.monotonic() - started, 6)
         with self.db() as db:
             db.execute(
-                """UPDATE forum_runs SET state=?,actual=?,session=?,error=?,session_refreshed=?,
-                finished=?,latency_s=?,detail=?
-                WHERE project=? AND topic=? AND agent=? AND seq=? AND state='running'""",
-                (state, actual, session, error, refreshed, time.time(), latency, detail, *loc, name, seq),
+                """UPDATE forum_runs
+                SET state=CASE WHEN state='posted' THEN 'posted' ELSE ? END,
+                    actual=CASE WHEN state='posted' THEN COALESCE(?, actual) ELSE ? END,
+                    session=COALESCE(?, session),
+                    error=CASE WHEN state='posted' THEN NULL ELSE ? END,
+                    session_refreshed=?,
+                    finished=COALESCE(finished, ?),
+                    latency_s=COALESCE(latency_s, ?),
+                    detail=CASE WHEN state='posted' THEN NULL ELSE ? END
+                WHERE project=? AND topic=? AND agent=? AND seq=?
+                  AND state IN ('running','posted')""",
+                (
+                    state,
+                    actual,
+                    actual,
+                    session,
+                    error,
+                    refreshed,
+                    time.time(),
+                    latency,
+                    detail,
+                    *loc,
+                    name,
+                    seq,
+                ),
             )
         print(name, seq, state, error or "", flush=True)
 
