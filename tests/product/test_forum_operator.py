@@ -589,9 +589,6 @@ def test_retry_run_requeues_not_sent_and_rejected_and_web_api_actions(op):
         srv.shutdown()
         srv.server_close()
         t.join()
-        srv.shutdown()
-        srv.server_close()
-        t.join()
 
 
 def test_operator_deliver_packs_thread_context_and_enforces_prompt_cap(op):
@@ -657,12 +654,12 @@ def test_acp_auto_refresh_retries_once_with_none_session_and_records_flag(op):
 
 def test_acp_auto_refresh_stops_after_single_retry_on_double_failure(op):
     calls, r = expired_run(op, fail=True)
-    assert calls == ["codex-session", None] and r["state"] == "uncertain"
+    assert calls == ["codex-session", None] and r["state"] == "uncertain" and not r["has_session"]
 
 
 def test_acp_strict_policy_rejects_expired_session_without_retry(op):
     calls, r = expired_run(op, "strict")
-    assert calls == ["codex-session"] and r["state"] == "uncertain"
+    assert calls == ["codex-session"] and r["state"] == "uncertain" and not r["has_session"]
 
 
 def test_reset_session_clears_stored_sessions_without_losing_posts(op):
@@ -749,7 +746,9 @@ def test_web_ui_assets_contain_tasks_objection_chips_and_alert_hooks(op):
     html = request_for(op, path="/")[0]
     js = request_for(op, path="/app.js")[0]
     assert all(k in html and k in js for k in ("tasks", "dispatchAlert", "objections"))
-    assert all(k in js for k in ("data-seq", "Verify", "Reject", "reset_session", "t.latest", "t.sha256"))
+    assert all(
+        k in js for k in ("data-seq", "Verify", "Reject", "reset_session", "verified.json", "t.latest", "t.sha256")
+    )
 
 
 def test_operator_cli_reset_session_command(op, tmp_path):

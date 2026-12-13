@@ -283,7 +283,7 @@ async function refresh(){
   if(r.has_session){
    const b=el('button',L.reset,'quiet');
    b.onclick=async()=>{if(busy||!confirm(L.confirm+r.agent+'?'))return;
-    try{await api('reset_session',{topic,agent:r.agent});refresh()}catch(e){fail(e)}};
+    busy=true;try{await api('reset_session',{topic,agent:r.agent})}catch(e){fail(e)}finally{busy=false;refresh()}};
    n.append(el('code',r.session_fingerprint),b);
   }
   $('runs').append(n);
@@ -303,7 +303,7 @@ $('send').onsubmit=async e=>{e.preventDefault();if(busy)return;busy=true;
 $('exportBtn').onclick=async()=>{
  try{
   const bundle=await api('export',{topic});
-  for(const [name,data] of [['transcript.json',JSON.stringify(bundle.transcript,null,2)],['summary.md',bundle.summary_md]]){
+  for(const [name,data] of [['verified.json',JSON.stringify(bundle.verified,null,2)],['transcript.json',JSON.stringify(bundle.transcript,null,2)],['summary.md',bundle.summary_md]]){
    const a=document.createElement('a');a.download=name;a.href=URL.createObjectURL(new Blob([data],{type:'text/plain;charset=utf-8'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
   }
  }catch(e){fail(e)}

@@ -280,7 +280,9 @@ class Operator:
             try:
                 raw, sid = self.transport.run(name, task, prompt, session)
             except SessionExpiredError:
-                if session is None or self.session_policy == "strict":
+                had_session = session is not None
+                session = None
+                if not had_session or self.session_policy == "strict":
                     raise
                 refreshed = 1
                 self.transport.save(
