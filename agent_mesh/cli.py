@@ -1215,7 +1215,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Router Agent Mesh CLI — local authenticated agent orchestration with process lifecycle evidence.",
         parents=[common],
     )
-    parser.add_argument("--version", action="version", version="router-agent-mesh 0.1.0")
+    parser.add_argument("--version", action="version", version="router-agent-mesh 0.2.0")
 
     subparsers = parser.add_subparsers(dest="subcommand", metavar="<command>")
 

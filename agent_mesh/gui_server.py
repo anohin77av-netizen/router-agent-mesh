@@ -666,7 +666,7 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "service": "agent-mesh-gui",
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "auth_required": True,
                 },
             )

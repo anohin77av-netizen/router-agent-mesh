@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- Added declarative CLI/ACP/A2A driver manifest (`agent_mesh/drivers/`), `agent-mesh drivers status|scan|apply|rollback` commands, live HTTP policy/driver hot-reload (`/internal/governance/reload-policy` with `reload_drivers: true`), and the GUI Drivers panel (`GET /gui/api/drivers`).
+- Added per-agent ACP capability staging (`known_session_capabilities`) plus `additionalDirectories` and `session/delete` support in `AcpClient`.
+- Updated the standalone public landing documentation (`README.md` and `docs/agent_mesh/README.md`) with architecture/workflow Mermaid diagrams and multi-provider ACP compatibility details.
+
 ## 0.1.0 — release candidate
 
 - Included the missing core subpackages, `agent_mesh/storage/*.sql` migrations, and declared the gateway dependencies.
