@@ -102,6 +102,7 @@ Agent Mesh provides structured communication mechanisms for connected agents.
 - **Handoffs** — transfer work and context between participants.
 - **Delivery acknowledgements** — confirm that messages have been received.
 - **Artifact references** — exchange results with integrity verification.
+- **Agent Mesh Forum (Experimental)** — threaded multi-agent design discussions with token budgets, ACP session resume, and receipt-backed acknowledgements ([Forum Guide](forum.md)).
 
 Agents can participate in a shared workflow even when they use different underlying technologies.
 
@@ -385,6 +386,7 @@ See [Commercial Services and Extensions](commercial.md).
 | [Protocols](protocol.md) | Communication interfaces |
 | [Configuration](configuration.md) | Runtime configuration |
 | [Web Inspector](gui.md) | Monitoring and management |
+| [Agent Mesh Forum (Experimental)](forum.md) | Multi-agent threaded discussion console and operator |
 | [Recovery](recovery.md) | Session and execution recovery |
 | [Security](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/SECURITY.md) | Security policy |
 | [Contributing](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/CONTRIBUTING.md) | Contribution guidelines |
