@@ -11,7 +11,6 @@ Connects:
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 import logging
 import math
@@ -61,6 +60,23 @@ from agent_mesh.hooks.contract_models import (
     _UNTRUSTED_CATALOG_DIRS as _UNTRUSTED_CATALOG_DIRS,
     _resolve_trusted_catalog_file as _resolve_trusted_catalog_file,
     _resolve_trusted_file as _resolve_trusted_file,
+)
+
+from .hooks.contract_discovery import (
+    capability_schema as _capability_schema_impl,
+    catalog_index as _catalog_index_impl,
+    dispatch_capability_handler as _dispatch_capability_handler_impl,
+    get_exposed_tools_for_context as _get_exposed_tools_for_context_impl,
+    validate_modular_arguments as _validate_modular_arguments_impl,
+)
+from .hooks.contract_scope import (
+    can_access_operator_tool as _can_access_operator_tool_impl,
+    effective_scopes as _effective_scopes_impl,
+    enforce_exposure_and_modules as _enforce_exposure_and_modules_impl,
+    idempotency_stripe_lock as _idempotency_stripe_lock_impl,
+    mirror_permit_to_ledger as _mirror_permit_to_ledger_impl,
+    record_break_glass_audit as _record_break_glass_audit_impl,
+    resolve_cancel_capability as _resolve_cancel_capability_impl,
 )
 
 from .authority_bridge import (
@@ -606,25 +622,19 @@ class GatewayContractHook:
         )
 
     def _idempotency_stripe_lock(self, workspace_id: str, idempotency_key: str) -> threading.Lock:
-        digest = hashlib.blake2b(
-            f"{workspace_id}\x00{idempotency_key}".encode("utf-8"),
-            digest_size=2,
-        ).digest()
-        idx = int.from_bytes(digest, "big") % _IDEM_LOCK_STRIPES
-        return self._idem_stripes[idx]
+        return _idempotency_stripe_lock_impl(self._idem_stripes, workspace_id, idempotency_key)
 
     def _effective_scopes(self, role: str, scopes: Any, *, hop_depth: int = 0) -> tuple[str, ...]:
-        merged = set(_normalize_scopes(scopes))
-        if int(hop_depth or 0) == 0:
-            merged.update(self._role_default_scopes.get(role, ()))
-        return tuple(sorted(merged))
+        return _effective_scopes_impl(
+            role,
+            scopes,
+            role_default_scopes=self._role_default_scopes,
+            hop_depth=hop_depth,
+        )
 
     def _resolve_cancel_capability(self, *, catalog: CapabilityCatalog | None = None) -> CapabilityRecord:
         eff_catalog = catalog if catalog is not None else self._policy_snapshot.catalog
-        try:
-            return eff_catalog.resolve(CANCEL_CANONICAL_ID)
-        except KeyError:
-            return _DEFAULT_CANCEL_CAPABILITY
+        return _resolve_cancel_capability_impl(eff_catalog)
 
     def _enforce_exposure_and_modules(
         self,
@@ -635,39 +645,14 @@ class GatewayContractHook:
         allowed_modules: tuple[str, ...] | None,
         internal_pipeline: bool = False,
     ) -> None:
-        cid = cap.name_mapping.canonical_id
-        if (
-            cap.exposure == "pipeline_only"
-            and not internal_pipeline
-            and not (principal_role == "operator" and hop_depth == 0)
-        ):
-            raise ContractHookRejection(
-                -32002,
-                "EXPOSURE_PIPELINE_ONLY",
-                f"Capability {cid!r} has exposure='pipeline_only' and requires "
-                f"internal_pipeline or role='operator' at hop_depth=0 "
-                f"(got role={principal_role!r}, hop_depth={hop_depth})",
-            )
-        if cap.exposure == "operator_only" and not self._can_access_operator_tool(
-            cap, principal_role, hop_depth
-        ):
-            raise ContractHookRejection(
-                -32002,
-                "EXPOSURE_OPERATOR_ONLY",
-                f"Capability {cid!r} has exposure='operator_only' and requires "
-                f"role='operator' at hop_depth=0 (got role={principal_role!r}, hop_depth={hop_depth})",
-            )
-        if (
-            not internal_pipeline
-            and allowed_modules is not None
-            and cap.module not in allowed_modules
-        ):
-            raise ContractHookRejection(
-                -32002,
-                "MODULE_FORBIDDEN",
-                f"Capability {cid!r} belongs to module {cap.module!r}, outside "
-                f"allowed_modules={list(allowed_modules)}",
-            )
+        _enforce_exposure_and_modules_impl(
+            cap,
+            principal_role=principal_role,
+            hop_depth=hop_depth,
+            allowed_modules=allowed_modules,
+            modular_adapters_enabled=self.modular_adapters_enabled,
+            internal_pipeline=internal_pipeline,
+        )
 
     def _can_access_operator_tool(
         self,
@@ -682,10 +667,11 @@ class GatewayContractHook:
             if modular_adapters_enabled is None
             else modular_adapters_enabled
         )
-        return hop_depth == 0 and (
-            role == "operator"
-            or (mod_enabled and role == "orchestrator"
-                and role in cap.principal_scope.allowed_roles)
+        return _can_access_operator_tool_impl(
+            cap,
+            role,
+            hop_depth,
+            modular_adapters_enabled=mod_enabled,
         )
 
     def _record_break_glass_audit(
@@ -698,26 +684,15 @@ class GatewayContractHook:
         authority_epoch: int,
         correlation_id: str,
     ) -> None:
-        now = utc_now_iso()
-        with self.ledger._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO state_transitions (
-                    entity_type, entity_id, from_state, to_state,
-                    reason_code, actor, authority_epoch, correlation_id, created_at_utc
-                ) VALUES ('task', ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task_id,
-                    from_state,
-                    to_state,
-                    BREAK_GLASS_CANCEL_REASON,
-                    actor,
-                    int(authority_epoch),
-                    correlation_id,
-                    now,
-                ),
-            )
+        _record_break_glass_audit_impl(
+            self.ledger,
+            task_id=task_id,
+            from_state=from_state,
+            to_state=to_state,
+            actor=actor,
+            authority_epoch=authority_epoch,
+            correlation_id=correlation_id,
+        )
         with self._lock:
             self._break_glass_cancels_total += 1
 
@@ -735,65 +710,18 @@ class GatewayContractHook:
         redeemed_permit: AuthorityPermit | None,
     ) -> None:
         """Mirror permit into ledger authority_permits after tasks(task_id) exists (FK safety)."""
-        now_iso = utc_now_iso()
-        if redeemed_permit is not None:
-            mode_val = (
-                redeemed_permit.authority_mode.value
-                if redeemed_permit.authority_mode in {AuthorityMode.SHADOW, AuthorityMode.ENFORCE}
-                else AuthorityMode.ENFORCE.value
-            )
-            status_val = redeemed_permit.status.value
-            issuer = redeemed_permit.issuer
-            redeemed_att = redeemed_permit.redeemed_attempt_id
-            issued_at = redeemed_permit.issued_at_utc
-            expires_at = redeemed_permit.expires_at_utc
-            redeemed_at = redeemed_permit.redeemed_at_utc
-            p_epoch = int(redeemed_permit.authority_epoch)
-        else:
-            mode_val = "enforce" if authority_mode == AuthorityMode.ENFORCE else "shadow"
-            status_val = "ISSUED"
-            issuer = "gateway_shadow_unredeemed"
-            redeemed_att = None
-            issued_at = now_iso
-            expires_at = now_iso
-            redeemed_at = None
-            p_epoch = int(authority_epoch)
-
-        with self.ledger._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO authority_permits (
-                    permit_id, task_id, canonical_id, schema_digest, input_digest,
-                    workspace_id, authority_epoch, authority_mode, issuer, status,
-                    redeemed_attempt_id, issued_at_utc, expires_at_utc, redeemed_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(permit_id) DO UPDATE SET
-                    status = excluded.status,
-                    authority_mode = CASE
-                        WHEN authority_permits.authority_mode = 'shadow' AND excluded.authority_mode = 'enforce'
-                        THEN authority_permits.authority_mode
-                        ELSE excluded.authority_mode
-                    END,
-                    redeemed_attempt_id = excluded.redeemed_attempt_id,
-                    redeemed_at_utc = excluded.redeemed_at_utc
-                """,
-                (
-                    permit_id,
-                    task_id,
-                    canonical_id,
-                    schema_digest,
-                    input_digest,
-                    workspace_id,
-                    p_epoch,
-                    mode_val,
-                    issuer,
-                    status_val,
-                    redeemed_att,
-                    issued_at,
-                    expires_at,
-                    redeemed_at,
-                ),
-            )
+        _mirror_permit_to_ledger_impl(
+            self.ledger,
+            task_id=task_id,
+            workspace_id=workspace_id,
+            canonical_id=canonical_id,
+            schema_digest=schema_digest,
+            input_digest=input_digest,
+            authority_epoch=authority_epoch,
+            authority_mode=authority_mode,
+            permit_id=permit_id,
+            redeemed_permit=redeemed_permit,
+        )
 
     # ------------------------------------------------------------------
     # Level-1 / Level-2 modular catalog exposure & discovery
@@ -809,55 +737,17 @@ class GatewayContractHook:
     ) -> list[dict[str, Any]]:
         """Build filtered tools/list for a session context (eager + operator_only + 2 meta-tools)."""
         snap = self._policy_snapshot
-        eff_role = str(principal_role or "anonymous")
-        eff_hop = int(hop_depth or 0)
-        eff_modules = _normalize_allowed_modules(
-            allowed_modules,
-            policy_modules=self.default_allowed_modules,
+        return _get_exposed_tools_for_context_impl(
+            catalog=snap.catalog,
+            allowed_modules=allowed_modules,
+            principal_role=principal_role,
+            principal_scopes=principal_scopes,
+            hop_depth=hop_depth,
+            include_meta_tools=include_meta_tools,
+            modular_adapters_enabled=snap.modular_adapters_enabled,
+            default_allowed_modules=self.default_allowed_modules,
+            role_default_scopes=self._role_default_scopes,
         )
-        eff_scopes: set[str] | None = (
-            set(self._effective_scopes(eff_role, principal_scopes, hop_depth=eff_hop))
-            if principal_scopes is not None
-            else None
-        )
-
-        tools: list[dict[str, Any]] = []
-        for rec in snap.catalog.records:
-            if rec.effect == EffectClass.DISABLED:
-                continue
-            if rec.exposure in {"pipeline_only", "on_demand"}:
-                continue
-            if rec.exposure == "operator_only" and not self._can_access_operator_tool(
-                rec, eff_role, eff_hop, modular_adapters_enabled=snap.modular_adapters_enabled
-            ):
-                continue
-            if eff_modules is not None and rec.module not in eff_modules:
-                continue
-            if eff_role not in rec.principal_scope.allowed_roles:
-                continue
-            if eff_hop > 0 and not rec.principal_scope.leaf_allowed:
-                continue
-            if eff_scopes is not None and not set(rec.principal_scope.required_scopes).issubset(
-                eff_scopes
-            ):
-                continue
-            tools.append(
-                {
-                    "name": rec.name_mapping.v6_mcp_name or rec.name_mapping.canonical_id,
-                    "canonical_id": rec.name_mapping.canonical_id,
-                    "module": rec.module,
-                    "exposure": rec.exposure,
-                    "effect": rec.effect.value,
-                    "description": rec.description,
-                    "max_inline_bytes": rec.max_inline_bytes,
-                    "schema_digest": rec.schema_digest,
-                    "inputSchema": rec.input_schema,
-                }
-            )
-
-        if include_meta_tools:
-            tools.extend(_build_meta_tools(include_invoke=snap.modular_adapters_enabled))
-        return tools
 
     def catalog_index(
         self,
@@ -872,105 +762,20 @@ class GatewayContractHook:
     ) -> dict[str, Any]:
         """Level-2 meta-method: 1-line index of allowed capabilities without full schemas."""
         snap = self._policy_snapshot
-        eff_role = str(principal_role or "anonymous")
-        eff_hop = int(hop_depth or 0)
-        eff_modules = _normalize_allowed_modules(
-            allowed_modules,
-            policy_modules=self.default_allowed_modules,
+        return _catalog_index_impl(
+            catalog=snap.catalog,
+            catalog_digest=snap.catalog_digest,
+            allowed_modules=allowed_modules,
+            principal_role=principal_role,
+            principal_scopes=principal_scopes,
+            hop_depth=hop_depth,
+            module=module,
+            query=query,
+            effect=effect,
+            modular_adapters_enabled=snap.modular_adapters_enabled,
+            default_allowed_modules=self.default_allowed_modules,
+            role_default_scopes=self._role_default_scopes,
         )
-        eff_scopes: set[str] | None = (
-            set(self._effective_scopes(eff_role, principal_scopes, hop_depth=eff_hop))
-            if principal_scopes is not None
-            else None
-        )
-
-        filter_module: str | None = None
-        if module is not None:
-            if not isinstance(module, str) or module.strip() not in VALID_CAPABILITY_MODULES:
-                raise ContractHookRejection(
-                    -32602,
-                    "INVALID_MODULE",
-                    f"Unknown module filter {module!r}; valid modules: "
-                    f"{sorted(VALID_CAPABILITY_MODULES)}",
-                )
-            filter_module = module.strip()
-
-        filter_effect: EffectClass | None = None
-        if effect is not None:
-            if not isinstance(effect, str):
-                raise ContractHookRejection(-32602, "INVALID_EFFECT", "effect must be a string")
-            try:
-                filter_effect = EffectClass(effect.strip().lower())
-            except ValueError as exc:
-                raise ContractHookRejection(
-                    -32602,
-                    "INVALID_EFFECT",
-                    f"Unknown effect filter {effect!r}",
-                ) from exc
-
-        query_norm: str | None = None
-        if query is not None:
-            if not isinstance(query, str):
-                raise ContractHookRejection(-32602, "INVALID_QUERY", "query must be a string")
-            q_clean = query.strip().lower()
-            query_norm = q_clean if q_clean else None
-
-        items: list[dict[str, Any]] = []
-        for rec in snap.catalog.records:
-            if rec.effect == EffectClass.DISABLED:
-                continue
-            if rec.exposure == "pipeline_only" and not (eff_role == "operator" and eff_hop == 0):
-                continue
-            if rec.exposure == "operator_only" and not self._can_access_operator_tool(
-                rec, eff_role, eff_hop, modular_adapters_enabled=snap.modular_adapters_enabled
-            ):
-                continue
-            if eff_modules is not None and rec.module not in eff_modules:
-                continue
-            if filter_module is not None and rec.module != filter_module:
-                continue
-            if filter_effect is not None and rec.effect != filter_effect:
-                continue
-            if eff_role not in rec.principal_scope.allowed_roles:
-                continue
-            if eff_hop > 0 and not rec.principal_scope.leaf_allowed:
-                continue
-            if eff_scopes is not None and not set(rec.principal_scope.required_scopes).issubset(
-                eff_scopes
-            ):
-                continue
-            if query_norm is not None:
-                haystack = " ".join(
-                    part
-                    for part in (
-                        rec.name_mapping.canonical_id,
-                        rec.name_mapping.v6_mcp_name or "",
-                        rec.name_mapping.v6_a2a_skill_id or "",
-                        *rec.name_mapping.aliases,
-                        rec.description,
-                    )
-                    if part
-                ).lower()
-                if query_norm not in haystack:
-                    continue
-
-            items.append(
-                {
-                    "canonical_id": rec.name_mapping.canonical_id,
-                    "name": rec.name_mapping.v6_mcp_name or rec.name_mapping.canonical_id,
-                    "module": rec.module,
-                    "exposure": rec.exposure,
-                    "effect": rec.effect.value,
-                    "summary": _compact_summary(rec.description),
-                }
-            )
-
-        return {
-            "catalog_version": snap.catalog.catalog_version,
-            "catalog_digest": snap.catalog_digest,
-            "count": len(items),
-            "items": items,
-        }
 
     def capability_schema(
         self,
@@ -983,81 +788,17 @@ class GatewayContractHook:
     ) -> dict[str, Any]:
         """Level-2 meta-method: load full schema for exactly one authorized capability."""
         snap = self._policy_snapshot
-        if not isinstance(canonical_id, str) or not canonical_id.strip():
-            raise ContractHookRejection(
-                -32602,
-                "INVALID_CAPABILITY_NAME",
-                "canonical_id must be a non-empty string",
-            )
-        eff_role = str(principal_role or "anonymous")
-        eff_hop = int(hop_depth or 0)
-        eff_modules = _normalize_allowed_modules(
-            allowed_modules,
-            policy_modules=self.default_allowed_modules,
+        return _capability_schema_impl(
+            canonical_id,
+            catalog=snap.catalog,
+            allowed_modules=allowed_modules,
+            principal_role=principal_role,
+            principal_scopes=principal_scopes,
+            hop_depth=hop_depth,
+            modular_adapters_enabled=snap.modular_adapters_enabled,
+            default_allowed_modules=self.default_allowed_modules,
+            role_default_scopes=self._role_default_scopes,
         )
-        try:
-            rec = snap.catalog.resolve(canonical_id.strip())
-        except KeyError as exc:
-            raise ContractHookRejection(-32602, "CAPABILITY_NOT_FOUND", str(exc)) from exc
-
-        if rec.effect == EffectClass.DISABLED:
-            raise ContractHookRejection(
-                -32002,
-                "CAPABILITY_DISABLED_POLICY",
-                f"Capability {rec.name_mapping.canonical_id!r} is disabled by policy",
-            )
-        self._enforce_exposure_and_modules(
-            rec,
-            principal_role=eff_role,
-            hop_depth=eff_hop,
-            allowed_modules=eff_modules,
-            internal_pipeline=False,
-        )
-        if eff_role not in rec.principal_scope.allowed_roles:
-            raise ContractHookRejection(
-                -32002,
-                "ROLE_FORBIDDEN",
-                f"Role {eff_role!r} is not permitted to inspect {rec.name_mapping.canonical_id!r}",
-            )
-        if eff_hop > 0 and not rec.principal_scope.leaf_allowed:
-            raise ContractHookRejection(
-                -32002,
-                "MK4_LEAF_FORBIDDEN",
-                f"Leaf context (hop_depth={eff_hop}) cannot access {rec.name_mapping.canonical_id!r}",
-            )
-        if principal_scopes is not None:
-            eff_scopes = set(self._effective_scopes(eff_role, principal_scopes, hop_depth=eff_hop))
-            missing = sorted(set(rec.principal_scope.required_scopes) - eff_scopes)
-            if missing:
-                raise ContractHookRejection(
-                    -32002,
-                    "MISSING_SCOPES",
-                    f"MISSING_SCOPES:{','.join(missing)}",
-                )
-
-        return {
-            "canonical_id": rec.name_mapping.canonical_id,
-            "name": rec.name_mapping.v6_mcp_name or rec.name_mapping.canonical_id,
-            "aliases": list(rec.name_mapping.aliases),
-            "schema_version": rec.schema_version,
-            "schema_digest": rec.schema_digest,
-            "module": rec.module,
-            "exposure": rec.exposure,
-            "effect": rec.effect.value,
-            "resource_class": rec.resource_class.value,
-            "max_inline_bytes": rec.max_inline_bytes,
-            "requires_permit": rec.principal_scope.requires_permit,
-            "two_step_required": rec.principal_scope.two_step_required,
-            "limits": {
-                "default_timeout_s": rec.limits.default_timeout_s,
-                "max_timeout_s": rec.limits.max_timeout_s,
-                "max_payload_bytes": rec.limits.max_payload_bytes,
-                "max_concurrency": rec.limits.max_concurrency,
-            },
-            "description": rec.description,
-            "input_schema": rec.input_schema,
-            "output_schema": rec.output_schema,
-        }
 
     # ------------------------------------------------------------------
     # Handlers & dispatch lifecycle
@@ -1091,60 +832,11 @@ class GatewayContractHook:
         _snapshot: _PolicyRuntimeSnapshot | None = None,
     ) -> dict[str, Any]:
         snap = _snapshot if _snapshot is not None else self._policy_snapshot
-        handler = snap.handlers.get(ctx.canonical_id)
-        if handler is None:
-            raise ContractHookRejection(
-                -32601,
-                "CAPABILITY_HANDLER_NOT_REGISTERED",
-                f"No gateway handler registered for capability {ctx.canonical_id!r}",
-            )
-        result = dict(handler(payload, ctx))
-        if (
-            not result.get("execution")
-            and ctx.capability is not None
-            and not ctx.capability.evidence_profile.require_cleanup_proof
-            and result.get("status") != "busy"
-            and result.get("exitCode", 0) == 0
-        ):
-            result.setdefault("exitCode", 0)
-            result["execution"] = {
-                "complete_tree": True,
-                "cleanup_state": "not_applicable",
-                "stop_confirmed": True,
-                "outcome": "completed",
-            }
-        return result
+        return _dispatch_capability_handler_impl(snap.handlers, ctx, payload)
 
     @staticmethod
     def validate_modular_arguments(cap: CapabilityRecord, arguments: dict[str, Any]) -> None:
-        from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
-
-        schema = cap.input_schema
-        validator = Draft202012Validator(schema)
-        first = min(
-            validator.iter_errors(arguments),
-            key=lambda err: (
-                [str(part) for part in err.absolute_path],
-                0 if err.validator == "required" else 1,
-                err.validator,
-            ),
-            default=None,
-        )
-        if "_approval" in arguments or first is not None:
-            required = ", ".join(sorted(schema.get("required", [])))
-            properties = ", ".join(sorted(schema.get("properties", {})))
-            detail = ""
-            if first is not None:
-                err_path = ".".join(str(part) for part in first.absolute_path)
-                raw_detail = f"{err_path}: {first.message}" if err_path else str(first.message)
-                if len(raw_detail) > 200:
-                    raw_detail = raw_detail[:197] + "..."
-                detail = f" Detail: {raw_detail}."
-            raise ContractHookRejection(
-                -32602, "INPUT_SCHEMA_INVALID",
-                f"Invalid arguments for {cap.name_mapping.canonical_id}. "
-                f"Required [{required}]. Allowed properties [{properties}].{detail}",
-            )
+        _validate_modular_arguments_impl(cap, arguments)
 
     def _handle_idempotent_replay(
         self,

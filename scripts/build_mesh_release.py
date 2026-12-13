@@ -81,6 +81,8 @@ REQUIRED_WHEEL_MODULES = (
     "agent_mesh/hooks/__init__.py",
     "agent_mesh/hooks/contract_models.py",
     "agent_mesh/hooks/contract_builders.py",
+    "agent_mesh/hooks/contract_scope.py",
+    "agent_mesh/hooks/contract_discovery.py",
     "agent_mesh/storage/ledger_init.py",
     "agent_mesh/storage/execution_ledger.sql",
     "agent_mesh/storage/0002_authority_epochs.sql",
