@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-def server(op, dispatch=False, dispatch_state=None):
+def server(op, dispatch=False, dispatch_state=None, port=0):
     key = secrets.token_urlsafe(32)
     state = dispatch_state if dispatch_state is not None else {"active": bool(dispatch), "error": None}
 
@@ -112,15 +112,17 @@ def server(op, dispatch=False, dispatch_state=None):
             except Exception:
                 self.respond(500, {"error": "operation failed"})
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.daemon_threads = True
     srv.address = f"127.0.0.1:{srv.server_port}"
     return srv, key
 
 
-def serve(op, dispatch):
+def serve(op, dispatch, port=0, open_browser=True, duration_s=None):
+    if duration_s is not None and not 0 < duration_s <= threading.TIMEOUT_MAX:
+        raise ValueError("invalid demo duration")
     dispatch_state = {"active": bool(dispatch), "error": None}
-    srv, key = server(op, dispatch, dispatch_state=dispatch_state)
+    srv, key = server(op, dispatch, dispatch_state=dispatch_state, port=port)
     stop = threading.Event()
 
     def worker():
@@ -139,10 +141,19 @@ def serve(op, dispatch):
 
     if dispatch:
         threading.Thread(target=worker, daemon=True).start()
-    print("Forum on http://" + srv.address, flush=True)
-    threading.Timer(0.3, webbrowser.open, args=("http://" + srv.address + "/#" + key,)).start()
+    if open_browser:
+        print("Forum on http://" + srv.address, flush=True)
+        threading.Timer(0.3, webbrowser.open, args=("http://" + srv.address + "/#" + key,)).start()
+    else:
+        print("FORUM_DEMO_URL=http://" + srv.address, flush=True)
+    timer = None
+    if duration_s is not None:
+        timer = threading.Timer(duration_s, srv.shutdown)
+        timer.start()
     try:
         srv.serve_forever()
     finally:
+        if timer:
+            timer.cancel()
         stop.set()
         srv.server_close()

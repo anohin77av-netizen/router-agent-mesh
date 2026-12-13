@@ -323,7 +323,10 @@ if(!$placeholder){exit 2}"""
             raise PermissionError("top-level operator only")
         self.save(task + "-request", {"agent": name, "prompt": prompt, "resume": bool(session)})
         if name in DESKTOP:
-            state = self.desktop_health(name)
+            try:
+                state = self.desktop_health(name)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise PreSendError("invalid desktop health response") from exc
             if name == "chatgpt":
                 self.prepare_chatgpt(task, state)
             use_new_chat = not (name == "gemini" and self.fresh_gemini(state))

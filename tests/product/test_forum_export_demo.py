@@ -85,3 +85,76 @@ def test_web_api_export_and_operator_cli_export_write_three_files(sample, tmp_pa
         check=True,
     )
     assert sorted(p.name for p in dest.iterdir()) == ["summary.md", "transcript.json", "verified.json"]
+
+
+def test_demo_fixture_is_sanitized_and_matches_mesh_live_01_counts():
+    from pathlib import Path
+
+    data = json.loads(Path("agent_mesh/gui_assets/demo_fixture.json").read_text(encoding="utf8"))
+    assert_sanitized_export(data)
+    assert {t["topic"] for t in data["topics"]} == {"ack", "acceptance"}
+    assert len(data["profiles"]) == 7 and len(data["posts"]) == 28
+    assert sum(r["state"] == "posted" and r["ack"] for r in data["runs"]) == 21
+
+
+def test_hydrate_demo_operator_serves_api_without_gateway(tmp_path, monkeypatch):
+    from agent_mesh.forum_demo import hydrate_demo_operator
+
+    def no_gateway(*args, **kwargs):
+        pytest.fail("gateway contacted")
+
+    monkeypatch.setattr("agent_mesh.forum_operator.Transport", no_gateway)
+    op = hydrate_demo_operator(tmp_path)
+    assert len(request_for(op, "list")["topics"]) == 2
+    assert sum(len(request_for(op, "read", topic=t)["posts"]) for t in ("ack", "acceptance")) == 28
+
+
+def test_cli_forum_demo_no_browser_exits_cleanly_without_printing_secret():
+    import re
+
+    r = subprocess.run(
+        [sys.executable, "-m", "agent_mesh.cli", "forum", "demo", "--no-browser", "--duration-s", "0.2"],
+        capture_output=True,
+        timeout=12,
+        text=True,
+        check=True,
+    )
+    assert re.fullmatch(r"FORUM_DEMO_URL=http://127\.0\.0\.1:\d+", r.stdout.strip())
+    assert "#" not in r.stderr
+
+
+def test_cli_forum_subcommands_parse_without_state_dir_collision():
+    from agent_mesh.cli import build_parser
+
+    parser = build_parser()
+    for cmd in [
+        "demo",
+        "serve cfg",
+        "pending cfg",
+        "uncertain cfg",
+        "resolve-run cfg t a 1",
+        "reset-session cfg t a",
+        "export cfg t --output out",
+    ]:
+        args = parser.parse_args(["forum", *cmd.split(), "--state-dir", "folder"])
+        assert args.state_dir == "folder" and args.forum_action == cmd.split()[0]
+
+
+def test_release_wheel_and_source_zip_include_v10_forum_assets():
+    from scripts.build_mesh_release import (
+        REQUIRED_SOURCE_ENTRIES,
+        REQUIRED_WHEEL_MODULES,
+        is_path_allowlisted,
+    )
+
+    for entry in [
+        "agent_mesh/forum_context.py",
+        "agent_mesh/forum_export.py",
+        "agent_mesh/forum_demo.py",
+        "agent_mesh/gui_assets/demo_fixture.json",
+    ]:
+        assert (
+            is_path_allowlisted(entry)
+            and entry in REQUIRED_SOURCE_ENTRIES
+            and entry in REQUIRED_WHEEL_MODULES
+        )

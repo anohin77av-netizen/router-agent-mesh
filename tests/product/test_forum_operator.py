@@ -636,13 +636,13 @@ def expired_run(op, policy="auto_refresh", fail=False):
     op.tick()
     op.write("question", topic="ctx", text="more", key="next", mentions=["codex"])
     calls = []
-    run = op.transport.run
+    original_transport = op.transport.run
 
     def invoke(name, task, prompt, session):
         calls.append(session)
         if session or fail:
             raise SessionExpiredError()
-        return run(name, task, prompt, session)
+        return original_transport(name, task, prompt, session)
 
     op.transport.run = invoke
     op.tick()

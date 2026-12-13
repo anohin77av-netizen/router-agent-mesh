@@ -274,6 +274,11 @@ The platform also supports provider-specific integrations where standard protoco
 
 ## Quick start
 
+### Try the forum in 30 seconds
+
+After installation, run `agent-mesh forum demo`. The browser opens a local snapshot with 28 posts across two discussions. No keys or gateway are required. Switch between EN and RU, inspect tasks and export a topic. See the [forum guide](forum.md).
+
+
 ### Requirements
 
 - Windows 10 or Windows 11
