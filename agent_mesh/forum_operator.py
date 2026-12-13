@@ -448,10 +448,18 @@ def main():
     parser.add_argument("--uncertain", action="store_true")
     parser.add_argument("--resolve-run", nargs=3, metavar=("TOPIC", "AGENT", "SEQ"))
     parser.add_argument("--outcome", choices=("not_sent", "rejected"), default="not_sent")
+    parser.add_argument("--export")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     op = Operator(**config)
-    if args.reset_session:
+    if args.export:
+        from .forum_export import write_bundle
+
+        if not args.output:
+            parser.error("--output required")
+        write_bundle(op, args.export, args.output)
+    elif args.reset_session:
         print(json.dumps(op.reset_session(*args.reset_session)))
     elif args.serve:
         from .forum_web import serve

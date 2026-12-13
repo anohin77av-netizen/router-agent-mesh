@@ -73,6 +73,12 @@ def server(op, dispatch=False, dispatch_state=None):
                 elif action == "read":
                     result = op.read(project=op.project, **a)
                     result["meter"] = op.snapshot(a["topic"])
+                elif action == "reset_session":
+                    result = op.reset_session(a["topic"], a["agent"])
+                elif action == "export":
+                    from .forum_export import export_topic_bundle
+
+                    result = export_topic_bundle(op, a["topic"])
                 elif action == "open":
                     result = op.open(**a)
                 elif action == "retry":

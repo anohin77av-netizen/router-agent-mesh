@@ -699,3 +699,72 @@ def test_desktop_health_fails_fast_on_non_win32_without_powershell(op, monkeypat
     op.open("ui", "test", 5000, ["ux"])
     op.tick()
     assert op.snapshot("ui")["runs"][0]["state"] == "not_sent"
+
+
+def request_for(op, action=None, path="/api", **args):
+    srv, key = server(op, dispatch_state={"active": False, "error": "paused"})
+    thread = threading.Thread(target=srv.serve_forever, args=(0.01,))
+    thread.start()
+    try:
+        origin = "http://" + srv.address
+        req = Request(
+            origin + path,
+            data=json.dumps(dict(action=action, **args)).encode() if action else None,
+            headers={"Authorization": "Bearer " + key, "Origin": origin, "Content-Type": "application/json"},
+        )
+        with urlopen(req, timeout=4) as r:
+            assert r.status == 200
+            return json.load(r) if action else (r.read().decode(), r.headers["Content-Security-Policy"])
+    finally:
+        srv.shutdown()
+        thread.join()
+        srv.server_close()
+
+
+def test_web_ui_defaults_to_english_i18n_and_preserves_csp(op):
+    html, csp = request_for(op, path="/")
+    js = request_for(op, path="/app.js")[0]
+    css = request_for(op, path="/style.css")[0]
+    assert 'lang="en"' in html and "I18N" in js and "ru" in js and "forumLang" in js
+    assert csp and "<script>" not in html and "https://" not in html + js + css
+
+
+def test_web_api_read_exposes_tasks_objections_and_session_fingerprint(op):
+    op.open("one", "test", 6000, ["api"])
+    op.tick()
+    d = request_for(op, "read", topic="one")
+    r = d["meter"]["runs"][0]
+    assert r["has_session"] and len(r["session_fingerprint"]) == 12
+    assert "tasks" in d and "objections" in d and "codex-session" not in str(d)
+
+
+def test_web_api_reset_session_and_dispatch_error_payload(op):
+    op.open("one", "test", 6000, ["api"])
+    op.tick()
+    assert request_for(op, "reset_session", topic="one", agent="codex")["cleared_runs"] == 1
+    assert request_for(op, "list")["dispatch_error"] == "paused"
+
+
+def test_web_ui_assets_contain_tasks_objection_chips_and_alert_hooks(op):
+    html = request_for(op, path="/")[0]
+    js = request_for(op, path="/app.js")[0]
+    assert all(k in html and k in js for k in ("tasks", "dispatchAlert", "objections"))
+    assert all(k in js for k in ("data-seq", "Verify", "Reject", "reset_session", "t.latest", "t.sha256"))
+
+
+def test_operator_cli_reset_session_command(op, tmp_path):
+    import subprocess
+    import sys
+
+    op.open("one", "test", 6000, ["api"])
+    op.tick()
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(dict(path=str(op.path), workspace=str(tmp_path), project=op.project, profiles=op.profiles))
+    )
+    r = subprocess.run(
+        [sys.executable, "-m", "agent_mesh.forum_operator", str(cfg), "--reset-session", "one", "codex"],
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(r.stdout)["reset"]
