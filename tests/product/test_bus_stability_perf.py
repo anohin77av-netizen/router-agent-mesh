@@ -32,6 +32,7 @@ def _make_key(ws: Path, owner: str = "op1") -> SessionPoolKey:
     )
 
 
+@pytest.mark.windows_only
 def test_rc_a1_a2_cli_flags_before_subcommand_and_exec_bytes(tmp_path: Path):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -298,6 +299,7 @@ def test_stab_delta_03_shutdown_during_start_never_yields_and_closes_client(tmp_
 
 
 
+@pytest.mark.windows_only
 def test_stab_exec_05_long_state_path_runs_via_public_cli(tmp_path: Path):
     # Long attempt/state paths (> MAX_PATH) must work; only the process *cwd* (workspace) is limited.
     ws = tmp_path / "ws"
@@ -313,6 +315,7 @@ def test_stab_exec_05_long_state_path_runs_via_public_cli(tmp_path: Path):
     assert proc.stdout.strip() == "42"
 
 
+@pytest.mark.windows_only
 def test_stab_exec_05_overlong_workspace_is_rejected_with_clear_reason(tmp_path: Path):
     ws = tmp_path / ("W" * 120) / ("V" * 120)
     ws.mkdir(parents=True)
@@ -563,6 +566,7 @@ def test_rc_d2_acp_client_call_acp_preserves_session_updates_and_handles_callbac
     assert [u.get("step") for u in seen_updates] == ["early", "turn"]
 
 
+@pytest.mark.windows_only
 def test_direct_spawn_pre_meta_fault_injection_records_guardian_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from agent_mesh.execution import ExecutionManager
     import agent_mesh.qwen_detach_spawn as qds
@@ -596,6 +600,7 @@ def test_direct_spawn_pre_meta_fault_injection_records_guardian_identity(tmp_pat
     assert res.execution["cleanup_state"] == "verified"
 
 
+@pytest.mark.windows_only
 def test_stab_meta_race_07_parent_bootstrap_never_clobbers_guardian_meta(tmp_path: Path):
     from agent_mesh.execution import ExecutionManager
     from agent_mesh.guardian import read_json

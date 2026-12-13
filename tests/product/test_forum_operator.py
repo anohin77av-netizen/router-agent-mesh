@@ -46,6 +46,7 @@ def op(tmp_path):
     )
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_budget_and_resume(op):
     assert rank(op.profiles, ["api", "test"]) == ["codex", "grok"]
     op.open("small", "test", 1, ["api"])
@@ -72,6 +73,7 @@ def test_budget_and_resume(op):
     assert len(op.transport.calls) == 2
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_untrusted_post_does_not_launch_or_repeat(op):
     op.open("a", "hello", 5000, ["ux"])
     from agent_mesh.forum import call
@@ -160,6 +162,7 @@ def test_stale_delivery_does_not_duplicate_effect(op):
     assert b.ack_inbox(first["msg_id"], next_msg["delivery_id"], recipient="codex")
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_invalid_topic_cannot_consume_limit(op):
     with pytest.raises(ValueError):
         op.open("bad", "X" * 241, 1, ["api"])
@@ -185,6 +188,7 @@ def test_desktop_chrome_and_markers():
         parse_reply(text, "F12345679")
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_unknown_outcome_blocks_new_work_after_restart(op):
     # Non-idempotent ambiguous work must remain blocked across restarts.
     op.open("hold", "run", 4000, ["api"])
@@ -200,6 +204,7 @@ def test_unknown_outcome_blocks_new_work_after_restart(op):
     assert new.transport.calls == []
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_post_commit_crash_reconciles_lane_and_unblocks_agent(op):
     from agent_mesh import forum
 
@@ -241,6 +246,7 @@ def test_post_commit_crash_reconciles_lane_and_unblocks_agent(op):
     assert op.transport.calls[0][0] == "codex"
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_pre_send_error_marks_not_sent_without_locking_lane(op):
     op.open("presend", "desktop busy", 6000, ["ux"])
 
@@ -335,6 +341,7 @@ def test_build_release_allowlists_open_forum_cmd():
     assert is_path_allowlisted("scripts/open_forum.cmd")
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_dsh_presend_catalog_errors_raise_presend_error_without_locking_lane(tmp_path, monkeypatch):
     from agent_mesh import forum_transport as ft
 
@@ -379,6 +386,7 @@ def test_dsh_presend_catalog_errors_raise_presend_error_without_locking_lane(tmp
     assert [r["state"] for r in op_dsh.snapshot("d1")["runs"]] == ["not_sent", "posted"]
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_configurable_prompt_style_and_claude_and_dsh_acp_opt_in(tmp_path, monkeypatch):
     from agent_mesh.forum_transport import ACP, PROFILES, uses_acp
 
@@ -432,6 +440,7 @@ def test_configurable_prompt_style_and_claude_and_dsh_acp_opt_in(tmp_path, monke
         )
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_uncertain_list_and_explicit_operator_resolve_unblocks_lane(op):
     op.open("stuck", "stuck run", 6000, ["api"])
 
@@ -456,6 +465,7 @@ def test_uncertain_list_and_explicit_operator_resolve_unblocks_lane(op):
         op.resolve_run("stuck", "codex", uncertain[0]["seq"], outcome="not_sent")
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_retry_run_requeues_not_sent_and_rejected_and_web_api_actions(op):
     from agent_mesh import forum
 
@@ -591,6 +601,7 @@ def test_retry_run_requeues_not_sent_and_rejected_and_web_api_actions(op):
         t.join()
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_operator_deliver_packs_thread_context_and_enforces_prompt_cap(op):
     op.prompt_style["context_tokens"] = 256
     op.open("ctx", "review", 5000, ["api"])
@@ -601,6 +612,7 @@ def test_operator_deliver_packs_thread_context_and_enforces_prompt_cap(op):
     )
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_operator_deliver_triggers_budget_state_with_context_overhead(op):
     op.open("ctx", "review", op.prompt_style["max_reply_tokens"] + 100, ["api"])
     op.tick()
@@ -646,22 +658,26 @@ def expired_run(op, policy="auto_refresh", fail=False):
     return calls, op.snapshot("ctx")["runs"][-1]
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_acp_auto_refresh_retries_once_with_none_session_and_records_flag(op):
     calls, r = expired_run(op)
     assert calls == ["codex-session", None] and r["state"] == "posted" and r["session_refreshed"] == 1
     assert op.transport.receipts[-1]["session_refreshed"] and "session" not in r
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_acp_auto_refresh_stops_after_single_retry_on_double_failure(op):
     calls, r = expired_run(op, fail=True)
     assert calls == ["codex-session", None] and r["state"] == "uncertain" and not r["has_session"]
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_acp_strict_policy_rejects_expired_session_without_retry(op):
     calls, r = expired_run(op, "strict")
     assert calls == ["codex-session"] and r["state"] == "uncertain" and not r["has_session"]
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_reset_session_clears_stored_sessions_without_losing_posts(op):
     op.open("ctx", "review", 10000, ["api"])
     op.tick()
@@ -673,6 +689,7 @@ def test_reset_session_clears_stored_sessions_without_losing_posts(op):
     assert op.transport.calls[-1][1] is None and "verified test recommendation" in op.transport.calls[-1][2]
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_forum_runs_schema_migration_and_positional_insert_safety(op):
     with op.db() as db:
         db.execute("ALTER TABLE forum_runs DROP COLUMN session_refreshed")
@@ -683,6 +700,7 @@ def test_forum_runs_schema_migration_and_positional_insert_safety(op):
         assert op.snapshot(key)["runs"][0]["state"] == state
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_desktop_health_fails_fast_on_non_win32_without_powershell(op, monkeypatch):
     import sys
     import subprocess
@@ -726,6 +744,7 @@ def test_web_ui_defaults_to_english_i18n_and_preserves_csp(op):
     assert csp and "<script>" not in html and "https://" not in html + js + css
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_web_api_read_exposes_tasks_objections_and_session_fingerprint(op):
     op.open("one", "test", 6000, ["api"])
     op.tick()
@@ -735,6 +754,7 @@ def test_web_api_read_exposes_tasks_objections_and_session_fingerprint(op):
     assert "tasks" in d and "objections" in d and "codex-session" not in str(d)
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_web_api_reset_session_and_dispatch_error_payload(op):
     op.open("one", "test", 6000, ["api"])
     op.tick()
@@ -751,6 +771,7 @@ def test_web_ui_assets_contain_tasks_objection_chips_and_alert_hooks(op):
     )
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_operator_cli_reset_session_command(op, tmp_path):
     import subprocess
     import sys

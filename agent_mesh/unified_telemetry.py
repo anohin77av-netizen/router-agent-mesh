@@ -7,11 +7,9 @@ from collections.abc import Mapping
 from contextlib import closing
 import json
 import math
-import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
 import time
 from typing import Any
 
@@ -186,10 +184,12 @@ def collect_unified_telemetry(
     tool_audit_db: Path | str | None = None,
     hook_events_path: Path | str | None = None,
 ) -> dict[str, Any]:
+    from .platform_paths import user_state_base
+
     state = Path(state_dir).resolve()
     audit_path = (
         Path(tool_audit_db) if tool_audit_db is not None else
-        Path(os.getenv("LOCALAPPDATA") or tempfile.gettempdir()) / "router_v6" / "tool_audit.db"
+        user_state_base() / "router_v6" / "tool_audit.db"
     )
     return {
         "schema_version": 1,
@@ -256,11 +256,9 @@ def _redact_extra_mapping(extra: Mapping[str, Any] | None) -> dict[str, Any] | N
 
 
 def default_bus_worker_runs_path() -> Path:
-    return (
-        Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
-        / "router_v6"
-        / "bus_worker_runs.jsonl"
-    )
+    from .platform_paths import user_state_base
+
+    return user_state_base() / "router_v6" / "bus_worker_runs.jsonl"
 
 
 def record_bus_worker_run(

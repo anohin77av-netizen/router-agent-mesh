@@ -174,6 +174,7 @@ def test_gateway_cannot_turn_missing_or_unknown_proof_into_verified(tmp_path: Pa
         assert actual["complete_tree"] is False
 
 
+@pytest.mark.windows_only
 def test_live_gateway_attempt_and_guardian_evidence_have_one_identity(tmp_path: Path):
     from agent_mesh.execution import ExecutionManager
 

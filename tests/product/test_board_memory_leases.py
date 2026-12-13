@@ -136,6 +136,7 @@ def test_memory_store_provenance_and_cas_revisions(tmp_path: Path):
 
 # --- I08: Fenced File Leases Tests ---
 
+@pytest.mark.windows_only
 def test_file_leases_canonicalization_and_fencing(tmp_path: Path):
     table = FileLeaseTable(db_path=tmp_path / "leases.sqlite3")
 

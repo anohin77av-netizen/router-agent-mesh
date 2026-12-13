@@ -35,6 +35,7 @@ def configured_server(tmp_path):
     return server, service, workspace, output, session["sessionId"]
 
 
+@pytest.mark.windows_only
 def test_configured_prompt_executes_real_peer_and_preserves_blocks(tmp_path):
     import json
     server, service, workspace, output, session = configured_server(tmp_path)
@@ -57,6 +58,7 @@ def test_configured_prompt_executes_real_peer_and_preserves_blocks(tmp_path):
     assert server._clients == {}
 
 
+@pytest.mark.windows_only
 def test_cancel_active_real_peer_preserves_confirmed_stop(tmp_path):
     import threading
     import time
@@ -129,6 +131,7 @@ def test_acp_public_main_constructs_real_service_and_wires_profile(tmp_path, mon
 
 
 
+@pytest.mark.windows_only
 def test_configured_profile_id_loads_from_same_workspace(tmp_path):
     import json
     server, service, workspace, output, session = configured_server(tmp_path)
@@ -142,6 +145,7 @@ def test_configured_profile_id_loads_from_same_workspace(tmp_path):
     assert (workspace / "peer_prompt.json").exists()
 
 
+@pytest.mark.windows_only
 def test_real_peer_inherits_leaf_context_and_drops_operator_environment(tmp_path, monkeypatch):
     import json
     import os
@@ -186,6 +190,7 @@ def test_observer_cannot_launch_configured_acp_provider(tmp_path):
 
 
 
+@pytest.mark.windows_only
 def test_real_public_acp_module_executes_prompt_then_exits_cleanly_at_eof(tmp_path):
     import json
     import os

@@ -12,6 +12,7 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -32,6 +33,8 @@ from .events import EventProvenance, NormalizedMeshEvent, redact_secrets
 from .execution import ExecutionManager
 from .process_control import ProcessObservation, ProcessState
 from .task_store import TaskBook
+
+logger = logging.getLogger(__name__)
 
 
 class TaskService:
@@ -496,7 +499,7 @@ class TaskService:
                 provenance=EventProvenance.AGENT_REPORTED,
             )
         except Exception:
-            pass
+            logger.warning("failed to record legacy mesh event %s for task %s", event_type, task_id, exc_info=True)
 
     def get_mesh_events(
         self,

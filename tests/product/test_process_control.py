@@ -141,6 +141,7 @@ def test_observe_process_transitions_mocked():
     assert obs_zero.verified_exited is False
 
 
+@pytest.mark.windows_only
 def test_current_process_identity():
     ident = current_process_identity()
     assert ident.valid is True
@@ -148,6 +149,7 @@ def test_current_process_identity():
     assert ident.creation_time > 0
 
 
+@pytest.mark.windows_only
 def test_owned_process_open_and_observe_current():
     ident = current_process_identity()
     with OwnedProcess.open(ident, can_terminate=False) as owned:

@@ -96,6 +96,7 @@ def wait_task(service, task_id, predicate, timeout=10):
     raise AssertionError(f'task did not reach requested state: {task}')
 
 
+@pytest.mark.windows_only
 def test_operator_real_dispatch_is_canonical_and_commit_is_idempotent(operator_server):
     cookie, csrf = login(operator_server)
     service = operator_server._httpd.operator_service
@@ -113,6 +114,7 @@ def test_operator_real_dispatch_is_canonical_and_commit_is_idempotent(operator_s
     assert task_id in json.dumps(viewed)
 
 
+@pytest.mark.windows_only
 def test_operator_live_cancel_uses_canonical_cleanup(operator_server):
     service = operator_server._httpd.operator_service
     service.profiles['long'] = (sys.executable, '-c', 'import time;time.sleep(60)')

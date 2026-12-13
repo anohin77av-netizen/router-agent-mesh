@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import msvcrt
 import os
 from pathlib import Path
 import queue
@@ -157,6 +156,8 @@ class GuardianControlServer:
                 return
 
             self.job = WindowsJob(self.job_name)
+
+            import msvcrt
 
             try:
                 stdin_r, self.stdin_w = os.pipe()

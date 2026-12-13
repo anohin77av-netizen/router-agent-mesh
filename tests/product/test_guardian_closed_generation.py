@@ -4,6 +4,7 @@ import pytest
 from agent_mesh.guardian_control import GuardianControlServer
 
 
+@pytest.mark.windows_only
 def test_guardian_rejects_restart_after_positive_close(tmp_path):
     server = GuardianControlServer('closed-generation', tmp_path / 'run',
         [sys.executable, '-c', 'import time; time.sleep(30)'], cancel_grace_s=2)
