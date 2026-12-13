@@ -63,15 +63,39 @@ BUILDERS_PRIVATE = frozenset(
     }
 )
 
-HOOKS_PUBLIC = MODELS_PUBLIC | BUILDERS_PUBLIC
-FACADE_PUBLIC = HOOKS_PUBLIC | frozenset({"GatewayContractHook"})
+SCOPE_PUBLIC = frozenset(
+    {
+        "can_access_operator_tool",
+        "effective_scopes",
+        "enforce_exposure_and_modules",
+        "idempotency_stripe_lock",
+        "mirror_permit_to_ledger",
+        "record_break_glass_audit",
+        "resolve_cancel_capability",
+    }
+)
+
+DISCOVERY_PUBLIC = frozenset(
+    {
+        "capability_schema",
+        "catalog_index",
+        "dispatch_capability_handler",
+        "get_exposed_tools_for_context",
+        "validate_modular_arguments",
+    }
+)
+
+HOOKS_PUBLIC = MODELS_PUBLIC | BUILDERS_PUBLIC | SCOPE_PUBLIC | DISCOVERY_PUBLIC
+FACADE_PUBLIC = MODELS_PUBLIC | BUILDERS_PUBLIC | frozenset({"GatewayContractHook"})
 
 
 def test_reexports_preserve_object_identity() -> None:
     import agent_mesh.gateway_contract_hook as facade
     import agent_mesh.hooks as hooks
     import agent_mesh.hooks.contract_builders as builders
+    import agent_mesh.hooks.contract_discovery as discovery
     import agent_mesh.hooks.contract_models as models
+    import agent_mesh.hooks.contract_scope as scope
 
     for name in MODELS_PUBLIC:
         assert getattr(models, name) is getattr(hooks, name)
@@ -80,6 +104,12 @@ def test_reexports_preserve_object_identity() -> None:
     for name in BUILDERS_PUBLIC:
         assert getattr(builders, name) is getattr(hooks, name)
         assert getattr(hooks, name) is getattr(facade, name)
+
+    for name in SCOPE_PUBLIC:
+        assert getattr(scope, name) is getattr(hooks, name)
+
+    for name in DISCOVERY_PUBLIC:
+        assert getattr(discovery, name) is getattr(hooks, name)
 
     for name in MODELS_PRIVATE:
         assert getattr(models, name) is getattr(facade, name)
@@ -104,11 +134,15 @@ def test_all_complete_unique_and_resolvable() -> None:
     import agent_mesh.gateway_contract_hook as facade
     import agent_mesh.hooks as hooks
     import agent_mesh.hooks.contract_builders as builders
+    import agent_mesh.hooks.contract_discovery as discovery
     import agent_mesh.hooks.contract_models as models
+    import agent_mesh.hooks.contract_scope as scope
 
     expected_sets = (
         (models, MODELS_PUBLIC),
         (builders, BUILDERS_PUBLIC),
+        (scope, SCOPE_PUBLIC),
+        (discovery, DISCOVERY_PUBLIC),
         (hooks, HOOKS_PUBLIC),
         (facade, FACADE_PUBLIC),
     )
@@ -128,6 +162,8 @@ def test_leaf_import_does_not_load_facade(tmp_path: Path) -> None:
         "import sys; "
         "import agent_mesh.hooks.contract_models; "
         "import agent_mesh.hooks.contract_builders; "
+        "import agent_mesh.hooks.contract_scope; "
+        "import agent_mesh.hooks.contract_discovery; "
         "import agent_mesh.hooks; "
         "assert 'agent_mesh.gateway_contract_hook' not in sys.modules, "
         "f'Unexpected facade import: {sorted(m for m in sys.modules if \"gateway_contract_hook\" in m)}'"
@@ -165,6 +201,8 @@ def test_import_has_no_runtime_side_effects(tmp_path: Path) -> None:
         "sys.addaudithook(guard)\n"
         "import agent_mesh.hooks.contract_models\n"
         "import agent_mesh.hooks.contract_builders\n"
+        "import agent_mesh.hooks.contract_scope\n"
+        "import agent_mesh.hooks.contract_discovery\n"
         "import agent_mesh.hooks\n"
         "import agent_mesh.gateway_contract_hook\n"
     )

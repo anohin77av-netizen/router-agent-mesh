@@ -8,6 +8,13 @@ from .contract_builders import (
     operator_default_scopes_for_catalog as operator_default_scopes_for_catalog,
     wp4_production_enforce_requested as wp4_production_enforce_requested,
 )
+from .contract_discovery import (
+    capability_schema as capability_schema,
+    catalog_index as catalog_index,
+    dispatch_capability_handler as dispatch_capability_handler,
+    get_exposed_tools_for_context as get_exposed_tools_for_context,
+    validate_modular_arguments as validate_modular_arguments,
+)
 from .contract_models import (
     BREAK_GLASS_CANCEL_REASON as BREAK_GLASS_CANCEL_REASON,
     CANCEL_CANONICAL_ID as CANCEL_CANONICAL_ID,
@@ -18,6 +25,15 @@ from .contract_models import (
     ContractHookRejection as ContractHookRejection,
     ContractPostDispatchResult as ContractPostDispatchResult,
     DispatchPlan as DispatchPlan,
+)
+from .contract_scope import (
+    can_access_operator_tool as can_access_operator_tool,
+    effective_scopes as effective_scopes,
+    enforce_exposure_and_modules as enforce_exposure_and_modules,
+    idempotency_stripe_lock as idempotency_stripe_lock,
+    mirror_permit_to_ledger as mirror_permit_to_ledger,
+    record_break_glass_audit as record_break_glass_audit,
+    resolve_cancel_capability as resolve_cancel_capability,
 )
 
 __all__ = [
@@ -32,6 +48,18 @@ __all__ = [
     "VALID_CAPABILITY_MODULES",
     "build_wp2_enforce_capabilities",
     "build_wp4_production_enforce_capabilities",
+    "can_access_operator_tool",
+    "capability_schema",
+    "catalog_index",
+    "dispatch_capability_handler",
+    "effective_scopes",
+    "enforce_exposure_and_modules",
+    "get_exposed_tools_for_context",
+    "idempotency_stripe_lock",
+    "mirror_permit_to_ledger",
     "operator_default_scopes_for_catalog",
+    "record_break_glass_audit",
+    "resolve_cancel_capability",
+    "validate_modular_arguments",
     "wp4_production_enforce_requested",
 ]
