@@ -58,6 +58,10 @@ REQUIRED_WHEEL_MODULES = (
     "agent_mesh/gui_assets/forum.html",
     "agent_mesh/gui_assets/forum.js",
     "agent_mesh/gui_assets/forum.css",
+    "agent_mesh/forum_context.py",
+    "agent_mesh/forum_export.py",
+    "agent_mesh/forum_demo.py",
+    "agent_mesh/gui_assets/demo_fixture.json",
     "agent_mesh/qwen_detach_spawn.py",
     "agent_mesh/runtime_config.py",
     "agent_mesh/task_store.py",
@@ -105,6 +109,7 @@ ALLOWLIST_PATTERNS = (
     "agent_mesh/gui_assets/*.html",
     "agent_mesh/gui_assets/*.js",
     "agent_mesh/gui_assets/*.css",
+    "agent_mesh/gui_assets/*.json",
     "scripts/build_mesh_release.py",
     "scripts/verify_mesh_install.py",
     "scripts/open_forum.cmd",
@@ -298,6 +303,8 @@ def _glob_match(norm: str, pattern: str) -> bool:
 
 def is_path_allowlisted(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
+    if norm.startswith("agent_mesh/gui_assets/") and norm.endswith(".json"):
+        return norm == "agent_mesh/gui_assets/demo_fixture.json"
     # Check denylist first
     for deny in DENYLIST_PATTERNS:
         if fnmatch.fnmatch(norm, deny):
@@ -355,6 +362,12 @@ REQUIRED_SOURCE_ENTRIES = (
     "agent_mesh/gui_assets/forum.html",
     "agent_mesh/gui_assets/forum.js",
     "agent_mesh/gui_assets/forum.css",
+    "agent_mesh/forum_context.py",
+    "agent_mesh/forum_export.py",
+    "agent_mesh/forum_demo.py",
+    "agent_mesh/gui_assets/demo_fixture.json",
+    "tests/product/test_forum_context.py",
+    "tests/product/test_forum_export_demo.py",
     "docs/agent_mesh/gui.md",
     "tests/product/test_gui_server.py",
     "tests/product/test_gui_viewmodel.py",

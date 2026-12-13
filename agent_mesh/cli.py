@@ -1205,6 +1205,66 @@ def cmd_chatgpt_submit_manual(args: argparse.Namespace) -> int:
     return 0 if status == 200 else 1
 
 
+def cmd_forum_demo(args):
+    from .forum_demo import run_demo
+
+    run_demo(state_dir=getattr(args, "state_dir", None), port=args.port,
+             open_browser=not args.no_browser, duration_s=args.duration_s)
+    return 0
+
+
+def cmd_forum(args):
+    from .forum_operator import Operator
+    from .forum_export import write_bundle
+    from .forum_web import serve
+
+    action = args.forum_action
+    if action == "demo":
+        return cmd_forum_demo(args)
+    op = Operator(**json.loads(Path(args.config).read_text(encoding="utf-8-sig")))
+    if action == "serve":
+        serve(op, args.dispatch, port=args.port)
+        return 0
+    if action == "export":
+        write_bundle(op, args.topic, args.output)
+        return 0
+    if action == "pending":
+        result = op.pending()
+    elif action == "uncertain":
+        result = op.list_uncertain()
+    elif action == "resolve-run":
+        result = op.resolve_run(args.topic, args.agent, args.seq, outcome=args.outcome)
+    else:
+        result = op.reset_session(args.topic, args.agent)
+    print(json.dumps(result))
+    return 0
+
+
+def add_forum_parser(subparsers, common):
+    forum = subparsers.add_parser("forum", parents=[common], help="Offline demo and local forum operator")
+    actions = forum.add_subparsers(dest="forum_action", required=True)
+    for name in ("demo", "serve", "pending", "uncertain", "resolve-run", "reset-session", "export"):
+        cmd = actions.add_parser(name, parents=[common])
+        if name != "demo":
+            cmd.add_argument("config")
+        if name in ("serve", "demo"):
+            cmd.add_argument("--port", type=int, default=0)
+        if name == "demo":
+            cmd.add_argument("--no-browser", action="store_true")
+            cmd.add_argument("--duration-s", type=float)
+        if name == "serve":
+            cmd.add_argument("--dispatch", action="store_true")
+        if name in ("resolve-run", "reset-session", "export"):
+            cmd.add_argument("topic")
+        if name in ("resolve-run", "reset-session"):
+            cmd.add_argument("agent")
+        if name == "resolve-run":
+            cmd.add_argument("seq", type=int)
+            cmd.add_argument("--outcome", choices=("not_sent", "rejected"), default="not_sent")
+        if name == "export":
+            cmd.add_argument("--output", required=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--workspace", default=argparse.SUPPRESS, help="Execution workspace directory (must exist)")
@@ -1218,6 +1278,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version="router-agent-mesh 0.2.0")
 
     subparsers = parser.add_subparsers(dest="subcommand", metavar="<command>")
+
+    add_forum_parser(subparsers, common)
 
     # init
     p_init = subparsers.add_parser("init", parents=[common], help="Initialize runtime directories and credentials.")
@@ -1445,6 +1507,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     handlers = {
+        "forum": cmd_forum,
         "init": cmd_init,
         "doctor": cmd_doctor,
         "telemetry": cmd_telemetry,

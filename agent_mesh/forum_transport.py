@@ -1,5 +1,6 @@
 """Bounded top-level Mesh transports. Do not call from a delegated client."""
 
+import sys
 import hashlib
 import json
 import os
@@ -22,6 +23,25 @@ PROFILES = ACP | DESKTOP | {"dsh"}
 def uses_acp(name):
     return name in ACP or (
         name == "dsh" and os.environ.get("MESH_FORUM_DSH_ACP", "").strip().lower() in {"1", "true", "yes"}
+    )
+
+
+class SessionExpiredError(RuntimeError):
+    pass
+
+
+def expired(error):
+    if isinstance(error, list):
+        return any(expired(v) for v in error)
+    if isinstance(error, dict):
+        return str(error.get("code")) == "-32002" or any(
+            expired(error.get(k)) for k in ("message", "error", "error_cause")
+        )
+    if not isinstance(error, str):
+        return False
+    return any(
+        s in str(error).lower()
+        for s in ("-32002", "sessionid", "session not found", "unknown session", "invalid session")
     )
 
 
@@ -96,9 +116,16 @@ class Transport:
         b.endpoint_url = self.config.gateway_url.rstrip("/") + "/a2a/v1"
         frame = dict(jsonrpc="2.0", id=task, method=method, params=params)
         ok, r, err = b._forward_rpc(frame, timeout_s=timeout)
-        self.save(task + "-" + method.split("/")[-1], dict(response=r, error=err))
+        label = task + "-" + method.split("/")[-1]
+        previous = self.folder / (label + ".json")
+        if previous.exists() and not (self.folder / (label + "-initial.json")).exists():
+            self.save(label + "-initial", json.loads(previous.read_text(encoding="utf8")))
+        self.save(label, dict(response=r, error=err))
         if not ok or not r or "error" in r:
-            raise RuntimeError("mesh rpc rejected")
+            error = (r or {}).get("error") or err
+            if expired(error):
+                raise SessionExpiredError("session expired")
+            raise RuntimeError("mesh rpc rejected: provider error")
         return r["result"]
 
     def dsh(self, task, prompt):
@@ -280,17 +307,26 @@ if(!$placeholder){exit 2}"""
             raise RuntimeError("desktop bridge failed")
         return json.loads(r["result"]["content"][0]["text"])
 
+    def desktop_health(self, name):
+        if sys.platform != "win32":
+            raise PreSendError("desktop transport requires Windows UIA")
+        try:
+            state = self.ui(name, "health-" + name)
+        except RuntimeError as exc:
+            raise PreSendError(str(exc)) from exc
+        if not state.get("ok") or state.get("generating") or state.get("composer_text", "").strip():
+            raise PreSendError("desktop unavailable or busy")
+        return state
+
     def run(self, name, task, prompt, session=None):
         if name not in PROFILES or is_leaf_context():
             raise PermissionError("top-level operator only")
         self.save(task + "-request", {"agent": name, "prompt": prompt, "resume": bool(session)})
         if name in DESKTOP:
             try:
-                state = self.ui(name, task)
-            except RuntimeError as exc:
-                raise PreSendError(str(exc)) from exc
-            if not state.get("ok") or state.get("generating") or state.get("composer_text", "").strip():
-                raise PreSendError("desktop unavailable or busy")
+                state = self.desktop_health(name)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise PreSendError("invalid desktop health response") from exc
             if name == "chatgpt":
                 self.prepare_chatgpt(task, state)
             use_new_chat = not (name == "gemini" and self.fresh_gemini(state))
@@ -340,6 +376,8 @@ if(!$placeholder){exit 2}"""
             time.sleep(2)
             r = self.rpc("tasks/get", dict(id=task), task)
         if r["status"]["state"] != "completed":
+            if session and expired([r["status"], r.get("error_cause"), r.get("error")]):
+                raise SessionExpiredError("session expired")
             raise RuntimeError("task " + r["status"]["state"])
         item = r["artifacts"][0]["parts"][0]["data"]
         if item.get("exitCode", 0) != 0 or item.get("status") in ("error", "failed", "timeout"):
@@ -347,7 +385,7 @@ if(!$placeholder){exit 2}"""
         if item.get("profile_id") != name + "_acp":
             raise RuntimeError("profile mismatch")
         if session and item.get("session_id") != session:
-            raise RuntimeError("unexpected new session")
+            raise SessionExpiredError("unexpected new session")
         uri = urlparse(item["artifact_uri"])
         if uri.scheme != "file" or uri.netloc:
             raise RuntimeError("unexpected artifact location")

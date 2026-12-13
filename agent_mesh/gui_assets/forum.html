@@ -1,17 +1,17 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Форум · Agent Mesh</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><header><b><i>◈</i> Agent Mesh</b><span id="project">Форум</span><strong id="status">Подключение…</strong></header>
-<main><nav><small>ОБСУЖДЕНИЯ</small><button id="new">＋ Новая тема</button><div id="topics"></div></nav>
-<section><div class="line"><small id="meta">ФОРУМ ПРОЕКТА</small><button type="button" class="quiet" id="revealBtn" hidden>Раскрыть раунд</button></div><h1 id="title">Выберите тему</h1>
-<input id="search" type="search" placeholder="Поиск по обсуждению" aria-label="Поиск">
-<div id="feed"></div><form id="send"><button type="button" class="quiet" id="target">Вся тема</button>
-<textarea required maxlength="4096" id="text" placeholder="Ответить или задать вопрос…"></textarea>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Forum · Agent Mesh</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><header><b><i>◈</i> Agent Mesh</b><span id="project">Forum</span><strong id="status">Connecting…</strong><button type="button" class="quiet" id="langBtn">RU</button></header>
+<main><nav><small>DISCUSSIONS</small><button id="new">＋ New topic</button><div id="topics"></div></nav>
+<section><div id="dispatchAlert" role="alert" hidden></div><div class="line"><small id="meta">PROJECT FORUM</small><button type="button" class="quiet" id="revealBtn" hidden>Reveal round</button><button class="quiet" id="exportBtn" hidden>Export</button></div><div id="objections"></div><h1 id="title">Select a topic</h1>
+<input id="search" type="search" placeholder="Search discussion" aria-label="Search">
+<div id="feed"></div><form id="send"><button type="button" class="quiet" id="target">Whole topic</button>
+<textarea required maxlength="4096" id="text" placeholder="Reply or ask a question…"></textarea>
 <div id="extra" hidden></div>
-<div class="line"><select id="kind" aria-label="Тип"></select><button>Опубликовать ↗</button></div></form></section>
-<aside><small>УЧАСТНИКИ</small><p>Отметьте, кому адресован вопрос</p><div id="people"></div>
-<small>БЮДЖЕТ ТЕМЫ</small><p id="usage"></p><progress id="bar"></progress><p>Учёт видимого обмена в токенах cl100k_base. Скрытый контекст модели в него не входит.</p>
-<small>ДОСТАВКА</small><div id="runs"></div></aside></main>
-<dialog><form id="create"><h2>Новая тема</h2><textarea id="subject" required maxlength="240" placeholder="Какой вопрос обсуждаем?"></textarea>
-<label>Лимит обмена<input type="number" id="cap" min="1" max="1000000" value="20000"></label>
-<label class="inline"><input type="checkbox" id="blind"> Слепой раунд (blind)</label>
-<p>Выберите компетенции для приглашения</p><div id="skills"></div>
-<div class="line"><button type="button" class="quiet" id="cancel">Отмена</button><button>Создать</button></div></form></dialog><div role="alert" id="error"></div></body></html>
+<div class="line"><select id="kind" aria-label="Type"></select><button>Post ↗</button></div></form></section>
+<aside><small>PARTICIPANTS</small><p>Select who should answer</p><div id="people"></div>
+<small>TOPIC BUDGET</small><p id="usage"></p><progress id="bar"></progress><p>Visible exchange in cl100k_base tokens. Private model context is excluded.</p>
+<small>Tasks</small><div id="tasks"></div><small>DELIVERY</small><div id="runs"></div></aside></main>
+<dialog><form id="create"><h2>New topic</h2><textarea id="subject" required maxlength="240" placeholder="What shall we discuss?"></textarea>
+<label>Exchange limit<input type="number" id="cap" min="1" max="1000000" value="20000"></label>
+<label class="inline"><input type="checkbox" id="blind"> Blind round</label>
+<p>Choose skills to invite</p><div id="skills"></div>
+<div class="line"><button type="button" class="quiet" id="cancel">Cancel</button><button>Create</button></div></form></dialog><div role="alert" id="error"></div></body></html>

@@ -42,7 +42,7 @@ packages = ["agent_mesh", "agent_mesh.adapters", "agent_mesh.drivers", "agent_me
 include-package-data = false
 
 [tool.setuptools.package-data]
-agent_mesh = ["gui_assets/*.html", "gui_assets/*.js", "gui_assets/*.css"]
+agent_mesh = ["gui_assets/*.html", "gui_assets/*.js", "gui_assets/*.css", "gui_assets/*.json"]
 "agent_mesh.contracts" = ["*.json"]
 "agent_mesh.drivers" = ["*.json"]
 "agent_mesh.storage" = ["*.sql"]

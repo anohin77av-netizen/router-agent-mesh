@@ -291,3 +291,28 @@ def test_forum_transaction_and_lease(tmp_path):
             (new,) = board.lease_inbox("critic")
             assert not board.ack_inbox(old["msg_id"], old["delivery_id"], recipient="critic")
             assert board.ack_inbox(new["msg_id"], new["delivery_id"], recipient="critic")
+
+
+def test_assign_resource_normalizes_posix_and_windows_paths_and_overlaps(tmp_path):
+    from agent_mesh.forum_operator import Operator
+
+    op = Operator(tmp_path, tmp_path, "demo", {"codex": ["api"]}, object())
+    op.open("one", "Review", 5000, ["api"])
+
+    def write(kind, key, **kw):
+        return op.write(kind, topic="one", text=key, key=key, **kw)["seq"]
+
+    d = write("decision", "approve", parent=write("proposal", "plan"))
+
+    def assign(k, res):
+        write("assign", k, task=k, assignee="codex", resource=res, parent=d)
+
+    assign("first", "src/app.py")
+    assign("second", r"src\sub\b.py")
+    with op.db() as db:
+        assert (
+            db.execute("SELECT resource FROM forum_tasks WHERE task='second'").fetchone()[0] == "src/sub/b.py"
+        )
+    for i, path in enumerate(["src", "../x", r"C:\x", "//unc/x", "src//a.py"]):
+        with pytest.raises(ValueError):
+            assign("bad" + str(i), path)
