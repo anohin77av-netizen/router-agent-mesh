@@ -7,3 +7,10 @@
 .flash{animation:mark 2s ease-out}
 @keyframes mark{from{background:#ffe5a0}}
 [hidden]{display:none!important}
+.body{white-space:pre-wrap;overflow-wrap:anywhere}
+.code-block{white-space:pre;overflow-x:auto;margin:8px 0;padding:10px 12px;background:#102235;color:#e6f1ff;border-radius:8px;font:13px/1.45 Consolas,"Cascadia Mono",monospace}
+.code-block code{background:none;color:inherit}
+.seq-ref{display:inline;margin:0 1px;padding:0 4px;border:0;border-radius:4px;background:#e2f6f1;color:#0b6b5c;font:inherit;cursor:pointer}
+.seq-ref:hover,.seq-ref:focus-visible{background:#65dfc7;color:#102235;outline:none}
+.run-latency{font-size:12px;color:#5d6b7c;font-variant-numeric:tabular-nums}
+.run-detail{flex-basis:100%;font-size:12px;color:#792700;overflow-wrap:anywhere}

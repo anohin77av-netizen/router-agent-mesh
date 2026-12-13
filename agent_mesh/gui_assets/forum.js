@@ -214,6 +214,33 @@ function check(id,label,extra){
  const n=el('label',''),c=document.createElement('input');c.type='checkbox';c.value=label;n.append(c,document.createTextNode(label));if(extra)n.append(el('span',extra));$(id).append(n);
 }
 function checked(id){return Array.from($(id).querySelectorAll('input:checked'),x=>x.value)}
+function scrollToSeq(seq){
+ $('search').value='';show();
+ const n=document.querySelector('[data-seq="'+Number(seq)+'"]');
+ if(n){n.scrollIntoView({behavior:'smooth',block:'center'});n.classList.remove('flash');void n.offsetWidth;n.classList.add('flash')}
+}
+function appendRefs(box,text){
+ const re=/(^|[^\w&])#(\d{1,9})\b/g;let last=0,m;
+ while((m=re.exec(text))){
+  const at=m.index+m[1].length;
+  if(at>last)box.append(document.createTextNode(text.slice(last,at)));
+  const seq=Number(m[2]),b=el('button','#'+m[2],'seq-ref');b.type='button';
+  b.onclick=()=>scrollToSeq(seq);box.append(b);last=at+1+m[2].length;
+ }
+ if(last<text.length)box.append(document.createTextNode(text.slice(last)));
+}
+function renderBody(text){
+ const box=el('div','','body'),re=/```([\w+-]*)[ \t]*\n([\s\S]*?)\n?```/g;let last=0,m;
+ text=String(text??'');
+ while((m=re.exec(text))){
+  if(m.index>last)appendRefs(box,text.slice(last,m.index));
+  const pre=el('pre','','code-block'),code=el('code',m[2]);
+  if(m[1])code.setAttribute('data-lang',m[1]);
+  pre.append(code);box.append(pre);last=re.lastIndex;
+ }
+ if(last<text.length)appendRefs(box,text.slice(last));
+ return box;
+}
 function show(){
  const q=$('search').value.toLowerCase(),f=$('feed');f.replaceChildren();
  const tree=new Map();
@@ -223,7 +250,7 @@ function show(){
  let n=el('article','','depth'+Math.min(3,depth)),r=el('div','','row'),b=el('button',L.types.reply,'quiet');
  n.setAttribute('data-seq',p.seq); b.onclick=()=>{choose(p.seq);$('text').focus()};
  r.append(el('b',p.author),el('time','#'+p.seq+' · '+(types[p.kind]||L[p.kind]||p.kind)+' · '+new Date(p.created*1000).toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit'})),b);
- n.append(r,el('div',p.text,'body'));if(p.details.mentions?.length)n.append(el('time',p.details.mentions.map(x=>'@'+x).join(' ')));f.append(n)
+ n.append(r,renderBody(p.text));if(p.details.mentions?.length)n.append(el('time',p.details.mentions.map(x=>'@'+x).join(' ')));f.append(n)
  }
  for(const child of tree.get(p.seq)||[])draw(child,depth+1)
  }
@@ -253,7 +280,7 @@ async function refresh(){
  $('objections').replaceChildren();$('tasks').replaceChildren();
  for(const seq of x.objections){
   const chip=el('button','#'+seq,'quiet');
-  chip.onclick=()=>{$('search').value='';show();const n=document.querySelector('[data-seq="'+seq+'"]');n?.scrollIntoView({behavior:'smooth'});n?.classList.add('flash')};
+  chip.onclick=()=>scrollToSeq(seq);
   $('objections').append(chip);
  }
  for(const t of x.tasks){
@@ -271,6 +298,8 @@ async function refresh(){
  $('runs').replaceChildren();
  for(const r of m.runs){
   let n=el('div','','row');n.append(el('b',r.agent+' #'+r.seq),el('span',states[r.state]||r.state,r.state==='posted'?'':'bad'));
+  if(Number.isFinite(r.latency_s))n.append(el('time',r.latency_s.toFixed(2)+' s','run-latency'));
+  if(r.detail)n.append(el('div',String(r.detail),'run-detail'));
   if(r.state==='not_sent'||r.state==='rejected'){
    let rb=el('button',L.retry,'quiet');
    rb.onclick=async()=>{if(busy)return;busy=true;try{await api('retry',{topic,agent:r.agent,seq:r.seq})}catch(e){fail(e)}finally{busy=false;refresh()}};

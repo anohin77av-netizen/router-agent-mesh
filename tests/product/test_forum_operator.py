@@ -791,3 +791,124 @@ def test_operator_cli_reset_session_command(op, tmp_path):
         check=True,
     )
     assert json.loads(r.stdout)["reset"]
+
+
+# --- v10.1: latency, sanitized detail, offline tokenizer -------------------
+
+import sys  # noqa: E402
+
+from agent_mesh import forum_operator as fo  # noqa: E402
+from agent_mesh.forum_transport import failure_reason, with_reason  # noqa: E402
+
+
+@pytest.fixture
+def offline_tok(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+    fo._reset_encoder_cache()
+    yield
+    fo._reset_encoder_cache()
+
+
+class Failing(Fake):
+    def __init__(self, exc):
+        super().__init__()
+        self.exc = exc
+
+    def run(self, name, task, prompt, session):
+        raise self.exc
+
+
+def _op(tmp_path, transport):
+    return Operator(tmp_path / "state", tmp_path, "test", {"codex": ["api"]}, transport)
+
+
+def test_offline_tokenizer_fallback_is_deterministic(offline_tok):
+    assert fo.tokenizer_mode() == "offline_approx"
+    assert tokens("") == 0
+    assert tokens("abc") == 1 and tokens("abcd") == 2
+    assert tokens("я") == 1
+
+
+def test_offline_snapshot_reports_mode(tmp_path, offline_tok):
+    op = _op(tmp_path, Fake())
+    op.open("t", "title", 100000, ["api"])
+    snap = op.snapshot("t")
+    assert snap["tokenizer_mode"] == "offline_approx" and snap["unit"] == "offline_approx"
+
+
+def test_encoder_cache_resets_after_patch():
+    fo._reset_encoder_cache()
+    assert fo.tokenizer_mode() in ("tiktoken", "offline_approx")
+
+
+def test_legacy_db_migrates_idempotently(tmp_path, offline_tok):
+    db_path = tmp_path / "state" / "message_board.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute(
+            "CREATE TABLE forum_runs(project TEXT,topic TEXT,agent TEXT,seq INTEGER,state TEXT,"
+            "reserve INTEGER,actual INTEGER,session TEXT,error TEXT,created REAL,"
+            "PRIMARY KEY(project,topic,agent,seq))"
+        )
+        db.commit()
+    _op(tmp_path, Fake())
+    _op(tmp_path, Fake())
+    with closing(sqlite3.connect(db_path)) as db:
+        fo.migrate_runs(db)
+        cols = [r[1] for r in db.execute("PRAGMA table_info(forum_runs)")]
+    assert len(cols) == len(set(cols))
+    assert {"session_refreshed", "finished", "latency_s", "detail"} <= set(cols)
+
+
+def test_success_records_latency(tmp_path, offline_tok):
+    op = _op(tmp_path, Fake())
+    op.open("t", "title", 100000, ["api"])
+    op.tick()
+    (run,) = op.snapshot("t")["runs"]
+    assert run["state"] == "posted" and run["finished"] and run["latency_s"] >= 0
+    assert run["detail"] is None
+
+
+@pytest.mark.parametrize(
+    "exc,state,error",
+    [
+        (RuntimeError("task rejected: Bearer abc.def token=s3cr3t at #deadbeef01"), "uncertain", "RuntimeError"),
+        (RuntimeError("provider failed: needs_escalation secret: hunter2"), "uncertain", "RuntimeError"),
+        (PreSendError("DSH unavailable password=pw1 Authorization: Basic Zm9v"), "not_sent", "PreSendError"),
+    ],
+)
+def test_failure_records_sanitized_detail(tmp_path, offline_tok, exc, state, error):
+    op = _op(tmp_path, Failing(exc))
+    op.open("t", "title", 100000, ["api"])
+    op.tick()
+    (run,) = op.snapshot("t")["runs"]
+    assert run["state"] == state and run["error"] == error and run["latency_s"] >= 0
+    for leak in ("abc.def", "s3cr3t", "deadbeef01", "hunter2", "pw1", "Zm9v"):
+        assert leak not in run["detail"]
+    assert "[redacted]" in run["detail"]
+
+
+def test_resolve_run_preserves_latency_and_records_detail(tmp_path, offline_tok):
+    op = _op(tmp_path, Failing(RuntimeError("boom")))
+    op.open("t", "title", 100000, ["api"])
+    op.tick()
+    before = op.snapshot("t")["runs"][0]["latency_s"]
+    op.resolve_run("t", "codex", 1, "rejected")
+    run = op.snapshot("t")["runs"][0]
+    assert run["state"] == "rejected" and run["latency_s"] == before
+    assert "rejected" in run["detail"] and run["finished"]
+
+
+def test_sanitize_detail_strips_controls_and_truncates():
+    out = fo.sanitize_detail("a​\x07b\n\tc  api_key='zz' " + "x" * 400, limit=40)
+    assert out.startswith("ab c api_key=")
+    assert len(out) <= 40 and "zz" not in out and "[redacted]" in out
+
+
+def test_transport_reason_keeps_prefix():
+    r = {"status": {"state": "rejected", "message": {"parts": [{"text": "policy token=abc"}]}}}
+    msg = with_reason("task rejected", failure_reason(r))
+    assert msg.startswith("task rejected: policy") and "abc" not in msg
+    env = {"status": "needs_escalation", "summary": "needs human", "action_items": ["x"]}
+    assert with_reason("provider failed", failure_reason(env)) == "provider failed: needs human"
+    assert with_reason("DSH rejected", failure_reason({})) == "DSH rejected"

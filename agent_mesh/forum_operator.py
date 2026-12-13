@@ -3,10 +3,14 @@
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
+import threading
 import time
+import unicodedata
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Literal
 from concurrent.futures import ThreadPoolExecutor
 
 from . import forum
@@ -29,10 +33,82 @@ CREATE TABLE IF NOT EXISTS forum_limits(project TEXT,topic TEXT,cap INTEGER,
 """
 
 
-def tokens(text):
-    import tiktoken
+_ENCODER_LOCK = threading.Lock()
+_ENCODER_CACHE = []  # [] = not probed yet; [encoder or None] once probed
 
-    return len(tiktoken.get_encoding("cl100k_base").encode_ordinary(text))
+
+def _reset_encoder_cache():
+    """Forget the probed tokenizer (for tests that patch tiktoken)."""
+    with _ENCODER_LOCK:
+        _ENCODER_CACHE.clear()
+
+
+def _encoder():
+    with _ENCODER_LOCK:
+        if not _ENCODER_CACHE:
+            try:
+                import tiktoken  # honours TIKTOKEN_CACHE_DIR for offline use
+
+                enc = tiktoken.get_encoding("cl100k_base")
+            except Exception:
+                enc = None
+            _ENCODER_CACHE.append(enc)
+        return _ENCODER_CACHE[0]
+
+
+def tokenizer_mode() -> Literal["tiktoken", "offline_approx"]:
+    return "tiktoken" if _encoder() is not None else "offline_approx"
+
+
+def tokens(text):
+    enc = _encoder()
+    if enc is not None:
+        return len(enc.encode_ordinary(text))
+    return (len(text.encode("utf-8")) + 2) // 3 if text else 0
+
+
+_SECRET_KEYS = (
+    r"access_token|refresh_token|client_secret|api_key|session_id|password|passwd"
+    r"|signature|secret|token|auth|key"
+)
+_AUTH_RE = re.compile(r"(?i)\b(authorization)\s*[:=]\s*(?:(?:bearer|basic)\s+)?[^\s,;\"']+")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]+")
+_KV_RE = re.compile(
+    r"(?i)([\"']?\b(?:" + _SECRET_KEYS + r")\b[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&\"'}]+)"
+)
+_FRAG_RE = re.compile(r"#[0-9a-fA-F]{8,}\b")
+
+
+def sanitize_detail(text, limit=280):
+    """Short single-line secret-free description for UI/DB display."""
+    if text is None:
+        return ""
+    text = "".join(
+        " " if c.isspace() else c
+        for c in str(text)
+        if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf")
+    )
+    text = _AUTH_RE.sub(lambda m: m.group(1) + ": [redacted]", text)
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    text = _KV_RE.sub(lambda m: m.group(1) + "[redacted]", text)
+    text = _FRAG_RE.sub("#[redacted]", text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: max(0, limit - 1)].rstrip() + "…"
+    return text
+
+
+def migrate_runs(db):
+    """Idempotently add later forum_runs columns; caller holds BEGIN IMMEDIATE."""
+    have = {r[1] for r in db.execute("PRAGMA table_info(forum_runs)")}
+    for col, decl in (
+        ("session_refreshed", "INTEGER DEFAULT 0"),
+        ("finished", "REAL"),
+        ("latency_s", "REAL"),
+        ("detail", "TEXT"),
+    ):
+        if col not in have:
+            db.execute(f"ALTER TABLE forum_runs ADD COLUMN {col} {decl}")
 
 
 def rank(profiles, skills):
@@ -112,8 +188,7 @@ class Operator:
         with self.db() as db:
             db.executescript(DB)
             db.execute("BEGIN IMMEDIATE")
-            if "session_refreshed" not in {r[1] for r in db.execute("PRAGMA table_info(forum_runs)")}:
-                db.execute("ALTER TABLE forum_runs ADD COLUMN session_refreshed INTEGER DEFAULT 0")
+            migrate_runs(db)
         if project not in self.read()["projects"]:
             self.write("create", members=list(profiles), key="create-" + project)
 
@@ -191,7 +266,7 @@ class Operator:
                 "SELECT cap FROM forum_limits WHERE project=? AND topic=?", (self.project, topic)
             ).fetchone()
             rows = db.execute(
-                """SELECT agent,seq,state,reserve,actual,error,created,session,session_refreshed FROM forum_runs
+                """SELECT agent,seq,state,reserve,actual,error,created,session,session_refreshed,finished,latency_s,detail FROM forum_runs
                  WHERE project=? AND topic=? ORDER BY created""",
                 (self.project, topic),
             )
@@ -202,9 +277,11 @@ class Operator:
                     has_session=bool(sid),
                     session_fingerprint=hashlib.sha256(sid.encode()).hexdigest()[:12] if sid else None,
                 )
+            mode = tokenizer_mode()
             return dict(
                 runs=runs,
-                unit="cl100k_base",
+                unit="cl100k_base" if mode == "tiktoken" else "offline_approx",
+                tokenizer_mode=mode,
                 limit=limit[0] if limit else 0,
                 used=sum(r["actual"] if r["actual"] is not None else r["reserve"] for r in runs),
             )
@@ -274,8 +351,9 @@ class Operator:
                 )
             except sqlite3.IntegrityError:
                 return
-        state, error, actual = "uncertain", None, None
+        state, error, actual, detail = "uncertain", None, None, None
         refreshed = 0
+        started = time.monotonic()
         try:
             try:
                 raw, sid = self.transport.run(name, task, prompt, session)
@@ -320,13 +398,17 @@ class Operator:
             )
         except (PreSendError, PermissionError) as exc:
             state, actual, error = "not_sent", 0, type(exc).__name__
+            detail = sanitize_detail(str(exc)) or None
         except Exception as exc:
             error = type(exc).__name__
+            detail = sanitize_detail(str(exc)) or None
+        latency = round(time.monotonic() - started, 6)
         with self.db() as db:
             db.execute(
-                """UPDATE forum_runs SET state=?,actual=?,session=?,error=?,session_refreshed=?
-                WHERE project=? AND topic=? AND agent=? AND seq=?""",
-                (state, actual, session, error, refreshed, *loc, name, seq),
+                """UPDATE forum_runs SET state=?,actual=?,session=?,error=?,session_refreshed=?,
+                finished=?,latency_s=?,detail=?
+                WHERE project=? AND topic=? AND agent=? AND seq=? AND state='running'""",
+                (state, actual, session, error, refreshed, time.time(), latency, detail, *loc, name, seq),
             )
         print(name, seq, state, error or "", flush=True)
 
@@ -396,20 +478,17 @@ class Operator:
         if type(seq) is not int or seq < 1:
             raise ValueError("invalid seq")
         err = "operator_cleared_" + outcome
+        now = time.time()
+        detail = sanitize_detail("operator resolved run as " + outcome)
+        actual_sql = "0" if outcome == "not_sent" else "COALESCE(actual, reserve)"
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if outcome == "not_sent":
-                cur = db.execute(
-                    """UPDATE forum_runs SET state='not_sent', actual=0, error=?
-                    WHERE project=? AND topic=? AND agent=? AND seq=? AND state IN ('running','uncertain')""",
-                    (err, self.project, topic, agent, seq),
-                )
-            else:
-                cur = db.execute(
-                    """UPDATE forum_runs SET state='rejected', actual=COALESCE(actual, reserve), error=?
-                    WHERE project=? AND topic=? AND agent=? AND seq=? AND state IN ('running','uncertain')""",
-                    (err, self.project, topic, agent, seq),
-                )
+            cur = db.execute(
+                f"""UPDATE forum_runs SET state=?, actual={actual_sql}, error=?, finished=?,
+                latency_s=COALESCE(latency_s, MAX(0.0, ? - created)), detail=?
+                WHERE project=? AND topic=? AND agent=? AND seq=? AND state IN ('running','uncertain')""",
+                (outcome, err, now, now, detail, self.project, topic, agent, seq),
+            )
             if cur.rowcount != 1:
                 raise ValueError("no uncertain or running run matches")
         return {"resolved": True, "topic": topic, "agent": agent, "seq": seq, "state": outcome}
