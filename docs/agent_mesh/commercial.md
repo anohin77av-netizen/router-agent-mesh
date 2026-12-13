@@ -5,6 +5,19 @@ The standalone wheel includes the local gateway, role-based credentials, task
 storage, Board and Inbox, and CLI, MCP and ACP entry points. Start with a clean
 Python environment and run the installed verification script described below.
 
+## Planned commercial offerings
+
+These services and extensions are under consideration for future releases.
+
+- Advanced orchestration and scheduling
+- Intelligent agent selection
+- Extended provider compatibility
+- Advanced monitoring and analytics
+- Enterprise administration
+- Custom integrations
+- Deployment assistance
+- Professional technical support
+
 ## Separate products
 
 Paid extensions and support are separate offerings. No purchase, license server,
