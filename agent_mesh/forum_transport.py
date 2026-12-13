@@ -52,13 +52,23 @@ def failure_reason(*sources, limit=160):
             continue
         status = src.get("status")
         candidates = []
+        dict_state = None
         if isinstance(status, dict):
             msg = status.get("message")
             if isinstance(msg, dict):
                 parts = msg.get("parts") or []
                 msg = " ".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)) or msg.get("text")
             candidates.append(msg)
-        elif isinstance(status, str) and status not in ("ok", "success", "completed"):
+            raw_state = status.get("state")
+            clean_state = raw_state.strip() if isinstance(raw_state, str) else ""
+            if clean_state and clean_state not in ("ok", "success", "completed"):
+                dict_state = clean_state
+        non_ok = bool(dict_state) or (
+            isinstance(status, str)
+            and bool(status.strip())
+            and status.strip() not in ("ok", "success", "completed")
+        )
+        if non_ok:
             candidates.append(src.get("summary"))
             items = src.get("action_items")
             if isinstance(items, list) and items:
@@ -66,6 +76,8 @@ def failure_reason(*sources, limit=160):
         candidates.append(src.get("message"))
         err = src.get("error")
         candidates.append(err.get("message") if isinstance(err, dict) else err)
+        if dict_state:
+            candidates.append(dict_state)
         for c in candidates:
             if isinstance(c, str) and c.strip():
                 from .forum_operator import sanitize_detail

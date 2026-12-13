@@ -912,3 +912,22 @@ def test_transport_reason_keeps_prefix():
     env = {"status": "needs_escalation", "summary": "needs human", "action_items": ["x"]}
     assert with_reason("provider failed", failure_reason(env)) == "provider failed: needs human"
     assert with_reason("DSH rejected", failure_reason({})) == "DSH rejected"
+
+
+def test_sanitize_detail_preserves_seq_refs_and_redacts_hex_or_long_digits():
+    assert fo.sanitize_detail("see #12345678 and #42") == "see #12345678 and #42"
+    out = fo.sanitize_detail("leak #deadbeef1234 and #" + "1" * 16)
+    assert out == "leak #[redacted] and #[redacted]"
+
+
+def test_failure_reason_handles_dict_status_without_message():
+    assert (
+        failure_reason({"status": {"state": "needs_escalation"}, "summary": "scope unclear"})
+        == "scope unclear"
+    )
+    assert failure_reason({"status": {"state": "needs_escalation"}}) == "needs_escalation"
+    assert (
+        failure_reason({"status": {"state": "needs_escalation"}, "action_items": ["ask owner"]})
+        == "ask owner"
+    )
+    assert failure_reason({"status": {"state": "completed"}, "summary": "done"}) == ""

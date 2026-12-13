@@ -250,7 +250,7 @@ function show(){
  let n=el('article','','depth'+Math.min(3,depth)),r=el('div','','row'),b=el('button',L.types.reply,'quiet');
  n.setAttribute('data-seq',p.seq); b.onclick=()=>{choose(p.seq);$('text').focus()};
  r.append(el('b',p.author),el('time','#'+p.seq+' · '+(types[p.kind]||L[p.kind]||p.kind)+' · '+new Date(p.created*1000).toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit'})),b);
- n.append(r,renderBody(p.text));if(p.details.mentions?.length)n.append(el('time',p.details.mentions.map(x=>'@'+x).join(' ')));f.append(n)
+ n.append(r,renderBody(p.text));if(p.details?.mentions?.length)n.append(el('time',p.details.mentions.map(x=>'@'+x).join(' ')));f.append(n)
  }
  for(const child of tree.get(p.seq)||[])draw(child,depth+1)
  }

@@ -76,7 +76,7 @@ _BEARER_RE = re.compile(r"(?i)\bbearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]+")
 _KV_RE = re.compile(
     r"(?i)([\"']?\b(?:" + _SECRET_KEYS + r")\b[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&\"'}]+)"
 )
-_FRAG_RE = re.compile(r"#[0-9a-fA-F]{8,}\b")
+_FRAG_RE = re.compile(r"#(?=[0-9a-fA-F]{8,}\b)(?:[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*|[0-9]{16,})\b")
 
 
 def sanitize_detail(text, limit=280):
