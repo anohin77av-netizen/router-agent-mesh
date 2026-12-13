@@ -14,7 +14,9 @@ from subprocess import TimeoutExpired
 from typing import Any, Callable
 
 from .guardian import atomic_json, containment_mode, finish_active_launch, read_json, register_active_launch
-from .process_control import OwnedProcess, ProcessIdentity, ProcessState, observe_process
+from .process_control import (
+    OwnedProcess, ProcessIdentity, ProcessState, UnsupportedPlatformError, observe_process,
+)
 from .transport_result import QwenTransportResult
 from .windows_job import inspect_named_job
 
@@ -84,6 +86,11 @@ class ExecutionManager:
 
     def execute(self, argv, *, cwd, deadline_s, cancel_event=None, on_started=None,
                 extra_env=None, drop_env=None, attempt=None, stdin_bytes: bytes | None = None) -> QwenTransportResult:
+        if os.name == "posix":
+            from . import posix_containment
+
+            if not posix_containment._has_proc():
+                raise UnsupportedPlatformError("POSIX managed execution requires /proc")
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and "\0" not in x for x in argv):
             raise ValueError("argv must be a nonempty string list")
         if stdin_bytes is not None and not isinstance(stdin_bytes, bytes):

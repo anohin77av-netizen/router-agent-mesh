@@ -188,6 +188,16 @@ class GuardianControlServer:
                     stdout_handle=handles[1],
                     stderr_handle=handles[2],
                 )
+            except BaseException:
+                for attr in ("stdin_w", "stdout_r", "stderr_r"):
+                    fd = getattr(self, attr, None)
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        setattr(self, attr, None)
+                raise
             finally:
                 for fd in list(self._startup_pipe_ends):
                     try:

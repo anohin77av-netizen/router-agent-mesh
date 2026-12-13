@@ -81,6 +81,12 @@ class PosixOwnedProcess:
         self._child = child
         self._can_terminate = can_terminate
         self._fd = _pidfd(self.pid) if os.name == "posix" else None
+        if self._fd is not None and self._child is None and self.identity.creation_time:
+            obs = observe_posix_process(self.pid, self.identity.creation_time)
+            if obs.state == ProcessState.IDENTITY_MISMATCH:
+                with suppress(OSError):
+                    os.close(self._fd)
+                self._fd = None
 
     @classmethod
     def open(cls, identity: ProcessIdentity, *, can_terminate=False):
@@ -307,10 +313,14 @@ class PosixContainmentJob:
 
     def close(self):
         if not self.closed:
-            self.terminate()
-            for child in self._groups.values():
-                child.wait(timeout=2)
-            self.closed = True
+            try:
+                with suppress(subprocess.TimeoutExpired, IdentityMismatchError, OSError):
+                    self.terminate()
+                for child in list(self._groups.values()):
+                    with suppress(subprocess.TimeoutExpired, IdentityMismatchError, OSError):
+                        child.wait(timeout=2)
+            finally:
+                self.closed = True
 
     def __enter__(self):
         return self
