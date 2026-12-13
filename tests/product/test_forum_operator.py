@@ -288,6 +288,9 @@ def test_prepare_chatgpt_accepts_already_fresh_chat_and_rejects_multi_json(monke
     assert not called["ps"]
 
     with monkeypatch.context() as m:
+        import sys
+
+        m.setattr(sys, "platform", "win32")
         m.setattr(ft, "is_leaf_context", lambda: False)
         m.setattr(
             x,

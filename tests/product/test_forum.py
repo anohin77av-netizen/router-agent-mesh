@@ -214,7 +214,10 @@ def test_forum_workflow(tmp_path):
         d = b.send("lead", "decision", parent=p)["seq"]
         job = b.send("lead", "assign", parent=d, task="job", resource="src", assignee="writer")["seq"]
         with pytest.raises(Denied):
-            b.send("lead", "assign", parent=d, task="second", resource="SRC/test", assignee="critic")
+            b.send("lead", "assign", parent=d, task="second", resource="src/test", assignee="critic")
+        if os.name == "nt":
+            with pytest.raises(Denied):
+                b.send("lead", "assign", parent=d, task="second", resource="SRC/test", assignee="critic")
     with bus.online() as b:
         assert b.read()["tasks"][0]["latest"] == job
         assert b.tool("writer", "forum_read", project="demo")["agenda"]["tasks"][0]["next"] == "execute"
