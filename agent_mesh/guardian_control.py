@@ -28,6 +28,8 @@ from typing import Any
 
 from .events import BEARER_REGEX
 from .process_control import OwnedProcess
+from .guardian import _create_containment_job, containment_mode
+from .posix_containment import PosixContainmentJob
 from .windows_job import WindowsJob
 
 
@@ -123,7 +125,7 @@ class GuardianControlServer:
         self.spool_total_bytes = 0
         self.spool_quota_exceeded = False
 
-        self.job: WindowsJob | None = None
+        self.job: WindowsJob | PosixContainmentJob | None = None
         self.proc: OwnedProcess | None = None
         self.child_pid: int | None = None
         self.child_create_time: int | None = None
@@ -155,9 +157,7 @@ class GuardianControlServer:
             if self._running:
                 return
 
-            self.job = WindowsJob(self.job_name)
-
-            import msvcrt
+            self.job = _create_containment_job(self.job_name)
 
             try:
                 stdin_r, self.stdin_w = os.pipe()
@@ -167,21 +167,37 @@ class GuardianControlServer:
                 self.stderr_r, stderr_w = os.pipe()
                 self._startup_pipe_ends.append(stderr_w)
 
-                os.set_inheritable(stdin_r, True)
-                os.set_inheritable(self.stdin_w, False)
-                os.set_inheritable(stdout_w, True)
-                os.set_inheritable(self.stdout_r, False)
-                os.set_inheritable(stderr_w, True)
-                os.set_inheritable(self.stderr_r, False)
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.set_inheritable(stdin_r, True)
+                    os.set_inheritable(self.stdin_w, False)
+                    os.set_inheritable(stdout_w, True)
+                    os.set_inheritable(self.stdout_r, False)
+                    os.set_inheritable(stderr_w, True)
+                    os.set_inheritable(self.stderr_r, False)
+                    handles = tuple(msvcrt.get_osfhandle(fd) for fd in (stdin_r, stdout_w, stderr_w))
+                else:
+                    handles = stdin_r, stdout_w, stderr_w
 
                 self.proc = self.job.spawn(
                     self.argv,
                     cwd=self.cwd,
                     env=self.env,
-                    stdin_handle=msvcrt.get_osfhandle(stdin_r),
-                    stdout_handle=msvcrt.get_osfhandle(stdout_w),
-                    stderr_handle=msvcrt.get_osfhandle(stderr_w),
+                    stdin_handle=handles[0],
+                    stdout_handle=handles[1],
+                    stderr_handle=handles[2],
                 )
+            except BaseException:
+                for attr in ("stdin_w", "stdout_r", "stderr_r"):
+                    fd = getattr(self, attr, None)
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        setattr(self, attr, None)
+                raise
             finally:
                 for fd in list(self._startup_pipe_ends):
                     try:
@@ -208,6 +224,7 @@ class GuardianControlServer:
                 "token": self.ipc_token,
                 "nonce": self.nonce,
                 "job_name": self.job_name,
+                "containment_mode": containment_mode(),
                 "guardian_pid": os.getpid(),
                 "child_pid": self.child_pid,
                 "child_create_time": self.child_create_time,
@@ -610,7 +627,7 @@ class GuardianControlServer:
 
             return {
                 "status": "ok",
-                "mode": "force",
+                "mode": "force", "containment_mode": containment_mode(),
                 "reason": reason,
                 "stop_confirmed": empty,
                 "cleanup_state": "verified" if empty else "unknown",
@@ -620,7 +637,7 @@ class GuardianControlServer:
         empty = self.launch_count == 0 or (
             previous.get("cleanup_state") == "verified" and previous.get("complete_tree") is True
         )
-        return {"status": "ok", "mode": "force", "stop_confirmed": empty,
+        return {"status": "ok", "mode": "force", "containment_mode": containment_mode(), "stop_confirmed": empty,
                 "complete_tree": empty, "cleanup_state": "verified" if empty else "unknown"}
 
     def _handle_inspect(self) -> dict[str, Any]:
@@ -639,6 +656,7 @@ class GuardianControlServer:
                 "child_pid": self.child_pid,
                 "child_create_time": self.child_create_time,
                 "job_name": self.job_name,
+                "containment_mode": containment_mode(),
                 "active_processes": active_procs,
                 "session_state": self.session_state,
                 "active_turn_id": self.active_turn_id,
@@ -754,7 +772,8 @@ class GuardianControlServer:
             verified = tree_stopped and resources_closed
             self.session_state = "closed" if verified else "quarantined"
             self.quarantined = not verified
-            receipt = {"status": "ok" if verified else "error", "session_state": self.session_state,
+            receipt = {"containment_mode": containment_mode(),
+                       "status": "ok" if verified else "error", "session_state": self.session_state,
                        "cleanup_state": "verified" if verified else "unknown", "complete_tree": tree_stopped,
                        "resources_closed": resources_closed, "stop_confirmed": tree_stopped,
                        "active_processes": active, "errors": errors}

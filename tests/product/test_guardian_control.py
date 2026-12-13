@@ -64,7 +64,6 @@ def _wait_for_frames(
     return result
 
 
-@pytest.mark.windows_only
 def test_invariant_1_second_turn_preserves_pid_and_integer_creation_time(tmp_path: Path, echo_script: Path):
     server = GuardianControlServer(
         session_id="sess_inv1",
@@ -119,7 +118,6 @@ def test_invariant_1_second_turn_preserves_pid_and_integer_creation_time(tmp_pat
         server.close()
 
 
-@pytest.mark.windows_only
 def test_invariant_2_reconnect_deduplicates_operation_without_relaunch(tmp_path: Path, echo_script: Path):
     server = GuardianControlServer(
         session_id="sess_inv2",
@@ -168,7 +166,6 @@ def test_invariant_2_reconnect_deduplicates_operation_without_relaunch(tmp_path:
         server.close()
 
 
-@pytest.mark.windows_only
 def test_invariant_3_stale_controller_epoch_rejected(tmp_path: Path, echo_script: Path):
     server = GuardianControlServer(
         session_id="sess_inv3",
@@ -199,7 +196,6 @@ def test_invariant_3_stale_controller_epoch_rejected(tmp_path: Path, echo_script
         server.close()
 
 
-@pytest.mark.windows_only
 def test_invariant_4_replay_restores_exact_frame_order(tmp_path: Path, echo_script: Path):
     server = GuardianControlServer(
         session_id="sess_inv4",
@@ -230,7 +226,6 @@ def test_invariant_4_replay_restores_exact_frame_order(tmp_path: Path, echo_scri
         server.close()
 
 
-@pytest.mark.windows_only
 def test_invariant_5_force_cancel_tears_down_job_and_quarantines(tmp_path: Path, echo_script: Path):
     server = GuardianControlServer(
         session_id="sess_inv5",

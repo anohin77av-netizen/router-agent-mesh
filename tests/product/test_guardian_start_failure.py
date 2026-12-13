@@ -5,7 +5,6 @@ import pytest
 import agent_mesh.guardian_control as control
 
 
-@pytest.mark.windows_only
 def test_failed_spawn_releases_parent_and_child_pipe_ends(tmp_path, monkeypatch):
     descriptors = []
     real_pipe = os.pipe
@@ -25,7 +24,7 @@ def test_failed_spawn_releases_parent_and_child_pipe_ends(tmp_path, monkeypatch)
         def close(self):
             pass
     monkeypatch.setattr(control.os, 'pipe', tracked_pipe)
-    monkeypatch.setattr(control, 'WindowsJob', EmptyJob)
+    monkeypatch.setattr(control, '_create_containment_job', EmptyJob)
     server = control.GuardianControlServer('spawn-failure', tmp_path / 'run', [sys.executable])
     try:
         with pytest.raises(OSError, match='injected spawn failure'):

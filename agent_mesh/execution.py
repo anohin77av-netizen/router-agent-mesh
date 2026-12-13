@@ -10,10 +10,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any, Callable
 
-from .guardian import atomic_json, finish_active_launch, read_json, register_active_launch
-from .process_control import OwnedProcess, ProcessIdentity, ProcessState, observe_process
+from .guardian import atomic_json, containment_mode, finish_active_launch, read_json, register_active_launch
+from .process_control import (
+    OwnedProcess, ProcessIdentity, ProcessState, UnsupportedPlatformError, observe_process,
+)
 from .transport_result import QwenTransportResult
 from .windows_job import inspect_named_job
 
@@ -52,7 +55,7 @@ class ExecutionManager:
 
     def health_snapshot(self):
         return {"state": "READY", "provider": self.provider, "workspace": str(self.workspace),
-                "qwen_model_used": False}
+                "containment_mode": containment_mode(), "qwen_model_used": False}
 
     def prepare(self, task_id: str, *, nonce: str | None = None) -> dict[str, str]:
         nonce = nonce or secrets.token_hex(16)
@@ -60,7 +63,7 @@ class ExecutionManager:
         root = self.state_dir / "attempts" / task_key / nonce
         root.mkdir(parents=True, exist_ok=False)
         return {"run_dir": str(root), "nonce": nonce, "job_name": "Local\\RouterAgentMesh_" + nonce,
-                "task_id": task_id}
+                "task_id": task_id, "containment_mode": containment_mode()}
 
     def _validate_attempt(self, attempt: dict) -> Path:
         nonce = attempt.get("nonce", "")
@@ -83,8 +86,11 @@ class ExecutionManager:
 
     def execute(self, argv, *, cwd, deadline_s, cancel_event=None, on_started=None,
                 extra_env=None, drop_env=None, attempt=None, stdin_bytes: bytes | None = None) -> QwenTransportResult:
-        if os.name != "nt":
-            raise RuntimeError("managed execution requires Windows 10+ atomic Job containment")
+        if os.name == "posix":
+            from . import posix_containment
+
+            if not posix_containment._has_proc():
+                raise UnsupportedPlatformError("POSIX managed execution requires /proc")
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and "\0" not in x for x in argv):
             raise ValueError("argv must be a nonempty string list")
         if stdin_bytes is not None and not isinstance(stdin_bytes, bytes):
@@ -128,6 +134,7 @@ class ExecutionManager:
                 "outcome": "canceled", "cleanup_state": "verified", "complete_tree": True,
                 "no_launch": True, "reason": "cancel before dispatch", **attempt})
         launcher = [sys.executable, str(Path(__file__).with_name("qwen_detach_spawn.py")), str(root)]
+        proc = None
         transport_error = None
         try:
             if self.provider == "direct":
@@ -153,9 +160,16 @@ class ExecutionManager:
         self.last_run_report = {"execution_budget_s": deadline_s, "shell_rpc_s": 30 if self.provider == "qwen" else None,
                                 "provider": self.provider, "transport_error": transport_error,
                                 "run_dir": str(root), "nonce": attempt["nonce"]}
-        return self.collect(attempt, cancel_event=cancel_event, on_started=on_started,
-                            wait_s=float(deadline_s) + 10, transport_error=transport_error,
-                            cancel_on_timeout=True)
+        try:
+            return self.collect(attempt, cancel_event=cancel_event, on_started=on_started,
+                                wait_s=float(deadline_s) + 10, transport_error=transport_error,
+                                cancel_on_timeout=True)
+        finally:
+            if proc is not None and os.name == "posix":
+                try:
+                    proc.wait(timeout=0.5)
+                except TimeoutExpired:
+                    threading.Thread(target=proc.wait, daemon=True).start()
 
     def _bound_record(self, root: Path, name: str, attempt: dict) -> dict | None:
         record = read_json(root / name)
@@ -228,7 +242,12 @@ class ExecutionManager:
                         break
                 if guardian_dead:
                     # No Job observer handle exists before verified guardian death.
-                    job = inspect_named_job(attempt["job_name"], guardian_exited=True)
+                    if os.name == "nt":
+                        job = inspect_named_job(attempt["job_name"], guardian_exited=True)
+                    else:
+                        from .posix_containment import inspect_posix_job
+                        job = inspect_posix_job(attempt["job_name"], guardian_exited=True,
+                                                pgid=(meta or {}).get("child_pid"))
                     empty = bool(getattr(job, "confirmed_empty", False))
                     if empty:
                         result = {"outcome": "failed", "cleanup_state": "verified", "complete_tree": True,
@@ -281,7 +300,8 @@ class ExecutionManager:
                           "complete_tree": False,
                           "cli_exit": None,
                           "reason": "in progress" if is_running else "observation pending"}
-        execution = {**result, **attempt, "guardian_exited": guardian_dead, "transport_error": transport_error}
+        execution = {**result, **attempt, "containment_mode": containment_mode(),
+                     "guardian_exited": guardian_dead, "transport_error": transport_error}
         code = result.get("cli_exit")
         if result.get("cleanup_state") != "verified" or result.get("complete_tree") is not True:
             code = 1

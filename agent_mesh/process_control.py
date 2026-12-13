@@ -11,7 +11,6 @@ from __future__ import annotations
 import ctypes
 import math
 import os
-import sys
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -50,6 +49,9 @@ class IdentityMismatchError(RuntimeError):
 class ProcessState(str, Enum):
     OWNED_LIVE = "OWNED_LIVE"
     VERIFIED_EXITED = "VERIFIED_EXITED"
+    RUNNING = OWNED_LIVE
+    EXITED = VERIFIED_EXITED
+    ACCESS_DENIED = "ACCESS_DENIED"
     IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
     UNKNOWN = "UNKNOWN"
 
@@ -168,6 +170,9 @@ def observe_process(identity: ProcessIdentity, *, _api=None) -> ProcessObservati
     """Query a PID without ever converting failed queries into death evidence."""
     if not isinstance(identity, ProcessIdentity) or not identity.valid:
         return ProcessObservation(identity, ProcessState.UNKNOWN, "invalid or imprecise recorded identity")
+    if os.name == "posix" and _api is None:
+        from .posix_containment import observe_posix_process
+        return observe_posix_process(identity.pid, identity.creation_time)
     handle = None
     try:
         api = _api or WindowsProcessApi()
@@ -190,6 +195,12 @@ def observe_process(identity: ProcessIdentity, *, _api=None) -> ProcessObservati
 
 def current_process_identity(*, _api=None) -> ProcessIdentity:
     """Capture this process's exact identity or raise; never fabricate zero."""
+    if os.name == "posix" and _api is None:
+        from .posix_containment import observe_posix_process
+        obs = observe_posix_process(os.getpid())
+        if not obs.identity.valid or obs.state != ProcessState.RUNNING:
+            raise UnsupportedPlatformError("exact current process identity unavailable")
+        return obs.identity
     api = _api or WindowsProcessApi()
     handle = api.open_process(os.getpid())
     try:
@@ -219,6 +230,9 @@ class OwnedProcess:
         """Open, verify and hold an instance; raise instead of adopting a reused PID."""
         if not identity.valid:
             raise ValueError("invalid or imprecise process identity")
+        if os.name == "posix" and _api is None:
+            from .posix_containment import PosixOwnedProcess
+            return PosixOwnedProcess.open(identity, can_terminate=can_terminate)
         api = _api or WindowsProcessApi()
         handle = api.open_process(identity.pid, terminate=can_terminate)
         try:
@@ -295,17 +309,12 @@ def containment_capabilities() -> dict[str, Any]:
     if os.name == "nt":
         return {
             "platform": "win32",
+            "containment_mode": "windows_job_atomic_v1",
             "backend": "windows_job_atomic_v1",
             "atomic_spawn": True,
             "kill_on_close": True,
             "job_object_supported": True,
             "supported": True,
         }
-    return {
-        "platform": sys.platform,
-        "backend": "unsupported_posix_cgroups_v2_pending",
-        "atomic_spawn": False,
-        "kill_on_close": False,
-        "job_object_supported": False,
-        "supported": False,
-    }
+    from .posix_containment import posix_containment_capabilities
+    return posix_containment_capabilities()

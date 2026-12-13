@@ -25,6 +25,11 @@ _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
 def _create_time(pid: int) -> int:
+    if os.name == "posix" and pid > 0:
+        if not __package__:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from agent_mesh.posix_containment import observe_posix_process
+        return observe_posix_process(pid).identity.creation_time
     if os.name != "nt" or pid <= 0:
         return 0
     kernel = ctypes.windll.kernel32
