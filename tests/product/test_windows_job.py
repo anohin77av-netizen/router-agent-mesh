@@ -52,6 +52,7 @@ def test_job_abi_structures_and_alignment():
     assert JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x2000
 
 
+@pytest.mark.windows_only
 def test_windows_job_lifecycle():
     with WindowsJob(_unique_job_name()) as job:
         assert job.closed is False
@@ -80,6 +81,7 @@ def test_windows_job_lifecycle():
     assert job.closed is True
 
 
+@pytest.mark.windows_only
 def test_windows_job_termination():
     with WindowsJob(_unique_job_name()) as job:
         child = job.spawn([
@@ -98,6 +100,7 @@ def test_windows_job_termination():
         child.close()
 
 
+@pytest.mark.windows_only
 def test_windows_job_kill_on_job_close():
     job = WindowsJob(_unique_job_name())
     child = job.spawn([
@@ -117,6 +120,7 @@ def test_windows_job_kill_on_job_close():
     child.close()
 
 
+@pytest.mark.windows_only
 def test_windows_job_duplicate_name_rejected():
     name = _unique_job_name()
     job1 = WindowsJob(name)
@@ -128,6 +132,7 @@ def test_windows_job_duplicate_name_rejected():
         job1.close()
 
 
+@pytest.mark.windows_only
 def test_windows_job_spawn_redirection(tmp_path: Path):
     stdout_file = tmp_path / "stdout.log"
     stderr_file = tmp_path / "stderr.log"
@@ -149,6 +154,7 @@ def test_windows_job_spawn_redirection(tmp_path: Path):
     assert stderr_file.read_text(encoding="ascii") == "ERR_MSG"
 
 
+@pytest.mark.windows_only
 def test_windows_job_spawn_same_file_redirection(tmp_path: Path):
     both_file = tmp_path / "combined.log"
 
@@ -170,6 +176,7 @@ def test_windows_job_spawn_same_file_redirection(tmp_path: Path):
     assert "MSG2" in content
 
 
+@pytest.mark.windows_only
 def test_windows_job_spawn_custom_env_and_cwd(tmp_path: Path):
     out_file = tmp_path / "env_cwd.log"
     custom_cwd = tmp_path / "subdir"
@@ -196,6 +203,7 @@ def test_windows_job_spawn_custom_env_and_cwd(tmp_path: Path):
     assert Path(lines[1]).resolve() == custom_cwd.resolve()
 
 
+@pytest.mark.windows_only
 def test_windows_job_invalid_argv_rejected():
     with WindowsJob() as job:
         with pytest.raises(ValueError, match="argv must be a non-empty list"):
@@ -206,6 +214,7 @@ def test_windows_job_invalid_argv_rejected():
             job.spawn([123])  # type: ignore[list-item]
 
 
+@pytest.mark.windows_only
 def test_windows_job_failure_injection_cleanup(tmp_path: Path):
     # K03: Failure injection closes owned handles and never leaks
     api = WindowsJobApi()
@@ -251,6 +260,7 @@ def test_inspect_named_job_guardian_not_exited():
     assert "guardian not confirmed dead" in obs.reason
 
 
+@pytest.mark.windows_only
 def test_inspect_named_job_nonexistent():
     name = f"Local\\NonExistentJob_{uuid.uuid4().hex}"
     obs = inspect_named_job(name, guardian_exited=True)
@@ -259,6 +269,7 @@ def test_inspect_named_job_nonexistent():
     assert "no longer exists" in obs.reason
 
 
+@pytest.mark.windows_only
 def test_inspect_named_job_active_and_empty():
     name = _unique_job_name("InspectActive_")
     with WindowsJob(name) as job:

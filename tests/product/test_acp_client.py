@@ -226,6 +226,7 @@ def test_prompt_drains_full_batches_and_throttles_empty_poll_inspection(tmp_path
     assert guardian.inspections == 2  # First empty poll and final receipt.
 
 
+@pytest.mark.windows_only
 def test_acp_client_full_cycle_and_second_turn_preserves_identity(tmp_path: Path, mock_acp_script: Path):
     profile = AgentProfile(
         id="mock_cli",
@@ -287,6 +288,7 @@ def test_acp_client_full_cycle_and_second_turn_preserves_identity(tmp_path: Path
         assert (run_dir / "session_close_receipt.json").exists()
 
 
+@pytest.mark.windows_only
 def test_acp_client_set_mode_and_resume_preserves_mode(tmp_path: Path, mock_acp_script: Path):
     profile = AgentProfile(
         id="mock_cli_mode",

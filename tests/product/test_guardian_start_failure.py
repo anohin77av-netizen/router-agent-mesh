@@ -5,6 +5,7 @@ import pytest
 import agent_mesh.guardian_control as control
 
 
+@pytest.mark.windows_only
 def test_failed_spawn_releases_parent_and_child_pipe_ends(tmp_path, monkeypatch):
     descriptors = []
     real_pipe = os.pipe

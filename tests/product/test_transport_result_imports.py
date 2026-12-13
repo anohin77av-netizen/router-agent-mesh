@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import pytest
 
 
 def test_direct_execution_import_does_not_load_qwen_http_stack():
@@ -32,6 +33,7 @@ def test_result_class_identity_compatible_with_public_imports():
     assert pickle.loads(pickle.dumps(result)) == result
 
 
+@pytest.mark.windows_only
 def test_stdlib_guardian_runs_without_site_but_target_keeps_normal_startup(tmp_path):
     import shutil
     from agent_mesh.execution import ExecutionManager

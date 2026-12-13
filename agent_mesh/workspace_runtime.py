@@ -50,10 +50,9 @@ def resolve_runtime_paths(*, workspace=None, state_dir=None,
             selected_workspace = binding["workspace"]
     ws = Path(selected_workspace or Path.cwd()).expanduser().resolve()
     if selected_state is None:
-        if os.name == "nt":
-            base = Path(env.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
-        else:
-            base = Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        from .platform_paths import user_state_base
+
+        base = user_state_base(env)
         workspace_key = hashlib.sha256(os.path.normcase(str(ws)).encode("utf-8")).hexdigest()[:24]
         selected_state = base / "router_agent_mesh/workspaces" / workspace_key
     state = Path(selected_state).expanduser().resolve()

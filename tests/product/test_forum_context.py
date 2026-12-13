@@ -8,6 +8,7 @@ def make(tmp_path):
     return Operator(tmp_path, tmp_path, "demo", {"codex": ["api"]}, object())
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_context_digest_respects_token_budget_priority_and_omitted_count(tmp_path):
     op = make(tmp_path)
     op.open("one", "Review", 5000, ["api"])
@@ -33,6 +34,7 @@ def test_context_digest_respects_token_budget_priority_and_omitted_count(tmp_pat
     assert seq == sorted(seq) and seq[-1] == last and c["omitted_posts"] == 25 - len(seq) > 0
 
 
+@pytest.mark.needs_tiktoken_encoding
 def test_context_digest_isolates_blind_posts_and_redacts_secrets(tmp_path):
     op = make(tmp_path)
     op.open("one", "Review", 5000, ["api"], blind=True)

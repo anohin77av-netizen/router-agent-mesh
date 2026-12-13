@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,8 @@ from .agent_profiles import AgentProfile
 from .events import EventProvenance, redact_secrets
 from .guardian_control import GuardianControlClient, GuardianControlServer
 from .task_service import TaskService
+
+logger = logging.getLogger(__name__)
 
 try:
     from scripts.redaction import redact as _repo_redact_fn
@@ -703,7 +706,7 @@ class AcpClient:
                                 try:
                                     self.guardian_client.complete_turn(turn_id)
                                 except Exception:
-                                    pass
+                                    logger.warning("guardian complete_turn failed for turn %s", turn_id, exc_info=True)
                             if "error" in parsed:
                                 err = parsed["error"]
                                 raw_code = err.get("code") if isinstance(err, dict) else -32000
@@ -1535,7 +1538,7 @@ class AcpClient:
                 try:
                     self.guardian_client.complete_turn(turn_id)
                 except Exception:
-                    pass
+                    logger.warning("guardian complete_turn failed for turn %s", turn_id, exc_info=True)
 
         response_text, thought_text = _extract_update_texts(updates_collected)
         if not response_text and isinstance(final_result, dict):

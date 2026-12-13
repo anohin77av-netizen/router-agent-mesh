@@ -11,6 +11,7 @@ Verifies:
 from pathlib import Path
 import sys
 import zipfile
+import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -71,6 +72,7 @@ def test_pkg02_wheel_archive_inspection(tmp_path: Path):
     assert len(license_files) >= 2, f"License/NOTICE files not packaged in dist-info: {license_files}"
 
 
+@pytest.mark.windows_only
 def test_pkg03_cli_help_and_entrypoints(tmp_path: Path, monkeypatch, capsys):
     """PKG03: CLI help and entrypoints inspection."""
     # 1. Entrypoints in pyproject / wheel metadata

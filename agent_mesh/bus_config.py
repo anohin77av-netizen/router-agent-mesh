@@ -10,25 +10,12 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, Optional, Sequence, Set
 
+from .platform_paths import app_state_dir
+
 
 def state_dir() -> pathlib.Path:
     """Return per-user state directory for Router v6 Bus with restricted permissions."""
-    override = os.environ.get("MESH_STATE_DIR") or os.environ.get("ROUTER_V6_STATE_DIR")
-    if override:
-        base = pathlib.Path(override).expanduser().resolve()
-    elif os.name == "nt":
-        local = os.environ.get("LOCALAPPDATA") or str(pathlib.Path.home() / "AppData" / "Local")
-        base = pathlib.Path(local) / "router_agent_mesh"
-    else:
-        xdg = os.environ.get("XDG_STATE_HOME") or str(pathlib.Path.home() / ".local" / "state")
-        base = pathlib.Path(xdg) / "router_agent_mesh"
-    base.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(base, 0o700)
-        except OSError:
-            pass
-    return base
+    return app_state_dir("router_agent_mesh")
 
 
 def write_private_file(path: pathlib.Path, content: str | bytes) -> None:

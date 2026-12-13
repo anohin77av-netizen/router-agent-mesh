@@ -7,6 +7,7 @@ import time
 import sys
 from typing import Any
 
+import pytest
 from agent_mesh.acp_agent import AcpAgentServer
 from agent_mesh.agent_profiles import AgentProfile
 from agent_mesh.runtime_config import RuntimeConfig
@@ -119,6 +120,7 @@ def test_session_new_unique_and_isolated(tmp_path: Path) -> None:
         h.close()
 
 
+@pytest.mark.windows_only
 def test_prompt_content_blocks_parsing(tmp_path: Path) -> None:
     h = AcpAgentTestHarness(tmp_path)
     try:

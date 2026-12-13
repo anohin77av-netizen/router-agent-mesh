@@ -313,11 +313,10 @@ class _ExternalProcess:
 
 
 def default_state_path() -> Path:
-    """``%LOCALAPPDATA%\\router_v6\\qwen_daemon.json``."""
-    root = os.environ.get("LOCALAPPDATA")
-    if not root:
-        root = str(Path.home() / "AppData" / "Local")
-    return Path(root) / "router_v6" / "qwen_daemon.json"
+    """Per-user state path: ``<user_state_base>/router_v6/qwen_daemon.json``."""
+    from .platform_paths import user_state_base
+
+    return user_state_base() / "router_v6" / "qwen_daemon.json"
 
 
 class _ReleaseOnceTicket:

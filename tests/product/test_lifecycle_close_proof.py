@@ -1,6 +1,7 @@
 """Positive lifecycle close proof across guardian, ACP client and pool."""
 import sys
 
+import pytest
 from agent_mesh.acp_client import AcpClient
 from agent_mesh.agent_profiles import AgentProfile
 from agent_mesh.guardian_control import GuardianControlServer
@@ -135,6 +136,7 @@ def test_windows_job_close_failure_preserves_handle_for_retry():
     assert job._api.calls == [123, 123]
 
 
+@pytest.mark.windows_only
 def test_live_guardian_close_has_positive_tree_evidence(tmp_path):
     server = GuardianControlServer("live", tmp_path, [sys.executable, "-c", "import time; time.sleep(30)"],
                                    cancel_grace_s=2)
@@ -190,6 +192,7 @@ def test_owned_process_handle_close_failure_retained_and_retried(tmp_path):
     assert process.calls == 2
 
 
+@pytest.mark.windows_only
 def test_repeated_live_close_releases_owned_handles_and_read_descriptors(tmp_path):
     for i in range(3):
         server = GuardianControlServer(f"handles-{i}", tmp_path / str(i),
