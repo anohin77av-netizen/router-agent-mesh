@@ -75,6 +75,12 @@ def server(op, dispatch=False, dispatch_state=None):
                     result["meter"] = op.snapshot(a["topic"])
                 elif action == "open":
                     result = op.open(**a)
+                elif action == "retry":
+                    result = op.retry_run(a["topic"], a["agent"], int(a["seq"]))
+                elif action == "resolve_run":
+                    result = op.resolve_run(
+                        a["topic"], a["agent"], int(a["seq"]), outcome=a.get("outcome", "not_sent")
+                    )
                 elif action in (
                     "reply",
                     "question",
@@ -84,6 +90,10 @@ def server(op, dispatch=False, dispatch_state=None):
                     "resolve",
                     "proposal",
                     "decision",
+                    "reveal",
+                    "assign",
+                    "verify",
+                    "reject",
                     "close",
                     "lesson",
                 ):
