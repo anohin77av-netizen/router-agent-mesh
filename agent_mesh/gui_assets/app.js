@@ -1300,7 +1300,7 @@
 
       const snap = await res.json();
       applySnapshotPayload(snap);
-      await refreshObserverSections();
+      await Promise.all([refreshObserverSections(), refreshDrivers()]);
     } catch (_) {
       setOfflineState("Сетевая ошибка: потеряна связь с сервером наблюдения.");
     } finally {
@@ -1408,6 +1408,8 @@
     }
     operatorRole = false; operatorCsrf = null; operatorPending = null;
     document.getElementById("operator-panel").hidden = true;
+    const driversOpActions = document.getElementById("drivers-operator-actions");
+    if (driversOpActions) driversOpActions.hidden = true;
 
     if (appShell) appShell.hidden = true;
     if (loginPanel) loginPanel.hidden = false;
@@ -1673,6 +1675,140 @@
     })); } finally {observerBusy=false;}
   }
 
+  function renderDrivers(data) {
+    const summaryEl = document.getElementById("drivers-status-summary");
+    const listEl = document.getElementById("drivers-list");
+    if (!summaryEl || !listEl) return;
+    clearNode(summaryEl);
+    clearNode(listEl);
+
+    if (!data || typeof data !== "object" || data.supported === false || data.error) {
+      const notice = document.createElement("div");
+      notice.className = "unavailable-notice";
+      notice.textContent =
+        (data && (data.message || data.reason)) ||
+        "Данные о драйверах CLI и протоколах временно недоступны.";
+      summaryEl.appendChild(notice);
+      return;
+    }
+
+    const addBadge = (text, severity) => {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.setAttribute("data-severity", severity);
+      badge.textContent = text;
+      summaryEl.appendChild(badge);
+    };
+
+    addBadge(
+      data.has_override ? "Override: активен" : "Override: базовый",
+      data.has_override ? "info" : "neutral"
+    );
+    addBadge(
+      data.has_staged ? "Staged: ожидает применения" : "Staged: нет",
+      data.has_staged ? "warning" : "neutral"
+    );
+    addBadge(
+      data.has_rollback ? "Rollback: доступен" : "Rollback: нет",
+      data.has_rollback ? "info" : "neutral"
+    );
+
+    const a2a = Array.isArray(data.supported_a2a_versions) ? data.supported_a2a_versions.join(", ") : "";
+    const acp = Array.isArray(data.supported_acp_versions) ? data.supported_acp_versions.join(", ") : "";
+    if (a2a || acp) {
+      addBadge("A2A: [" + (a2a || "-") + "] | ACP: [" + (acp || "-") + "]", "neutral");
+    }
+
+    const scan = data.last_scan && typeof data.last_scan === "object" ? data.last_scan : null;
+    if (scan) {
+      const cls = String(scan.classification || scan.status || scan.overall_status || "unknown");
+      const norm = cls.toLowerCase();
+      let sev = "info";
+      if (norm.includes("break") || norm.includes("fail") || norm.includes("error")) {
+        sev = "error";
+      } else if (
+        norm === "compatible" ||
+        norm === "ok" ||
+        norm === "clean" ||
+        norm === "unchanged" ||
+        norm === "up_to_date"
+      ) {
+        sev = "success";
+      } else if (
+        norm.includes("new_feature") ||
+        norm.includes("update") ||
+        norm.includes("warn") ||
+        norm === "missing"
+      ) {
+        sev = "warning";
+      }
+      addBadge("Последний скан: " + cls, sev);
+    } else {
+      addBadge("Последний скан: не выполнялся", "neutral");
+    }
+
+    const versions =
+      data.effective_cli_versions && typeof data.effective_cli_versions === "object"
+        ? data.effective_cli_versions
+        : {};
+    const entries = Object.entries(versions);
+    if (entries.length === 0) {
+      const emptyNotice = document.createElement("div");
+      emptyNotice.className = "unavailable-notice";
+      emptyNotice.textContent = "Профили CLI-драйверов не настроены.";
+      listEl.appendChild(emptyNotice);
+      return;
+    }
+
+    const scanCliMap =
+      (scan && (scan.cli || scan.cli_results || scan.clis || scan.drivers)) || {};
+    entries.forEach(([cliId, ver]) => {
+      const card = document.createElement("div");
+      card.className = "driver-card";
+      card.setAttribute("data-driver-id", String(cliId));
+
+      const title = document.createElement("span");
+      title.className = "mono-val driver-name";
+      title.textContent = String(cliId);
+      card.appendChild(title);
+
+      const verBadge = document.createElement("span");
+      verBadge.className = "badge";
+      verBadge.setAttribute("data-severity", ver ? "info" : "neutral");
+      verBadge.textContent = ver ? "v" + String(ver) : "unknown";
+      card.appendChild(verBadge);
+
+      const cliScan = scanCliMap && typeof scanCliMap === "object" ? scanCliMap[cliId] : null;
+      if (cliScan && typeof cliScan === "object") {
+        const cliCls = cliScan.classification || cliScan.status || cliScan.version || cliScan.detected_version;
+        if (cliCls) {
+          const scanNote = document.createElement("span");
+          scanNote.className = "text-muted mono-val";
+          scanNote.textContent = String(cliCls);
+          card.appendChild(scanNote);
+        }
+      }
+
+      listEl.appendChild(card);
+    });
+  }
+
+  async function refreshDrivers() {
+    const panel = document.getElementById("drivers-panel");
+    if (!panel) return;
+    try {
+      const response = await fetch("/gui/api/drivers");
+      if (!response.ok) {
+        renderDrivers({ supported: false, message: "Драйверы недоступны (HTTP " + response.status + ")" });
+        return;
+      }
+      const data = await response.json();
+      renderDrivers(data);
+    } catch (_) {
+      renderDrivers({ supported: false, message: "Не удалось загрузить статус драйверов." });
+    }
+  }
+
   // Safe Export for Automation & Deterministic Browser Testing
   let operatorRole = false;
   let operatorCsrf = null;
@@ -1685,6 +1821,8 @@
     const status = await response.json();
     document.getElementById("operator-login-choice").hidden = !status.enabled;
     document.getElementById("operator-panel").hidden = !status.authenticated;
+    const driversOpActions = document.getElementById("drivers-operator-actions");
+    if (driversOpActions) driversOpActions.hidden = !status.authenticated;
     if (!status.authenticated) return;
     operatorRole = true; operatorCsrf = status.csrf;
     const profiles = document.getElementById("operator-profile"); clearNode(profiles);
@@ -1755,6 +1893,18 @@
       permission_id: document.getElementById("operator-permission").value,
       option_id: document.getElementById("operator-option").value
     }));
+    const driversScanBtn = document.getElementById("drivers-scan-btn");
+    if (driversScanBtn) {
+      driversScanBtn.addEventListener("click", () => operatorPrepare("drivers_scan", {}));
+    }
+    const driversApplyBtn = document.getElementById("drivers-apply-btn");
+    if (driversApplyBtn) {
+      driversApplyBtn.addEventListener("click", () => operatorPrepare("drivers_apply", {}));
+    }
+    const driversRollbackBtn = document.getElementById("drivers-rollback-btn");
+    if (driversRollbackBtn) {
+      driversRollbackBtn.addEventListener("click", () => operatorPrepare("drivers_rollback", {}));
+    }
     document.getElementById("operator-permissions-refresh").addEventListener("click", () => operatorLoadPermissions().catch(() => {}));
     document.getElementById("operator-permission").addEventListener("change", operatorPermissionOptions);
     document.getElementById("operator-confirm").addEventListener("click", async () => {

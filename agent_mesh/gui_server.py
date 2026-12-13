@@ -290,9 +290,11 @@ class _GuiHttpServer(ThreadingHTTPServer):
         audit_hook: Callable[[str, str, int], None] | None = None,
         operator_service: Any = None,
         operator_auth_store: VolatileObserverAuthStore | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         self.address_family = address_family
         self.reader = reader
+        self.state_dir = state_dir if state_dir is not None else reader.state_dir
         self.auth_store = auth_store
         self.is_https = is_https
         self.audit_hook = audit_hook
@@ -898,6 +900,48 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, pool_data)
             return
 
+        if route == "/gui/api/drivers":
+            from agent_mesh.gui_viewmodel import sanitize_for_observer
+
+            extra_secrets = tuple(getattr(self.server.reader, "_extra_secrets", ()) or ())
+            try:
+                try:
+                    from agent_mesh.drivers import DriverManifestRegistry
+                except ImportError:
+                    from agent_mesh.drivers.registry import DriverManifestRegistry
+
+                snapshot = DriverManifestRegistry(state_dir=self.server.state_dir).status_snapshot()
+            except ImportError:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "supported": False,
+                        "error": "DRIVERS_UNAVAILABLE",
+                        "message": "Модуль драйверов не установлен",
+                        "effective_cli_versions": {},
+                        "has_override": False,
+                        "has_staged": False,
+                        "has_rollback": False,
+                        "last_scan": None,
+                    },
+                )
+                return
+            except (ValueError, TypeError, OSError) as exc:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {
+                        "error": "DRIVERS_READ_ERROR",
+                        "message": sanitize_for_observer(str(exc), extra_secrets=extra_secrets),
+                    },
+                )
+                return
+
+            sanitized = sanitize_for_observer(snapshot, extra_secrets=extra_secrets)
+            if not isinstance(sanitized, dict):
+                sanitized = {"status": sanitized}
+            self._send_json(HTTPStatus.OK, sanitized)
+            return
+
         self._send_json(
             HTTPStatus.NOT_FOUND,
             {"error": "API_ROUTE_NOT_FOUND", "message": "Запрошенный endpoint наблюдения не существует"},
@@ -1105,6 +1149,7 @@ class MeshGuiServerHandle:
             operator_service=operator_service,
             operator_auth_store=VolatileObserverAuthStore(expected_token=operator_token, ttl_s=session_ttl_s)
                                 if operator_token else None,
+            state_dir=st,
         )
         self._thread: threading.Thread | None = None
 

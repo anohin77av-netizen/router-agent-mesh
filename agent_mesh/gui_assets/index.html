@@ -204,6 +204,20 @@
             </table>
           </div>
         </section>
+
+        <!-- Drivers Status & Operator Actions Section -->
+        <section id="drivers-panel" class="drivers-section">
+          <div class="drivers-header">
+            <h2 class="section-heading">CLI-драйверы и протоколы (Drivers)</h2>
+            <div id="drivers-operator-actions" class="drivers-operator-actions" hidden>
+              <button type="button" id="drivers-scan-btn" class="btn btn-secondary btn-sm">Сканировать обновления</button>
+              <button type="button" id="drivers-apply-btn" class="btn btn-primary btn-sm">Проверить и применить</button>
+              <button type="button" id="drivers-rollback-btn" class="btn btn-secondary btn-sm">Откатить</button>
+            </div>
+          </div>
+          <div id="drivers-status-summary" class="drivers-status-summary"></div>
+          <div id="drivers-list" class="drivers-list"></div>
+        </section>
       </main>
 
       <!-- Task Detail Panel -->

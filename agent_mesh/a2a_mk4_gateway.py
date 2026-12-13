@@ -2119,9 +2119,6 @@ class MK4A2AGateway:
             if hop_depth is None or hop_depth > 0:
                 return _json_resp(403, {"error": "operator_root_context_required"})
 
-        if self.contract_hook is None or not hasattr(self.contract_hook, "reload_policy"):
-            return _json_resp(503, {"error": "governance_reload_unavailable"})
-
         try:
             raw_text = body.decode("utf-8", errors="strict") if body else ""
         except UnicodeDecodeError:
@@ -2138,14 +2135,48 @@ class MK4A2AGateway:
                 return _json_resp(400, {"error": "request_body_must_be_object"})
             payload = parsed
 
-        allowed_keys = {"authority_mode", "enforce_all_catalog", "catalog_path"}
+        allowed_keys = {"authority_mode", "enforce_all_catalog", "catalog_path", "reload_drivers"}
         unknown = sorted(set(payload.keys()) - allowed_keys)
         if unknown:
             return _json_resp(400, {"error": f"unsupported_fields: {', '.join(unknown)}"})
 
+        if "reload_drivers" in payload and not isinstance(payload["reload_drivers"], bool):
+            return _json_resp(400, {"error": "reload_drivers_must_be_bool"})
+
+        reload_drivers_requested = payload.get("reload_drivers") is True
+        only_reload_drivers = reload_drivers_requested and set(payload.keys()) == {"reload_drivers"}
+        has_contract_reload = self.contract_hook is not None and hasattr(
+            self.contract_hook, "reload_policy"
+        )
+        if not has_contract_reload and not only_reload_drivers:
+            return _json_resp(503, {"error": "governance_reload_unavailable"})
+
         raw_mode = payload.get("authority_mode")
         if isinstance(raw_mode, str) and raw_mode.strip().lower() == "off":
             return _json_resp(400, {"error": "authority_mode_off_disallowed_over_http"})
+
+        drivers_snap: dict[str, Any] | None = None
+        if reload_drivers_requested:
+            try:
+                try:
+                    from agent_mesh.drivers import DriverManifestRegistry
+                except ImportError:
+                    from agent_mesh.drivers.registry import DriverManifestRegistry
+
+                drivers_snap = DriverManifestRegistry(state_dir=self.state_dir).status_snapshot()
+            except ImportError:
+                return _json_resp(503, {"error": "drivers_registry_unavailable"})
+            except (ValueError, TypeError, RuntimeError, OSError) as exc:
+                return _json_resp(400, {"error": str(exc)})
+
+        if not has_contract_reload:
+            return _json_resp(
+                200,
+                {
+                    "drivers_reloaded": True,
+                    "drivers": drivers_snap,
+                },
+            )
 
         try:
             result = self.contract_hook.reload_policy(
@@ -2156,15 +2187,16 @@ class MK4A2AGateway:
         except (ValueError, TypeError, RuntimeError) as exc:
             return _json_resp(400, {"error": str(exc)})
 
-        return _json_resp(
-            200,
-            {
-                "previous_authority_mode": result["previous_authority_mode"],
-                "authority_mode": result["authority_mode"],
-                "enforce_count": result["enforce_count"],
-                "catalog_digest": result["catalog_digest"],
-            },
-        )
+        resp_payload: dict[str, Any] = {
+            "previous_authority_mode": result["previous_authority_mode"],
+            "authority_mode": result["authority_mode"],
+            "enforce_count": result["enforce_count"],
+            "catalog_digest": result["catalog_digest"],
+        }
+        if reload_drivers_requested:
+            resp_payload["drivers_reloaded"] = True
+            resp_payload["drivers"] = drivers_snap
+        return _json_resp(200, resp_payload)
 
 
 def _bearer(header: str | None) -> str:

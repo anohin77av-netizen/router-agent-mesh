@@ -24,6 +24,17 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def _load_driver_symbol(name: str, submodule: str) -> Any:
+    import importlib
+
+    pkg = importlib.import_module('agent_mesh.drivers')
+    attr = getattr(pkg, name, None)
+    if attr is not None:
+        return attr
+    mod = importlib.import_module(f'agent_mesh.drivers.{submodule}')
+    return getattr(mod, name)
+
+
 @dataclass
 class _Confirmation:
     actor: str
@@ -33,6 +44,7 @@ class _Confirmation:
     context: str
     expires: float
     result: dict | None = None
+    in_flight: bool = False
 
 
 class _OperatorGateway(MK4A2AGateway):
@@ -167,6 +179,48 @@ class GuiOperatorService:
             if offered.get(payload['option_id']) not in {'allow_once', 'reject_once'}:
                 raise ValueError('option must be an offered one-time decision')
             return _digest(perm)
+        if action == 'drivers_scan':
+            if set(payload) - {'no_acp'}:
+                raise ValueError('browser argv, paths, and unknown drivers_scan fields are forbidden')
+            if 'no_acp' in payload and not isinstance(payload['no_acp'], bool):
+                raise ValueError('no_acp must be a boolean')
+            return _digest({
+                'action': 'drivers_scan',
+                'workspace': str(self.workspace),
+                'state_dir': str(self.state_dir),
+                'no_acp': bool(payload.get('no_acp', False)),
+            })
+        if action == 'drivers_apply':
+            if set(payload):
+                raise ValueError('drivers_apply does not accept payload fields')
+            staged_path = self.state_dir / 'drivers.staged.json'
+            override_path = self.state_dir / 'drivers.override.json'
+            staged_digest = (
+                hashlib.sha256(staged_path.read_bytes()).hexdigest() if staged_path.is_file() else None
+            )
+            override_digest = (
+                hashlib.sha256(override_path.read_bytes()).hexdigest() if override_path.is_file() else None
+            )
+            return _digest({
+                'action': 'drivers_apply',
+                'workspace': str(self.workspace),
+                'state_dir': str(self.state_dir),
+                'staged_sha256': staged_digest,
+                'override_sha256': override_digest,
+            })
+        if action == 'drivers_rollback':
+            if set(payload):
+                raise ValueError('drivers_rollback does not accept payload fields')
+            rollback_path = self.state_dir / 'drivers.rollback.json'
+            rollback_digest = (
+                hashlib.sha256(rollback_path.read_bytes()).hexdigest() if rollback_path.is_file() else None
+            )
+            return _digest({
+                'action': 'drivers_rollback',
+                'workspace': str(self.workspace),
+                'state_dir': str(self.state_dir),
+                'rollback_sha256': rollback_digest,
+            })
         raise ValueError('unsupported operator action')
 
     def prepare(self, actor: str, request_id: str, action: str, payload: dict) -> dict:
@@ -198,6 +252,7 @@ class GuiOperatorService:
                     'request_id': request_id, 'preview': frozen}
 
     def commit(self, actor: str, request_id: str, action: str, payload: dict, confirmation: str) -> dict:
+        run_driver_unlocked = False
         with self._lock:
             if self._closing:
                 raise PermissionError('operator service is closing')
@@ -208,6 +263,8 @@ class GuiOperatorService:
                 raise PermissionError('confirmation is not bound to this session/request/action')
             if entry.result is not None:
                 return json.loads(json.dumps(entry.result))
+            if entry.in_flight:
+                raise PermissionError('operator action already in flight')
             if entry.expires <= time.monotonic() or entry.context != self._context(action, payload):
                 raise PermissionError('confirmation expired or target context changed')
             if action == 'start':
@@ -238,13 +295,65 @@ class GuiOperatorService:
                 result = {'accepted': True, 'task_id': task_id}
             elif action == 'cancel':
                 result = self.task_service.cancel_task(payload['task_id'], caller=self.owner_key)
-            else:
+            elif action == 'resolve_permission':
                 permission = self.task_service.get_permission(payload['permission_id'])
                 result = self.task_service.resolve_permission(payload['permission_id'],
                     decision=payload['option_id'], selected_option_id=payload['option_id'],
                     caller=permission['owner_key'])
-            entry.result = result
-            return json.loads(json.dumps(result))
+            elif action in {'drivers_scan', 'drivers_apply', 'drivers_rollback'}:
+                entry.in_flight = True
+                run_driver_unlocked = True
+            else:
+                raise ValueError('unsupported operator action')
+            if not run_driver_unlocked:
+                entry.result = json.loads(json.dumps(result, default=str))
+                return json.loads(json.dumps(entry.result))
+
+        try:
+            result = self._execute_driver_action(action, payload)
+        except Exception:
+            with self._lock:
+                entry.in_flight = False
+            raise
+        with self._lock:
+            entry.in_flight = False
+            entry.result = json.loads(json.dumps(result, default=str))
+            return json.loads(json.dumps(entry.result))
+
+    def _execute_driver_action(self, action: str, payload: dict) -> dict:
+        from .events import redact_secrets
+
+        DriverManifestRegistry = _load_driver_symbol('DriverManifestRegistry', 'registry')
+        registry = DriverManifestRegistry(state_dir=self.state_dir)
+        if action == 'drivers_scan':
+            scan_drivers = _load_driver_symbol('scan_drivers', 'scanner')
+            raw_result = scan_drivers(
+                registry,
+                workspace=self.workspace,
+                state_dir=self.state_dir,
+                probe_acp=not bool(payload.get('no_acp', False)),
+                probe_a2a=False,
+            )
+        elif action == 'drivers_apply':
+            apply_staged_drivers = _load_driver_symbol('apply_staged_drivers', 'applier')
+            raw_result = apply_staged_drivers(
+                registry,
+                workspace=self.workspace,
+                state_dir=self.state_dir,
+                verify=True,
+                reload_http=False,
+            )
+        elif action == 'drivers_rollback':
+            rollback_drivers = _load_driver_symbol('rollback_drivers', 'applier')
+            raw_result = rollback_drivers(registry, reload_http=False)
+        else:
+            raise ValueError('unsupported driver operator action')
+
+        safe_result = redact_secrets(raw_result)
+        normalized = json.loads(json.dumps(safe_result, default=str))
+        if not isinstance(normalized, dict):
+            normalized = {'result': normalized}
+        return normalized
 
     def revoke(self, actor: str) -> None:
         with self._lock:

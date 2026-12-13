@@ -37,12 +37,13 @@ agent-mesh-mcp = "agent_mesh.router_bus_mcp:main"
 agent-mesh-acp = "agent_mesh.acp_a2a_bridge:main"
 
 [tool.setuptools]
-packages = ["agent_mesh", "agent_mesh.adapters", "agent_mesh.registry", "agent_mesh.contracts", "agent_mesh.storage"]
+packages = ["agent_mesh", "agent_mesh.adapters", "agent_mesh.drivers", "agent_mesh.registry", "agent_mesh.contracts", "agent_mesh.storage"]
 include-package-data = false
 
 [tool.setuptools.package-data]
 agent_mesh = ["gui_assets/*.html", "gui_assets/*.js", "gui_assets/*.css"]
 "agent_mesh.contracts" = ["*.json"]
+"agent_mesh.drivers" = ["*.json"]
 "agent_mesh.storage" = ["*.sql"]
 
 [tool.pytest.ini_options]

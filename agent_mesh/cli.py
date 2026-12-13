@@ -876,6 +876,178 @@ def cmd_acp_doctor(args: argparse.Namespace) -> int:
     return 0 if bin_path else 2
 
 
+def _load_driver_symbol(name: str, submodule: str) -> Any:
+    import importlib
+
+    pkg = importlib.import_module("agent_mesh.drivers")
+    attr = getattr(pkg, name, None)
+    if attr is not None:
+        return attr
+    mod = importlib.import_module(f"agent_mesh.drivers.{submodule}")
+    return getattr(mod, name)
+
+
+def _call_driver_fn(fn: Any, registry: Any, kwargs: dict[str, Any]) -> Any:
+    import inspect
+
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw:
+        return fn(registry, **kwargs)
+    filtered: dict[str, Any] = {}
+    for key, val in kwargs.items():
+        if key == "operator_token":
+            for cand in ("operator_token", "bearer_token", "token", "gateway_token"):
+                if cand in params:
+                    filtered[cand] = val
+                    break
+        elif key in params:
+            filtered[key] = val
+    return fn(registry, **filtered)
+
+
+def _print_drivers_human(action: str, data: Any) -> None:
+    if not isinstance(data, dict):
+        print(str(data))
+        return
+    if action == "status":
+        print(f"Driver Manifest Status (schema_version={data.get('schema_version')})")
+        print(
+            f"  Override: {data.get('has_override', False)} | "
+            f"Staged: {data.get('has_staged', False)} | "
+            f"Rollback: {data.get('has_rollback', False)}"
+        )
+        a2a_versions = ", ".join(str(v) for v in data.get("supported_a2a_versions") or [])
+        acp_versions = ", ".join(str(v) for v in data.get("supported_acp_versions") or [])
+        print(f"  A2A versions: {a2a_versions}")
+        print(f"  ACP versions: {acp_versions}")
+        versions = data.get("effective_cli_versions")
+        if isinstance(versions, dict):
+            print("  CLI drivers:")
+            for cid, ver in sorted(versions.items()):
+                print(f"    - {cid}: {ver or 'unknown'}")
+        last_scan = data.get("last_scan")
+        if isinstance(last_scan, dict):
+            cls = last_scan.get("classification") or last_scan.get("status") or "unknown"
+            print(f"  Last scan: {cls}")
+        return
+    print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+
+
+def cmd_drivers(args: argparse.Namespace) -> int:
+    action = getattr(args, "drivers_subcommand", None)
+    if action not in {"status", "scan", "apply", "rollback"}:
+        print(
+            "Error: Unknown drivers action. Choose 'status', 'scan', 'apply', or 'rollback'.",
+            file=sys.stderr,
+        )
+        return 2
+
+    operator_token: str | None = None
+    try:
+        from agent_mesh.runtime_config import is_leaf_context, validate_gateway_url
+
+        if is_leaf_context() and action != "status":
+            raise PermissionError("Mutating drivers commands are forbidden in leaf context")
+
+        paths = _runtime_paths(args)
+        as_json = bool(getattr(args, "json", False))
+        gateway_url = getattr(args, "gateway_url", None)
+        if isinstance(gateway_url, str):
+            gateway_url = gateway_url.strip() or None
+
+        if gateway_url:
+            gateway_url = validate_gateway_url(gateway_url)
+            reg_path = paths.state_dir / "gateway_tokens.json"
+            if reg_path.is_file():
+                from agent_mesh.bus_config import ScopedTokenRegistry
+
+                token_reg = ScopedTokenRegistry.load_from_disk(reg_path, create=False)
+                try:
+                    operator_token = token_reg.get_token_for_role("operator")
+                except KeyError:
+                    operator_token = None
+
+        DriverManifestRegistry = _load_driver_symbol("DriverManifestRegistry", "registry")
+        registry = DriverManifestRegistry(state_dir=paths.state_dir)
+
+        if action == "status":
+            result = registry.status_snapshot()
+        elif action == "scan":
+            scan_drivers = _load_driver_symbol("scan_drivers", "scanner")
+            scan_kwargs: dict[str, Any] = {
+                "workspace": paths.workspace,
+                "state_dir": paths.state_dir,
+                "probe_acp": not bool(getattr(args, "no_acp", False)),
+                "probe_a2a": not bool(getattr(args, "no_a2a", False)),
+                "propose": bool(getattr(args, "propose", True)),
+                "save_golden": bool(getattr(args, "save_golden", False)),
+            }
+            if gateway_url is not None:
+                scan_kwargs["gateway_url"] = gateway_url
+            if operator_token is not None:
+                scan_kwargs["operator_token"] = operator_token
+            result = _call_driver_fn(scan_drivers, registry, scan_kwargs)
+        elif action == "apply":
+            apply_staged_drivers = _load_driver_symbol("apply_staged_drivers", "applier")
+            apply_kwargs: dict[str, Any] = {
+                "workspace": paths.workspace,
+                "state_dir": paths.state_dir,
+                "verify": not bool(getattr(args, "no_verify", False)),
+                "reload_http": not bool(getattr(args, "no_reload", False)),
+            }
+            if gateway_url is not None:
+                apply_kwargs["gateway_url"] = gateway_url
+            if operator_token is not None:
+                apply_kwargs["operator_token"] = operator_token
+            result = _call_driver_fn(apply_staged_drivers, registry, apply_kwargs)
+        else:
+            rollback_drivers = _load_driver_symbol("rollback_drivers", "applier")
+            rollback_kwargs: dict[str, Any] = {
+                "reload_http": not bool(getattr(args, "no_reload", False)),
+            }
+            if gateway_url is not None:
+                rollback_kwargs["gateway_url"] = gateway_url
+            if operator_token is not None:
+                rollback_kwargs["operator_token"] = operator_token
+            result = _call_driver_fn(rollback_drivers, registry, rollback_kwargs)
+    except Exception as exc:
+        err_msg = redact_secrets(str(exc))
+        if operator_token and operator_token in err_msg:
+            err_msg = err_msg.replace(operator_token, "<redacted>")
+        print(f"Error: {err_msg}", file=sys.stderr)
+        return 1
+
+    def _scrub_token(val: Any) -> Any:
+        cleaned = redact_secrets(val)
+        if operator_token:
+            if isinstance(cleaned, str):
+                return cleaned.replace(operator_token, "<redacted>")
+            if isinstance(cleaned, dict):
+                return {_scrub_token(k): _scrub_token(v) for k, v in cleaned.items()}
+            if isinstance(cleaned, list):
+                return [_scrub_token(v) for v in cleaned]
+            if isinstance(cleaned, tuple):
+                return tuple(_scrub_token(v) for v in cleaned)
+        return cleaned
+
+    safe_result = _scrub_token(result)
+    if as_json:
+        print(json.dumps(safe_result, ensure_ascii=False, indent=2, default=str))
+    else:
+        _print_drivers_human(action, safe_result)
+
+    if isinstance(safe_result, dict):
+        if safe_result.get("ok") is False:
+            return 1
+        if action == "apply" and safe_result.get("applied") is False:
+            return 1
+        if action == "rollback" and (safe_result.get("rolled_back") is False or bool(safe_result.get("error"))):
+            return 1
+    return 0
+
+
 def cmd_codex_turn_status(args: argparse.Namespace) -> int:
     from agent_mesh.codex_app_server import read_codex_turn
 
@@ -1190,6 +1362,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_acp_doctor = p_acp_sub.add_parser("doctor", parents=[common], help="Check ACP environment and dependencies for an agent.")
     p_acp_doctor.add_argument("--agent", required=True, help="Agent profile ID")
 
+    # drivers
+    p_drivers = subparsers.add_parser(
+        "drivers",
+        parents=[common],
+        help="Inspect, scan, apply, and roll back CLI/protocol driver manifests.",
+    )
+    p_drivers_sub = p_drivers.add_subparsers(dest="drivers_subcommand", metavar="<action>")
+
+    p_drivers_status = p_drivers_sub.add_parser(
+        "status", parents=[common], help="Show current driver manifest status.",
+    )
+    p_drivers_status.add_argument("--json", action="store_true", help="Output status in JSON format.")
+
+    p_drivers_scan = p_drivers_sub.add_parser(
+        "scan", parents=[common], help="Scan installed CLIs and protocols for driver changes.",
+    )
+    p_drivers_scan.add_argument("--gateway-url", default=None, help="Gateway URL for A2A protocol probing.")
+    p_drivers_scan.add_argument("--no-acp", action="store_true", help="Skip ACP handshake probing.")
+    p_drivers_scan.add_argument("--no-a2a", action="store_true", help="Skip A2A HTTP probing.")
+    p_drivers_scan.add_argument(
+        "--propose",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stage proposed manifest override when compatible updates are detected.",
+    )
+    p_drivers_scan.add_argument(
+        "--save-golden", action="store_true", help="Save golden protocol probes/snapshots.",
+    )
+    p_drivers_scan.add_argument("--json", action="store_true", help="Output scan report in JSON format.")
+
+    p_drivers_apply = p_drivers_sub.add_parser(
+        "apply", parents=[common], help="Verify and atomically apply staged driver manifest.",
+    )
+    p_drivers_apply.add_argument("--gateway-url", default=None, help="Gateway URL for policy hot-reload.")
+    p_drivers_apply.add_argument("--no-verify", action="store_true", help="Skip pre-apply verification.")
+    p_drivers_apply.add_argument("--no-reload", action="store_true", help="Skip HTTP hot-reload.")
+    p_drivers_apply.add_argument("--json", action="store_true", help="Output apply result in JSON format.")
+
+    p_drivers_rollback = p_drivers_sub.add_parser(
+        "rollback", parents=[common], help="Roll back driver manifest to the previous override.",
+    )
+    p_drivers_rollback.add_argument(
+        "--gateway-url", default=None, help="Gateway URL for policy hot-reload.",
+    )
+    p_drivers_rollback.add_argument("--no-reload", action="store_true", help="Skip HTTP hot-reload.")
+    p_drivers_rollback.add_argument("--json", action="store_true", help="Output rollback result in JSON.")
+
     # gui
     p_gui = subparsers.add_parser("gui", parents=[common], help="Start the local read-only web Inspector (GUI-01).")
     p_gui.add_argument("--token-file", required=True, help="Explicit observer token file (required; no operator fallback)")
@@ -1245,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
         "top": cmd_top,
         "agents": cmd_agents,
         "acp": cmd_acp,
+        "drivers": cmd_drivers,
         "gui": cmd_gui,
     }
     handler = handlers.get(args.subcommand)

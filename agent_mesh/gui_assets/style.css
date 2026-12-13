@@ -1100,3 +1100,59 @@ html, body {
 .event-filters input,.event-filters select {background:var(--bg-input);color:var(--text-primary);border:1px solid var(--border-strong);border-radius:4px;padding:.3rem;width:100%;}
 .event-filters label {display:flex;flex-direction:column;flex:1 1 110px;min-width:0;}
 .observer-status {color:var(--text-secondary);overflow-wrap:anywhere;}
+
+/* Drivers Panel */
+.drivers-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.drivers-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drivers-operator-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.drivers-status-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.drivers-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr));
+  gap: 6px;
+}
+
+.driver-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.driver-name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
