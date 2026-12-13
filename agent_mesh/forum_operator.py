@@ -71,10 +71,14 @@ _SECRET_KEYS = (
     r"access_token|refresh_token|client_secret|api_key|session_id|password|passwd"
     r"|signature|secret|token|auth|key"
 )
-_AUTH_RE = re.compile(r"(?i)\b(authorization)\s*[:=]\s*(?:(?:bearer|basic)\s+)?[^\s,;\"']+")
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]+")
+_AUTH_RE = re.compile(
+    r"""(?i)\b(authorization)\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""
+)
+_BEARER_RE = re.compile(r"""(?i)\bbearer\s+(?!\[redacted\])[^\s,;"']+""")
 _KV_RE = re.compile(
-    r"(?i)([\"']?\b(?:" + _SECRET_KEYS + r")\b[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&\"'}]+)"
+    r"""(?i)(["']?\b(?:"""
+    + _SECRET_KEYS
+    + r""")\b["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&"'}]+)"""
 )
 _FRAG_RE = re.compile(r"#(?=[0-9a-fA-F]{8,}\b)(?:[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*|[0-9]{16,})\b")
 

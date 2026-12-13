@@ -920,6 +920,12 @@ def test_sanitize_detail_preserves_seq_refs_and_redacts_hex_or_long_digits():
     assert out == "leak #[redacted] and #[redacted]"
 
 
+def test_sanitize_detail_redacts_quoted_and_delimited_tokens():
+    assert fo.sanitize_detail('Authorization: "rawtoken"') == "Authorization: [redacted]"
+    assert fo.sanitize_detail("Bearer abc%2fdef:ghi") == "Bearer [redacted]"
+    assert fo.sanitize_detail(r'"api_key":"ab\"cd-rest"') == '"api_key":[redacted]'
+
+
 def test_failure_reason_handles_dict_status_without_message():
     assert (
         failure_reason({"status": {"state": "needs_escalation"}, "summary": "scope unclear"})
