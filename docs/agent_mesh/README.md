@@ -288,6 +288,9 @@ After installation, run `agent-mesh forum demo`. The browser opens a local snaps
 
 ### Install from source
 
+> **Package naming:** Install from PyPI with `pip install router-agent-mesh` (distribution name `router-agent-mesh`),
+> and import it in Python as `import agent_mesh` (import package `agent_mesh`).
+
 ```powershell
 git clone https://github.com/anohin77av-netizen/router-agent-mesh.git
 cd router-agent-mesh

@@ -23,7 +23,7 @@ async def dispatch_router_test(tool, arguments, *, request_id, token_provider):
     from mcp.types import Implementation
 
     headers = {"Authorization": f"Bearer {token}"}
-    client_info = Implementation(name="agent-mesh-test-runner", version="0.2.0")
+    client_info = Implementation(name="agent-mesh-test-runner", version="0.3.0")
     async with asyncio.timeout(135):
         async with httpx.AsyncClient(headers=headers, timeout=140, trust_env=False) as client:
             async with streamable_http_client("http://127.0.0.1:8766/mcp", http_client=client) as streams:

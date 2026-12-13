@@ -499,7 +499,7 @@ class AcpClient:
                             out.append(str(text or ""))
                     return out
             except Exception:
-                pass
+                logger.warning("guardian read_frames stderr failed", exc_info=True)
         return self._closed_stderr_tail[-max_lines:]
 
     def _record_client_callback(

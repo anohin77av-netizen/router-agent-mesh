@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- **Forum v10 & v10.1**: Added structured multi-agent forum (`agent-mesh forum demo`), `budget_usd`/token control, delivery diagnostics (`latency_s` + sanitized `detail`), offline `tiktoken` fallback, and zero-XSS fenced code blocks & `#seq` jump links.
+- **POSIX Portability (Levels 0 & 1)**: Added cross-platform importability (`platform_paths.py`, Ubuntu CI `test-posix`) and the POSIX process containment backend (`posix_containment.py`, `/proc/<pid>/stat` + `pidfd_open` + `PosixContainmentJob`).
+- **Packaging & Release Hygiene**: Added `[project.urls]` metadata, PyPI package naming note (`router-agent-mesh` vs `agent_mesh`), and release manifest deduplication.
+
 ## 0.2.0
 
 - Added declarative CLI/ACP/A2A driver manifest (`agent_mesh/drivers/`), `agent-mesh drivers status|scan|apply|rollback` commands, live HTTP policy/driver hot-reload (`/internal/governance/reload-policy` with `reload_drivers: true`), and the GUI Drivers panel (`GET /gui/api/drivers`).

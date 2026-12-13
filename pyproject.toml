@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "router-agent-mesh"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local authenticated CLI orchestration with explicit process-lifecycle evidence"
 readme = "docs/agent_mesh/README.md"
 requires-python = ">=3.11"
@@ -36,6 +36,12 @@ dev = ["tiktoken>=0.7,<1", "build>=1.2", "pytest>=8", "setuptools>=77.0", "wheel
 agent-mesh = "agent_mesh.cli:main"
 agent-mesh-mcp = "agent_mesh.router_bus_mcp:main"
 agent-mesh-acp = "agent_mesh.acp_a2a_bridge:main"
+
+[project.urls]
+Homepage = "https://github.com/anohin77av-netizen/router-agent-mesh"
+Repository = "https://github.com/anohin77av-netizen/router-agent-mesh"
+Issues = "https://github.com/anohin77av-netizen/router-agent-mesh/issues"
+Changelog = "https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 packages = ["agent_mesh", "agent_mesh.adapters", "agent_mesh.drivers", "agent_mesh.registry", "agent_mesh.contracts", "agent_mesh.storage"]
