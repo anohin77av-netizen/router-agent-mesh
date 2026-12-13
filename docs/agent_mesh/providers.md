@@ -2,6 +2,29 @@
 
 Router Agent Mesh supports two explicit execution providers: `direct` and `qwen`.
 
+## Adapter Support Matrix
+
+Windows means Windows 10/11. Ubuntu CI checks experimental POSIX/Linux
+Containment Level 1 only as a platform capability. It does not certify Linux
+support for individual clients. CLI coverage below refers to shared offline
+tests. No dated live provider run is documented for this release.
+
+| Adapter | Transport | Platform Support | CI Coverage | Last Live-Verified |
+|---|---|---|---|---|
+| Codex CLI | Headless CLI, emulated ACP | Windows | Headless adapter tests | Manual / undated |
+| Claude Code CLI | CLI or configured ACP bridge | Windows | Shared ACP tests | Manual / undated |
+| Grok CLI | Headless CLI | Windows | Shared process tests | Manual / undated |
+| Antigravity (`agy`) CLI | Headless CLI, optional native ACP over stdio | Windows | Shared process and ACP tests | Manual / undated |
+| DSH CLI | Headless CLI | Windows | Shared process tests | Manual / undated |
+| Qwen CLI/ACP | CLI or ACP over stdio | Windows | Shared ACP tests | Manual / undated |
+| Gemini Desktop UIA | Windows UI Automation | Windows, experimental | No live CI | Manual / UIA fragile |
+| ChatGPT Desktop/Web | Desktop or browser UI, manual submission | Windows, experimental | No live CI | Manual / UI fragile |
+| Qwen Desktop CDP | Chrome DevTools Protocol | Windows, experimental | No live CI | Manual / CDP fragile |
+
+UIA depends on accessible control names and the application control tree.
+CDP and web automation depend on the page DOM. After client updates, check
+the selected conversation, send a harmless prompt and verify the captured reply.
+
 ## Explicit Selection Rule
 
 Select `--provider direct` or `--provider qwen`; the CLI default is `direct`.

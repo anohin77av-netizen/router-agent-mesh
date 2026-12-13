@@ -18,6 +18,7 @@ classifiers = [
   "Intended Audience :: Developers",
   "Operating System :: Microsoft :: Windows :: Windows 10",
   "Operating System :: Microsoft :: Windows :: Windows 11",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.11",
@@ -57,7 +58,6 @@ agent_mesh = ["gui_assets/*.html", "gui_assets/*.js", "gui_assets/*.css", "gui_a
 testpaths = ["tests/product"]
 addopts = "-ra"
 norecursedirs = [".git", ".worktrees", "artifacts", "build", "dist", "*.egg-info"]
-markers = ["windows_live: coordinator-owned live Windows process tests"]
 
 [tool.ruff]
 target-version = "py311"

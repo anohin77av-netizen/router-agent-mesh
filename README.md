@@ -5,31 +5,14 @@
 ![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB)
 ![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
 
-### Bring your AI agents together. Make them work as a team.
+**0.3.0-alpha** brings two capabilities to local AI agent orchestration.
 
-**One local orchestration platform for multiple AI agents, CLI tools, desktop applications and development environments.**
+- **Evidence-based process execution.** A bare `exit 0` never proves task success. Mesh checks process identity and distinguishes a running process it owns (`OWNED_LIVE`), a confirmed exit (`VERIFIED_EXITED`) and a different process using the same ID (`IDENTITY_MISMATCH`). Windows Job Objects use `KILL_ON_JOB_CLOSE` to clean up child processes.
+- **Local desktop subscriptions.** Use signed-in Gemini Desktop (UIA), ChatGPT Desktop/Web and Qwen Desktop (CDP) sessions with existing subscriptions, without provider API keys. These experimental adapters require manual live checks after UI changes.
 
-Router Agent Mesh connects AI agents from different vendors into a coordinated working environment where they can exchange information, delegate tasks, maintain conversations, execute work in parallel and verify each other's results.
+**Windows 10/11 is the first-class platform.** POSIX/Linux Containment Level 1 is experimental. Windows CI runs unit and product tests and builds and installs the wheel. The Ubuntu `test-posix` job checks Level 1 containment. Neither job verifies live provider sessions.
 
-Use the AI tools you already have. Keep your preferred providers, subscriptions, development environments and workflows.
-
-**Open source · Apache-2.0 · Local-first · ACP · MCP · A2A**
-
-[Quick start](#quick-start) · [Architecture](docs/agent_mesh/architecture.md) · [Documentation](#documentation)
-
-## Why Agent Mesh?
-
-Modern AI coding agents are powerful individually. Getting them to work together is still difficult.
-
-Different providers implement different protocols, session mechanisms, permission models, command-line interfaces and execution environments.
-
-Even when several agents support ACP, their actual capabilities and behavior can vary significantly.
-
-Developers often have to manually transfer context between agents, manage multiple terminals, recover interrupted sessions, resolve compatibility issues and verify whether delegated tasks actually succeeded.
-
-**Router Agent Mesh brings these capabilities into a unified orchestration environment.**
-
-It provides the infrastructure required to coordinate heterogeneous AI agents while preserving their individual strengths.
+[Quick start](#quick-start) | [Adapter support matrix](docs/agent_mesh/providers.md#adapter-support-matrix) | [Documentation](#documentation)
 
 ## Connect your AI ecosystem
 
@@ -68,7 +51,7 @@ Agent Mesh handles many of these differences through provider-specific adapters,
 - Execution deadlines
 - Session recovery
 - Process lifecycle management
-- Declarative driver manifest scanning, atomic updates and rollback (gent-mesh drivers)
+- Declarative driver manifest scanning, atomic updates and rollback (agent-mesh drivers)
 
 Native capabilities are used where supported. Unsupported operations and provider failures are reported explicitly.
 
@@ -281,22 +264,21 @@ After installation, run `agent-mesh forum demo`. The browser opens a local snaps
 
 ### Requirements
 
-- Windows 10 or Windows 11
+- Windows 10 or 11 for the PowerShell walkthrough below
 - Python 3.11 or newer
 - Git for isolated workspace management
 - Your preferred AI CLI tools or desktop applications
 
 ### Install from source
 
-> **Package naming:** Install from PyPI with `pip install router-agent-mesh` (distribution name `router-agent-mesh`),
-> and import it in Python as `import agent_mesh` (import package `agent_mesh`).
+PyPI publication is pending. Install from the source checkout in a virtual environment.
 
 ```powershell
 git clone https://github.com/anohin77av-netizen/router-agent-mesh.git
 cd router-agent-mesh
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install .
+python -m pip install -e .
 ```
 
 ### Check your installation
@@ -337,11 +319,10 @@ The project includes:
 - Communication and delivery verification
 - Process lifecycle checks
 - Distribution integrity checks
-- Live provider integration workflows
 
 [View GitHub Actions](https://github.com/anohin77av-netizen/router-agent-mesh/actions)
 
-Provider-specific capabilities are validated separately from core package functionality.
+Check live provider behavior manually with your installed client and account.
 
 ## Security
 
@@ -361,28 +342,7 @@ Agent Mesh is not a security sandbox for untrusted software. External agents ope
 
 See [Security Policy](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/SECURITY.md) and [Threat Model](docs/agent_mesh/threats_and_limits.md).
 
-## Open source and commercial ecosystem
-
-Router Agent Mesh Core is available under the **Apache License 2.0**.
-
-The core can be used, modified and integrated into personal and commercial projects under the terms of the license.
-
-The project is designed to support a broader ecosystem of optional extensions and professional services.
-
-Planned commercial offerings include:
-
-- Advanced orchestration and scheduling
-- Intelligent agent selection
-- Extended provider compatibility
-- Advanced monitoring and analytics
-- Enterprise administration
-- Custom integrations
-- Deployment assistance
-- Professional technical support
-
-The open-source core remains independently usable.
-
-See [Commercial Services and Extensions](docs/agent_mesh/commercial.md).
+See [Planned commercial offerings](docs/agent_mesh/commercial.md) for optional services and extensions.
 
 ## Documentation
 
