@@ -94,6 +94,7 @@ _SESSION_RPC_METHODS = frozenset(
         "session/resume",
         "session/prompt",
         "session/close",
+        "session/delete",
         "session/set_mode",
         "session/fork",
         "session/set_model",
@@ -817,7 +818,29 @@ class AcpClient:
                 or self.server_capabilities.get("load_session") is True
                 or isinstance(capabilities.get("load"), dict)
             )
-        return isinstance(capabilities.get(operation), dict)
+        cap = capabilities.get(operation)
+        return cap is True or isinstance(cap, dict)
+
+    def _additional_directories_param(
+        self,
+        dirs: list[str | Path] | None,
+        timeout_s: float,
+    ) -> list[str] | None:
+        if not dirs:
+            return None
+        resolved: list[str] = []
+        for entry in dirs:
+            path = Path(entry)
+            if not path.is_absolute() or not path.is_dir():
+                raise AcpClientError(
+                    f"additional directory must be an existing absolute directory: {entry}"
+                )
+            resolved.append(str(path.resolve()))
+        if not self.supports_session_operation("additionalDirectories", timeout_s):
+            raise AcpClientError(
+                "ACP agent did not advertise sessionCapabilities.additionalDirectories"
+            )
+        return resolved
 
     def _session_system_prompt_param(self) -> dict[str, Any] | None:
         override = getattr(self.profile, "system_prompt_override", None)
@@ -861,6 +884,7 @@ class AcpClient:
         *,
         mcp_servers: list[dict[str, Any]] | None = None,
         session_meta: dict[str, Any] | None = None,
+        additional_directories: list[str | Path] | None = None,
     ) -> str:
         """Creates an ACP session (session/new)."""
         self._ensure_initialized(timeout_s)
@@ -872,6 +896,9 @@ class AcpClient:
         sys_prompt = self._session_system_prompt_param()
         if sys_prompt is not None:
             params["systemPrompt"] = sys_prompt
+        extra_dirs = self._additional_directories_param(additional_directories, timeout_s)
+        if extra_dirs is not None:
+            params["additionalDirectories"] = extra_dirs
         if session_meta is not None:
             params["_meta"] = dict(session_meta)
 
@@ -944,6 +971,7 @@ class AcpClient:
         *,
         mcp_servers: list[dict[str, Any]] | None = None,
         session_meta: dict[str, Any] | None = None,
+        additional_directories: list[str | Path] | None = None,
     ) -> dict[str, Any]:
         """Loads an existing ACP session (session/load), restoring mode."""
         if not self.supports_session_operation("load", timeout_s):
@@ -962,6 +990,9 @@ class AcpClient:
             sys_prompt = self._session_system_prompt_param()
             if sys_prompt is not None:
                 params["systemPrompt"] = sys_prompt
+            extra_dirs = self._additional_directories_param(additional_directories, timeout_s)
+            if extra_dirs is not None:
+                params["additionalDirectories"] = extra_dirs
             if session_meta is not None:
                 params["_meta"] = dict(session_meta)
             res = self._call_acp(
@@ -1021,6 +1052,31 @@ class AcpClient:
             self.active_turn_id = None
         return res
 
+    def delete_session(
+        self,
+        session_id: str | None = None,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Deletes an ACP session (session/delete)."""
+        if not self.supports_session_operation("delete", timeout_s):
+            raise AcpClientError("ACP agent did not advertise session/delete")
+
+        target = session_id or self.session_id
+        if not target:
+            raise AcpClientError("Cannot delete session: no active sessionId")
+        res = self._call_acp(
+            "session/delete",
+            {"sessionId": target},
+            timeout_s=timeout_s,
+        )
+        if not isinstance(res, dict):
+            raise AcpClientError(f"session/delete returned invalid response: {res!r}")
+        if target == self.session_id:
+            self.session_id = None
+            self.active_mode = None
+            self.active_turn_id = None
+        return res
+
     def resume_session(
         self,
         session_id: str,
@@ -1029,6 +1085,7 @@ class AcpClient:
         *,
         mcp_servers: list[dict[str, Any]] | None = None,
         session_meta: dict[str, Any] | None = None,
+        additional_directories: list[str | Path] | None = None,
     ) -> dict[str, Any]:
         """Resumes an existing ACP session (session/resume), restoring mode."""
         if not self.supports_session_operation("resume", timeout_s):
@@ -1045,6 +1102,9 @@ class AcpClient:
             sys_prompt = self._session_system_prompt_param()
             if sys_prompt is not None:
                 params["systemPrompt"] = sys_prompt
+            extra_dirs = self._additional_directories_param(additional_directories, timeout_s)
+            if extra_dirs is not None:
+                params["additionalDirectories"] = extra_dirs
             if session_meta is not None:
                 params["_meta"] = dict(session_meta)
             res = self._call_acp(
@@ -1091,6 +1151,7 @@ class AcpClient:
         *,
         mcp_servers: list[dict[str, Any]] | None = None,
         session_meta: dict[str, Any] | None = None,
+        additional_directories: list[str | Path] | None = None,
     ) -> dict[str, Any]:
         """Forks an existing ACP session (session/fork), binding the new session and mode."""
         if not self.supports_session_operation("fork", timeout_s):
@@ -1108,6 +1169,9 @@ class AcpClient:
         sys_prompt = self._session_system_prompt_param()
         if sys_prompt is not None:
             params["systemPrompt"] = sys_prompt
+        extra_dirs = self._additional_directories_param(additional_directories, timeout_s)
+        if extra_dirs is not None:
+            params["additionalDirectories"] = extra_dirs
         if session_meta is not None:
             params["_meta"] = dict(session_meta)
 

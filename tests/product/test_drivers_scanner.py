@@ -194,3 +194,144 @@ class ScannerTests(TestCase):
         self.assertEqual(report["acp"]["agy_acp"]["classification"], "compatible")
         self.assertEqual(report["acp"]["missing_acp"]["classification"], "missing")
         self.assertEqual(report["breaking_items"], [])
+
+    def _real_registry(self) -> tuple[Path, object]:
+        from agent_mesh.drivers.registry import DriverManifestRegistry
+
+        base_path = self.root / "base_manifest.json"
+        base_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "cli_profiles": {
+                    "demo": {
+                        "id": "demo",
+                        "executable": "demo",
+                        "version_args": ["--version"],
+                        "help_args": ["--help"],
+                        "subcommand_help_args": [],
+                        "tested_version": "1.0.0",
+                        "required_flags": ["--help"],
+                        "optional_flags": [],
+                        "read_only_flags": [],
+                        "write_flags": [],
+                        "trace_format": "demo_json",
+                        "default_model": None,
+                        "acp_args": [],
+                    }
+                },
+                "acp_protocol": {
+                    "supported_protocol_versions": [1],
+                    "known_session_capabilities": ["resume"],
+                    "agents": {
+                        "demo_acp": {
+                            "cli_id": "demo",
+                            "required_capabilities": ["load", "resume"],
+                        }
+                    },
+                },
+                "a2a_protocol": {
+                    "supported_versions": ["0.3", "1.0"],
+                    "methods_by_version": {
+                        "0.3": ["message/send", "tasks/get", "tasks/cancel"],
+                        "1.0": ["SendMessage", "GetTask", "CancelTask"],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        state_dir = self.root / "state"
+        return state_dir, DriverManifestRegistry(state_dir=state_dir, base_manifest_path=base_path)
+
+    def _brand_new_acp_prober(self, _n, _c, _w, _s):
+        return {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}, "brandNew": {}}},
+        }
+
+    def test_scan_stages_acp_known_capabilities(self):
+        state_dir, registry = self._real_registry()
+
+        def runner(argv, _timeout):
+            return (0, "1.0.0", "") if argv[1] == "--version" else (0, "--help --extra", "")
+
+        report = scan_drivers(
+            registry,
+            workspace=self.root,
+            state_dir=state_dir,
+            command_runner=runner,
+            acp_prober=self._brand_new_acp_prober,
+            probe_a2a=False,
+        )
+        self.assertIn("acp:demo_acp", report["new_feature_items"])
+        staged = json.loads(Path(report["staged_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(
+            staged["acp_protocol"]["agents"]["demo_acp"]["known_session_capabilities"],
+            ["brandNew", "load", "resume"],
+        )
+
+        registry.apply_staged_atomic()
+        second = scan_drivers(
+            registry,
+            workspace=self.root,
+            state_dir=state_dir,
+            command_runner=runner,
+            acp_prober=self._brand_new_acp_prober,
+            probe_a2a=False,
+        )
+        self.assertEqual(second["acp"]["demo_acp"]["classification"], "compatible")
+        self.assertEqual(second["classification"], "compatible")
+
+    def test_scan_acp_only_updates_stage_without_cli_profiles(self):
+        from agent_mesh.drivers.applier import apply_staged_drivers
+
+        state_dir, registry = self._real_registry()
+
+        def runner(argv, _timeout):
+            return (0, "1.0.0", "") if argv[1] == "--version" else (0, "--help", "")
+
+        report = scan_drivers(
+            registry,
+            workspace=self.root,
+            state_dir=state_dir,
+            command_runner=runner,
+            acp_prober=self._brand_new_acp_prober,
+            probe_a2a=False,
+        )
+        staged = json.loads(Path(report["staged_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("cli_profiles", staged)
+        self.assertIn("acp_protocol", staged)
+
+        res = apply_staged_drivers(
+            registry,
+            workspace=self.root,
+            state_dir=state_dir,
+            reload_http=False,
+            command_runner=runner,
+        )
+        self.assertTrue(res["applied"])
+        self.assertTrue(res["verification"]["ok"])
+
+    def test_scan_breaking_acp_does_not_stage_capabilities(self):
+        state_dir, registry = self._real_registry()
+
+        def runner(argv, _timeout):
+            return (0, "1.0.0", "") if argv[1] == "--version" else (0, "--help", "")
+
+        def breaking_prober(_n, _c, _w, _s):
+            return {
+                "protocolVersion": 2,
+                "agentCapabilities": {"sessionCapabilities": {"resume": {}, "v2Experimental": {}}},
+            }
+
+        report = scan_drivers(
+            registry,
+            workspace=self.root,
+            state_dir=state_dir,
+            command_runner=runner,
+            acp_prober=breaking_prober,
+            probe_a2a=False,
+        )
+        self.assertEqual(report["classification"], "breaking")
+        self.assertIn("acp:demo_acp", report["breaking_items"])
+        self.assertIsNone(report["staged_path"])
+        self.assertFalse(registry.staged_path.exists())

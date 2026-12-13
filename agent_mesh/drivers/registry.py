@@ -130,6 +130,14 @@ def validate_manifest(data: dict[str, Any]) -> list[str]:
                         errors.append(
                             f"acp_protocol.agents.{agent_key}.required_capabilities must be a list of strings"
                         )
+                    if "known_session_capabilities" in agent_cfg:
+                        caps = agent_cfg["known_session_capabilities"]
+                        if not isinstance(caps, list) or not all(
+                            isinstance(c, str) and c.strip() for c in caps
+                        ):
+                            errors.append(
+                                f"acp_protocol.agents.{agent_key}.known_session_capabilities must be a list of non-empty strings"
+                            )
 
     a2a_protocol = data.get("a2a_protocol")
     if not isinstance(a2a_protocol, dict):

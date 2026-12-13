@@ -99,7 +99,19 @@
   },
   "acp_protocol": {
     "supported_protocol_versions": [1],
-    "known_session_capabilities": ["list", "load", "resume", "fork", "close"],
+    "known_session_capabilities": [
+      "list",
+      "load",
+      "resume",
+      "fork",
+      "close",
+      "additionalDirectories",
+      "delete",
+      "options",
+      "status",
+      "systemPrompt",
+      "title"
+    ],
     "agents": {
       "agy_acp": {
         "cli_id": "agy",

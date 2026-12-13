@@ -82,7 +82,19 @@ def test_bundled_manifest_loads_and_validates(tmp_path: Path) -> None:
 
     acp = effective["acp_protocol"]
     assert acp["supported_protocol_versions"] == [1]
-    assert acp["known_session_capabilities"] == ["list", "load", "resume", "fork", "close"]
+    assert acp["known_session_capabilities"] == [
+        "list",
+        "load",
+        "resume",
+        "fork",
+        "close",
+        "additionalDirectories",
+        "delete",
+        "options",
+        "status",
+        "systemPrompt",
+        "title",
+    ]
     assert set(acp["agents"].keys()) == {"agy_acp", "codex_acp", "grok_acp", "qwen_acp", "claude_acp"}
     for agent_cfg in acp["agents"].values():
         assert agent_cfg["required_capabilities"] == ["load", "resume"]
@@ -160,9 +172,13 @@ def test_validate_manifest_catches_bad_schema_and_missing_keys(tmp_path: Path) -
 
     bad_protocols = copy.deepcopy(base)
     bad_protocols["acp_protocol"]["supported_protocol_versions"] = []
+    bad_protocols["acp_protocol"]["agents"]["agy_acp"]["known_session_capabilities"] = "x"
+    bad_protocols["acp_protocol"]["agents"]["codex_acp"]["known_session_capabilities"] = [""]
     bad_protocols["a2a_protocol"]["supported_versions"] = []
     proto_errs = validate_manifest(bad_protocols)
     assert any("acp_protocol.supported_protocol_versions" in err for err in proto_errs)
+    assert any("acp_protocol.agents.agy_acp.known_session_capabilities" in err for err in proto_errs)
+    assert any("acp_protocol.agents.codex_acp.known_session_capabilities" in err for err in proto_errs)
     assert any("a2a_protocol.supported_versions" in err for err in proto_errs)
 
 

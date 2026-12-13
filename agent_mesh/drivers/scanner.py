@@ -302,6 +302,7 @@ def scan_drivers(
         return result
 
     updates = {}
+    acp_updates: dict[str, Any] = {}
     for name, profile in manifest["cli_profiles"].items():
         result, delta = _cli(name, profile, command_runner or _run, resolve_paths=(command_runner is None))
         report["cli"][name] = record(f"cli:{name}", result)
@@ -314,6 +315,17 @@ def scan_drivers(
             try:
                 observation = (acp_prober or _probe_acp)(name, config, workspace, state_dir)
                 result = _acp({**protocol, **config}, observation)
+                if result["classification"] != "breaking" and result["new_capabilities"]:
+                    known = set(
+                        config.get("known_session_capabilities")
+                        or protocol.get("known_session_capabilities")
+                        or []
+                    )
+                    acp_updates[name] = {
+                        "known_session_capabilities": sorted(
+                            known | set(result["observed_capabilities"])
+                        )
+                    }
             except FileNotFoundError:
                 result = {"classification": "missing", "status": "missing"}
             except Exception:
@@ -333,8 +345,13 @@ def scan_drivers(
             }
         report["a2a"] = record("a2a", result)
 
-    if propose and updates:
-        report["staged_path"] = str(source.save_staged({"cli_profiles": updates}))
+    staged_payload: dict[str, Any] = {}
+    if updates:
+        staged_payload["cli_profiles"] = updates
+    if acp_updates:
+        staged_payload["acp_protocol"] = {"agents": acp_updates}
+    if propose and staged_payload:
+        report["staged_path"] = str(source.save_staged(staged_payload))
     if save_golden or report["breaking_items"]:
         folder = golden_dir or state_dir / "driver_updates" / now.strftime("%Y%m%dT%H%M%S%fZ")
         folder.mkdir(parents=True, exist_ok=True)
