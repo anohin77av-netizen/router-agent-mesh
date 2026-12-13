@@ -24,16 +24,31 @@ def test_containment_capabilities_windows():
         assert caps["kill_on_close"] is True
         assert caps["supported"] is True
     else:
-        assert caps["supported"] is False
+        assert caps["backend"] == "posix_pgid"
+        assert caps["containment_mode"] == "posix_pgid"
+        assert caps["atomic_spawn"] is False
+        assert caps["supported"] == caps["proc_supported"]
 
 
 def test_containment_capabilities_non_windows_mock(monkeypatch):
+    import agent_mesh.posix_containment as posix_containment
     import agent_mesh.process_control as pc
-    monkeypatch.setattr(pc.os, "name", "posix")
+
+    class PosixOsProxy:
+        name = "posix"
+
+        def __getattr__(self, item):
+            return getattr(os, item)
+
+    proxy = PosixOsProxy()
+    monkeypatch.setattr(pc, "os", proxy)
+    monkeypatch.setattr(posix_containment, "os", proxy)
+    monkeypatch.setattr(posix_containment, "_has_proc", lambda: False)
     caps = pc.containment_capabilities()
     assert caps["supported"] is False
     assert caps["atomic_spawn"] is False
-    assert "unsupported" in caps["backend"]
+    assert caps["backend"] == "posix_pgid"
+    assert caps["containment_mode"] == "posix_pgid"
 
 
 def test_dashboard_snapshot_empty_state(tmp_path: Path):
