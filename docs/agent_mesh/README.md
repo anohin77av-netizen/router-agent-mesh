@@ -1,101 +1,402 @@
 # Router Agent Mesh
 
-Local CLI orchestration for Windows, with authenticated MCP/A2A/ACP interfaces,
-durable task records, process-lifecycle evidence and a browser inspector.
-Apache-2.0. Python 3.11 or newer. Core dependencies are Pydantic, jsonschema and websockets.
-AI CLIs are optional external providers with their own accounts and permissions.
-CAD, KOMPAS and GPU installations are not required.
+[![Windows CI](https://github.com/anohin77av-netizen/router-agent-mesh/actions/workflows/agent-mesh.yml/badge.svg?branch=main)](https://github.com/anohin77av-netizen/router-agent-mesh/actions/workflows/agent-mesh.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/LICENSE)
+![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB)
+![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
 
-## Install
+### Bring your AI agents together. Make them work as a team.
 
-From a downloaded release directory:
+**One local orchestration platform for multiple AI agents, CLI tools, desktop applications and development environments.**
+
+Router Agent Mesh connects AI agents from different vendors into a coordinated working environment where they can exchange information, delegate tasks, maintain conversations, execute work in parallel and verify each other's results.
+
+Use the AI tools you already have. Keep your preferred providers, subscriptions, development environments and workflows.
+
+**Open source · Apache-2.0 · Local-first · ACP · MCP · A2A**
+
+[Quick start](#quick-start) · [Architecture](architecture.md) · [Documentation](#documentation)
+
+## Why Agent Mesh?
+
+Modern AI coding agents are powerful individually. Getting them to work together is still difficult.
+
+Different providers implement different protocols, session mechanisms, permission models, command-line interfaces and execution environments.
+
+Even when several agents support ACP, their actual capabilities and behavior can vary significantly.
+
+Developers often have to manually transfer context between agents, manage multiple terminals, recover interrupted sessions, resolve compatibility issues and verify whether delegated tasks actually succeeded.
+
+**Router Agent Mesh brings these capabilities into a unified orchestration environment.**
+
+It provides the infrastructure required to coordinate heterogeneous AI agents while preserving their individual strengths.
+
+## Connect your AI ecosystem
+
+Router Agent Mesh is designed to work with multiple AI providers and execution interfaces.
+
+| Agent | Integration |
+|---|---|
+| OpenAI Codex | CLI, ACP, App Server |
+| Anthropic Claude Code | CLI, ACP |
+| Google Antigravity | CLI, ACP |
+| Google Gemini | Desktop, MCP |
+| Qwen Code | CLI, ACP |
+| Qwen Desktop | Desktop integration |
+| Grok | CLI, ACP |
+| ChatGPT | Desktop and Web integration |
+| Additional CLI agents | Configurable execution profiles |
+
+Available capabilities depend on the installed provider, authentication, integration profile and supported protocol features. Desktop and Web integrations require separate setup. ChatGPT consultations can also use manual result submission.
+
+## What makes Agent Mesh different?
+
+### 1. Practical ACP compatibility
+
+ACP introduces a common protocol for communication between agents and clients. Real-world implementations still differ across providers.
+
+Agent Mesh handles many of these differences through provider-specific adapters, execution profiles and session management.
+
+- Capability negotiation
+- Session initialization
+- Persistent conversations
+- Session loading and resuming
+- Conversation branching and forking
+- Model selection and configuration
+- Permission handling
+- Streaming responses
+- Execution deadlines
+- Session recovery
+- Process lifecycle management
+- Declarative driver manifest scanning, atomic updates and rollback (gent-mesh drivers)
+
+Native capabilities are used where supported. Unsupported operations and provider failures are reported explicitly.
+
+### 2. Multiple agents working on the same project
+
+Assign independent tasks to different agents and coordinate their execution through a shared communication layer.
+
+For example, a team could divide responsibilities this way.
+
+| Agent | Responsibility |
+|---|---|
+| Codex | Coordinate development and integrate changes |
+| Claude Code | Review architecture and implementation |
+| Gemini | Analyze complex requirements |
+| Grok | Implement isolated improvements |
+| Qwen | Refactor code and investigate issues |
+| Antigravity | Perform independent verification |
+| ChatGPT | Provide additional analysis and technical consultation |
+
+Roles are configurable. Choose the combination that works best for your project.
+
+### 3. Direct agent-to-agent collaboration
+
+Stop manually copying prompts and responses between applications.
+
+Agent Mesh provides structured communication mechanisms for connected agents.
+
+- **Shared Board** — publish findings, decisions and coordination messages.
+- **Direct Inbox** — deliver tasks and information to specific agents.
+- **Task delegation** — assign work through a common gateway.
+- **Handoffs** — transfer work and context between participants.
+- **Delivery acknowledgements** — confirm that messages have been received.
+- **Artifact references** — exchange results with integrity verification.
+
+Agents can participate in a shared workflow even when they use different underlying technologies.
+
+### 4. Parallel execution with isolated workspaces
+
+Multiple agents can contribute to the same project without directly overwriting each other's working files.
+
+Agent Mesh supports:
+
+- Git worktree isolation
+- Workspace access boundaries
+- Controlled write operations
+- Independent task execution
+- Concurrent development workflows
+- Review before integration
+- File modification tracking
+
+Keep your main development branch protected while agents work on separate assignments.
+
+### 5. Reliable execution and verification
+
+An AI agent can report success even when the requested operation failed.
+
+Agent Mesh provides additional execution evidence to help identify these situations.
+
+- Process exit codes
+- Structured execution results
+- Task state tracking
+- Modified file detection
+- Error classification
+- Timeout handling
+- Cancellation confirmation
+- Process cleanup verification
+- Persistent execution records
+- Independent result verification workflows
+
+Make decisions based on observable execution results.
+
+### 6. Desktop and CLI integration
+
+Some AI capabilities are available through command-line tools. Others are accessible through desktop applications or browser-based interfaces.
+
+Agent Mesh brings these interfaces into a common workflow.
+
+Supported integrations can use:
+
+- Native ACP sessions
+- Command-line execution
+- MCP servers
+- A2A communication
+- Desktop application adapters
+- Browser-based workflows
+- Existing authenticated provider sessions
+
+Desktop integrations are optional and depend on application compatibility.
+
+### 7. Local-first architecture
+
+Run the orchestration infrastructure on your own machine.
+
+- Local task management
+- Local communication gateway
+- Local execution history
+- Local workspace management
+- Role-based access
+- Authenticated interfaces
+- No mandatory Agent Mesh cloud account
+- No mandatory Agent Mesh subscription
+
+External AI providers retain their own authentication, pricing, connectivity and data-processing requirements.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    U[Developer] --> O[AI Orchestrator]
+    O --> M[Router Agent Mesh]
+    M --> ACP[ACP Session Manager]
+    M --> MCP[MCP Gateway]
+    M --> A2A[A2A Gateway]
+    M --> DESK[Desktop Adapters]
+    ACP --> C[Codex]
+    ACP --> CL[Claude Code]
+    ACP --> Q[Qwen Code]
+    ACP --> G[Grok]
+    ACP --> A[Antigravity]
+    DESK --> GM[Gemini Desktop]
+    DESK --> GPT[ChatGPT]
+    DESK --> QD[Qwen Desktop]
+    M --> B[Shared Board and Inbox]
+    M --> T[Task Management]
+    M --> W[Isolated Workspaces]
+    M --> V[Execution Verification]
+    B --> R[Shared Project]
+    T --> R
+    W --> R
+    V --> R
+```
+
+## A real-world development workflow
+
+Imagine you are developing a new software feature using several AI agents.
+
+### Step 1 — Plan
+
+Your primary agent analyzes the requirements and divides the feature into independent tasks.
+
+### Step 2 — Delegate
+
+Agent Mesh distributes assignments to selected agents with defined responsibilities, workspace boundaries and execution deadlines.
+
+### Step 3 — Execute
+
+Multiple agents work in parallel using their own execution environments and isolated Git worktrees.
+
+### Step 4 — Collaborate
+
+Agents exchange findings, interface contracts and implementation details through the shared Board and Inbox.
+
+### Step 5 — Review
+
+Independent agents inspect the proposed changes, identify defects and recommend corrections.
+
+### Step 6 — Verify
+
+The orchestrator evaluates execution evidence, runs validation procedures and returns incomplete work for correction.
+
+### Step 7 — Integrate
+
+Verified changes are consolidated into a final candidate ready for human approval.
+
+```mermaid
+flowchart LR
+    A[Requirements] --> B[Planning]
+    B --> C[Task delegation]
+    C --> D[Agent 1]
+    C --> E[Agent 2]
+    C --> F[Agent 3]
+    D --> G[Integration]
+    E --> G
+    F --> G
+    G --> H[Independent review]
+    H --> I{Verified?}
+    I -->|No| C
+    I -->|Yes| J[Ready for approval]
+```
+
+## Protocol support
+
+Agent Mesh combines complementary interoperability protocols.
+
+| Protocol | Purpose |
+|---|---|
+| **ACP — Agent Client Protocol** | Interactive agent sessions, configuration, permissions and conversation management |
+| **MCP — Model Context Protocol** | Tool discovery, capability access and integration with external clients |
+| **A2A — Agent2Agent Protocol** | Task delegation, asynchronous communication and coordination between agents |
+
+The platform also supports provider-specific integrations where standard protocols do not cover the required functionality.
+
+## Who is it for?
+
+- Developers using multiple AI coding assistants
+- Teams experimenting with multi-agent software development
+- Engineers building AI-assisted development infrastructure
+- Researchers comparing different AI models and agents
+- Organizations integrating AI agents into existing workflows
+- Developers building custom AI orchestration systems
+- Users who want to coordinate their existing AI subscriptions and tools
+
+## Quick start
+
+### Requirements
+
+- Windows 10 or Windows 11
+- Python 3.11 or newer
+- Git for isolated workspace management
+- Your preferred AI CLI tools or desktop applications
+
+### Install from source
 
 ```powershell
-python -m pip install .\router_agent_mesh-0.1.0-py3-none-any.whl
+git clone https://github.com/anohin77av-netizen/router-agent-mesh.git
+cd router-agent-mesh
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install .
+```
+
+### Check your installation
+
+```powershell
 agent-mesh doctor --offline
 ```
 
-From this source distribution, for development:
+### Initialize your workspace
 
 ```powershell
-python -m pip install ".[dev]"
-python -m pytest -c pyproject.toml tests/product
+$workspace = (Get-Location).Path
+$state = "$env:LOCALAPPDATA\router-agent-mesh\default"
+agent-mesh init --workspace "$workspace" --state-dir "$state"
 ```
 
-Turn status queries use websockets against an existing local Codex App Server.
-Pass both the original thread ID and turn ID to `agent-mesh codex-turn-status`.
-
-The Router source installation supports structured test verification through the
-existing shared MCP daemon. Supply `ROUTER_V6_SHARED_MCP_TOKEN` to the gateway
-process to enable this route. The gateway reports test results with an
-`INCOMPLETE` disposition while trusted candidate attestation is unavailable.
-
-## First workspace and inspector
-
-Use an existing workspace directory and a separate private runtime directory.
-Run each command separately. Do not append the browser URL to a terminal command.
+### Start the gateway
 
 ```powershell
-$meshWorkspace = 'C:\work\my-project'
-$meshState = "$env:LOCALAPPDATA\router-agent-mesh\my-project"
-agent-mesh init --workspace "$meshWorkspace" --state-dir "$meshState"
-agent-mesh gui --workspace "$meshWorkspace" --state-dir "$meshState" --token-file "$meshState\credentials\observer.token" --port 8787
+agent-mesh serve --workspace "$workspace" --state-dir "$state"
 ```
 
-Open http://127.0.0.1:8787/ in a browser. In a second local terminal, copy the
-observer token into the clipboard, then paste it into the login form:
+The gateway runs locally at `http://127.0.0.1:4940`.
 
-```powershell
-Get-Content "$env:LOCALAPPDATA\router-agent-mesh\my-project\credentials\observer.token" | Set-Clipboard
-```
+Follow the [Quickstart Guide](quickstart.md) to configure your agents and connect your development environment.
 
-An empty new runtime contains no historical tasks. All producers and the inspector
-must use the same selected state directory. Credentials must not be pasted into
-issues, screenshots, chat, source control or URLs. Existing credentials are not
-overwritten unless explicitly requested.
+## Quality and reliability
 
-Create and inspect a registered task in that same runtime:
+Router Agent Mesh is developed with an emphasis on real-world interoperability and reproducible execution.
 
-```powershell
-agent-mesh run --workspace "$meshWorkspace" --state-dir "$meshState" --task-id first-smoke --deadline 30 -- python -c "print('mesh-ready')"
-agent-mesh status --workspace "$meshWorkspace" --state-dir "$meshState" first-smoke
-```
+The project includes:
 
-Use a fresh task ID for the next run. A task's execution result and cleanup proof
-are separate facts. For the separately authenticated, opt-in operator panel and
-fixed startup profiles, see [GUI-02](gui.md#5-явное-включение-gui-02).
+- Automated Windows CI
+- Python 3.11 and 3.12 validation
+- Product regression tests
+- Isolated package installation checks
+- Gateway startup verification
+- Communication and delivery verification
+- Process lifecycle checks
+- Distribution integrity checks
+- Live provider integration workflows
 
-## Capabilities and limits
+[View GitHub Actions](https://github.com/anohin77av-netizen/router-agent-mesh/actions)
 
-- Read-only GUI is the default observer surface. Operator functionality must be
-  explicitly enabled and authenticated separately; an observer is never an operator.
-- A single headless CLI invocation is not a persistent native ACP conversation.
-  Consult the provider capability matrix before requiring session continuation or
-  permission callbacks. Installed and authenticated are different states.
-- Process execution budget, shell RPC deadline and delivery slack are distinct.
-  There is no universal 620-second product ceiling.
-- Cancellation is confirmed only by process-tree evidence; an acknowledgement or
-  a missing PID is not proof that the whole tree stopped.
-- Windows process containment is the supported execution platform. Cross-platform
-  containment and remote multi-node operation are not implied by portable Python code.
-- Account-wide CLI permission settings may automatically approve operations. A
-  permission test must observe a real callback, external decision and resumed turn.
+Provider-specific capabilities are validated separately from core package functionality.
 
-## Documentation and verification
+## Security
 
-See [core and commercial services](commercial.md), [quickstart](quickstart.md), [GUI](gui.md), [providers](providers.md),
-[configuration](configuration.md), [recovery](recovery.md),
-[protocol](protocol.md) and [threats and limits](threats_and_limits.md).
-In the source archive these documents live in `docs/agent_mesh/`.
+Agent Mesh provides authenticated local interfaces and configurable execution boundaries.
 
-Build a clean allowlisted release with:
+Key mechanisms include:
 
-```powershell
-python scripts/build_mesh_release.py --output-dir dist/release
-```
+- Role-based permissions
+- Scoped credentials
+- Workspace restrictions
+- Controlled task delegation
+- Secret redaction
+- Execution auditing
+- Process containment on Windows
 
-The release contains wheel, sdist, source archive and checksums. Generated runtime
-state, credentials, CAD/GPU data, browser binaries and node_modules are excluded.
-Live provider tests require an authenticated local CLI; deterministic tests do not
-establish live provider readiness. Publication and remote CI execution are separate
-actions and are not asserted by a successful local build.
+Agent Mesh is not a security sandbox for untrusted software. External agents operate within their configured permissions and execution environments.
+
+See [Security Policy](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/SECURITY.md) and [Threat Model](threats_and_limits.md).
+
+## Open source and commercial ecosystem
+
+Router Agent Mesh Core is available under the **Apache License 2.0**.
+
+The core can be used, modified and integrated into personal and commercial projects under the terms of the license.
+
+The project is designed to support a broader ecosystem of optional extensions and professional services.
+
+Planned commercial offerings include:
+
+- Advanced orchestration and scheduling
+- Intelligent agent selection
+- Extended provider compatibility
+- Advanced monitoring and analytics
+- Enterprise administration
+- Custom integrations
+- Deployment assistance
+- Professional technical support
+
+The open-source core remains independently usable.
+
+See [Commercial Services and Extensions](commercial.md).
+
+## Documentation
+
+| Documentation | Description |
+|---|---|
+| [Quickstart](quickstart.md) | Installation and first steps |
+| [Architecture](architecture.md) | System architecture |
+| [Providers](providers.md) | Agent compatibility and configuration |
+| [Protocols](protocol.md) | Communication interfaces |
+| [Configuration](configuration.md) | Runtime configuration |
+| [Web Inspector](gui.md) | Monitoring and management |
+| [Recovery](recovery.md) | Session and execution recovery |
+| [Security](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/SECURITY.md) | Security policy |
+| [Contributing](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/CONTRIBUTING.md) | Contribution guidelines |
+
+## Project vision
+
+AI-assisted development is evolving from individual coding assistants toward collaborative teams of specialized agents.
+
+Our goal is to make that collaboration accessible, reliable and independent of any single AI provider.
+
+**Choose your agents. Connect their capabilities. Coordinate their work.**
+
+---
+
+**Router Agent Mesh — One workspace. Multiple AI agents. Coordinated execution.**
