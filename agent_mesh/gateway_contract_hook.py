@@ -12,21 +12,56 @@ Connects:
 from __future__ import annotations
 
 import hashlib
-import logging
 import inspect
+import logging
 import math
 import os
 import re
 import secrets
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, get_args
+from typing import Any
 
 from pydantic import ValidationError
+
+from agent_mesh.hooks.contract_builders import (
+    _as_optional_int as _as_optional_int,
+    _build_meta_tools as _build_meta_tools,
+    _compact_summary as _compact_summary,
+    _extract_verifier_verdict as _extract_verifier_verdict,
+    _normalize_allowed_modules as _normalize_allowed_modules,
+    _normalize_ledger_task_id as _normalize_ledger_task_id,
+    _normalize_scopes as _normalize_scopes,
+    _parse_cleanup_state as _parse_cleanup_state,
+    _safe_fs_segment as _safe_fs_segment,
+    _sha256_text as _sha256_text,
+    build_wp2_enforce_capabilities as build_wp2_enforce_capabilities,
+    build_wp4_production_enforce_capabilities as build_wp4_production_enforce_capabilities,
+    operator_default_scopes_for_catalog as operator_default_scopes_for_catalog,
+    wp4_production_enforce_requested as wp4_production_enforce_requested,
+)
+from agent_mesh.hooks.contract_models import (
+    BREAK_GLASS_CANCEL_REASON as BREAK_GLASS_CANCEL_REASON,
+    CANCEL_CANONICAL_ID as CANCEL_CANONICAL_ID,
+    VALID_CAPABILITY_MODULES as VALID_CAPABILITY_MODULES,
+    CancelAuthorizationResult as CancelAuthorizationResult,
+    CapabilityHandler as CapabilityHandler,
+    ContractDispatchContext as ContractDispatchContext,
+    ContractHookRejection as ContractHookRejection,
+    ContractPostDispatchResult as ContractPostDispatchResult,
+    DispatchPlan as DispatchPlan,
+    _DEFAULT_CANCEL_CAPABILITY as _DEFAULT_CANCEL_CAPABILITY,
+    _IDEM_LOCK_STRIPES as _IDEM_LOCK_STRIPES,
+    _PolicyRuntimeSnapshot as _PolicyRuntimeSnapshot,
+    _SAFE_TOKEN_RE as _SAFE_TOKEN_RE,
+    _TERMINAL_ATTEMPT_STATES as _TERMINAL_ATTEMPT_STATES,
+    _UNTRUSTED_CATALOG_DIRS as _UNTRUSTED_CATALOG_DIRS,
+    _resolve_trusted_catalog_file as _resolve_trusted_catalog_file,
+    _resolve_trusted_file as _resolve_trusted_file,
+)
 
 from .authority_bridge import (
     AuthorityBridgeError,
@@ -38,31 +73,16 @@ from .authority_bridge import (
     _AuthorityBridgeSnapshot,
 )
 from .contracts.capability_catalog import (
-    BackendKind,
-    BackendSpec,
     CapabilityCatalog,
-    CapabilityModule,
     CapabilityRecord,
     EffectClass,
-    EvidenceProfile,
-    FallbackPolicy,
-    FallbackSpec,
-    LimitSpec,
-    NameMapping,
-    ParityMode,
-    ParitySpec,
-    PrincipalScopeSpec,
-    ResourceClass,
     SessionMode,
-    SessionModeSpec,
 )
 from .contracts.catalog_loader import (
     BUNDLED_SCHEMA_PATH,
     DEFAULT_CATALOG_PATH,
     DEFAULT_REPO_ROOT,
     DEFAULT_SCHEMA_PATH,
-    CatalogLoadError,
-    _assert_inside_repo,
     compute_catalog_digest,
     load_capability_catalog,
 )
@@ -85,460 +105,22 @@ from .storage.ledger_init import (
 
 logger = logging.getLogger(__name__)
 
-CANCEL_CANONICAL_ID: str = "mesh.tasks.cancel"
-BREAK_GLASS_CANCEL_REASON: str = "FORCE_LOCAL_CANCEL_V7_DOWN"
-VALID_CAPABILITY_MODULES: frozenset[str] = frozenset(get_args(CapabilityModule))
-_IDEM_LOCK_STRIPES: int = 64
-
-_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_TERMINAL_ATTEMPT_STATES = frozenset(
-    {
-        "TIMED_OUT_CONFIRMED",
-        "CANCELED_CONFIRMED",
-        "FAILED_PRE_DISPATCH",
-        "REJECTED_POLICY",
-        "STOP_UNKNOWN",
-    }
-)
-
-_DEFAULT_CANCEL_CAPABILITY = CapabilityRecord(
-    name_mapping=NameMapping(
-        canonical_id=CANCEL_CANONICAL_ID,
-        v6_mcp_name="cancel_task",
-        v6_a2a_skill_id="tasks/cancel",
-        v7_capability_name=CANCEL_CANONICAL_ID,
-    ),
-    schema_version="1.0.0",
-    capability_owner="a2a_mk4_gateway",
-    description="Cancel an in-flight A2A task with v6/v7 authority epoch verification.",
-    module="ops_desktop",
-    exposure="on_demand",
-    backend=BackendSpec(
-        kind=BackendKind.HTTP_MCP_STATELESS,
-        endpoint_ref="http://127.0.0.1:4940/a2a/v1#tasks/cancel",
-        plane="gateway_control",
-        stateless=True,
-    ),
-    principal_scope=PrincipalScopeSpec(
-        allowed_roles=("operator", "orchestrator", "worker"),
-        required_scopes=(),
-        leaf_allowed=False,
-        requires_permit=False,
-        two_step_required=False,
-        workspace_scoped=True,
-    ),
-    effect=EffectClass.CONTROL_CANCEL,
-    resource_class=ResourceClass.CPU_LIGHT,
-    session_modes=SessionModeSpec(
-        supported=(SessionMode.STATELESS_RPC,),
-        default=SessionMode.STATELESS_RPC,
-    ),
-    limits=LimitSpec(
-        default_timeout_s=10.0,
-        max_timeout_s=30.0,
-        max_payload_bytes=65536,
-        max_concurrency=8,
-    ),
-    fallback=FallbackSpec(policy=FallbackPolicy.NONE_FAIL_CLOSED),
-    evidence_profile=EvidenceProfile(
-        profile_id="ev_control_cancel_v1",
-        require_cleanup_proof=True,
-    ),
-    parity_v6_v7=ParitySpec(
-        mode=ParityMode.NATIVE_PARITY,
-        v7_route="v7://mesh/tasks/cancel",
-    ),
-    input_schema={
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["task_id"],
-        "properties": {
-            "task_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        },
-    },
-    output_schema={
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["task_id", "canceled"],
-        "properties": {
-            "task_id": {"type": "string"},
-            "canceled": {"type": "boolean"},
-        },
-    },
-)
-
-CapabilityHandler = Callable[[dict[str, Any], "ContractDispatchContext"], dict[str, Any]]
-
-
-@dataclass(frozen=True, slots=True)
-class _PolicyRuntimeSnapshot:
-    catalog: CapabilityCatalog
-    catalog_digest: str
-    mode: AuthorityMode
-    enforce_capabilities: frozenset[str] | None
-    v7_client: V7AuthorityClient | None
-    handlers: Mapping[str, CapabilityHandler]
-    modular_adapters_enabled: bool = False
-    snapshot_epoch: int = 1
-
-
-_UNTRUSTED_CATALOG_DIRS = frozenset({".worktrees", "scratch"})
-
-
-def _resolve_trusted_file(
-    target_path: Path,
-    *,
-    repo_root: Path,
-    label: str,
-) -> Path:
-    try:
-        resolved = target_path.expanduser().resolve(strict=True)
-    except OSError as exc:
-        raise CatalogLoadError(f"{label} file not found: {target_path}") from exc
-    if label == "schema_path" and resolved == BUNDLED_SCHEMA_PATH:
-        return BUNDLED_SCHEMA_PATH
-    repo_res = repo_root.expanduser().resolve()
-    default_res = DEFAULT_REPO_ROOT.expanduser().resolve()
-    if resolved.is_relative_to(repo_res):
-        return _assert_inside_repo(target_path, repo_res, label=label)
-    if resolved.is_relative_to(default_res):
-        return _assert_inside_repo(target_path, default_res, label=label)
-    raise CatalogLoadError(f"{label} escapes trusted roots: {resolved}")
-
-
-def _resolve_trusted_catalog_file(
-    target_path: Path,
-    *,
-    repo_root: Path,
-) -> Path:
-    resolved = _resolve_trusted_file(target_path, repo_root=repo_root, label="catalog_path")
-    if resolved.suffix.lower() != ".json":
-        raise CatalogLoadError(f"catalog_path must be a .json file: {resolved}")
-    repo_res = repo_root.expanduser().resolve()
-    default_res = DEFAULT_REPO_ROOT.expanduser().resolve()
-    repo_cfg = (repo_res / "config").resolve()
-    default_cfg = (default_res / "config").resolve()
-    if not (resolved.is_relative_to(repo_cfg) or resolved.is_relative_to(default_cfg)):
-        raise CatalogLoadError(f"catalog_path must reside inside config/: {resolved}")
-    if resolved.is_relative_to(repo_cfg):
-        cfg_rel = resolved.relative_to(repo_cfg)
-        repo_rel = resolved.relative_to(repo_res)
-    else:
-        cfg_rel = resolved.relative_to(default_cfg)
-        repo_rel = resolved.relative_to(default_res)
-    if any(part.lower() in _UNTRUSTED_CATALOG_DIRS for part in (*repo_rel.parts, *cfg_rel.parts)):
-        raise CatalogLoadError(f"catalog_path cannot reside in untrusted directory: {resolved}")
-    return resolved
-
-
-class ContractHookRejection(RuntimeError):
-    """Fail-closed contract/authority/ledger rejection mapped to a JSON-RPC error."""
-
-    def __init__(self, rpc_code: int, code: str, message: str) -> None:
-        super().__init__(message)
-        self.rpc_code = int(rpc_code)
-        self.code = str(code)
-        self.message = str(message)
-
-
-@dataclass(frozen=True, slots=True)
-class ContractDispatchContext:
-    gateway_task_id: str
-    ledger_task_id: str
-    attempt_id: str | None
-    attempt_seq: int
-    workspace_id: str
-    idempotency_key: str
-    correlation_id: str
-    requested_name: str
-    canonical_id: str
-    schema_digest: str
-    input_digest: str
-    catalog_matched: bool
-    capability: CapabilityRecord | None
-    authority_decision: AuthorityDecision | None
-    authority_epoch: int
-    authority_mode: AuthorityMode
-    replayed_task: bool
-    allowed_modules: tuple[str, ...] | None = None
-    hop_depth: int = 0
-    principal_role: str = "anonymous"
-    principal_scopes: tuple[str, ...] = ()
-    worktree_path: str | None = None
-    root_conversation_id: str = ""
-    caller: str = ""
-    modular_adapters_enabled: bool = False
-
-
-DispatchPlan = ContractDispatchContext
-
-
-@dataclass(frozen=True, slots=True)
-class CancelAuthorizationResult:
-    task_id: str
-    ledger_task_id: str
-    workspace_id: str
-    canonical_id: str
-    authority_mode: AuthorityMode
-    authority_epoch: int
-    decision: AuthorityDecision
-    break_glass_used: bool = False
-    audit_reason_code: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "task_id": self.task_id,
-            "ledger_task_id": self.ledger_task_id,
-            "workspace_id": self.workspace_id,
-            "canonical_id": self.canonical_id,
-            "authority_mode": self.authority_mode.value,
-            "authority_epoch": self.authority_epoch,
-            "reason_code": self.decision.reason_code,
-            "break_glass_used": self.break_glass_used,
-            "audit_reason_code": self.audit_reason_code,
-            "shadow_diff": self.decision.shadow_diff,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class ContractPostDispatchResult:
-    receipt_id: str
-    receipt_sha256: str
-    task_id: str
-    attempt_id: str
-    canonical_id: str
-    schema_digest: str
-    authority_mode: str
-    authority_epoch: int
-    attempt_state: str
-    task_state: str
-    acceptance_state: str
-    shadow_diff: dict[str, Any] | None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "receipt_id": self.receipt_id,
-            "receipt_sha256": self.receipt_sha256,
-            "task_id": self.task_id,
-            "attempt_id": self.attempt_id,
-            "canonical_id": self.canonical_id,
-            "schema_digest": self.schema_digest,
-            "authority_mode": self.authority_mode,
-            "authority_epoch": self.authority_epoch,
-            "attempt_state": self.attempt_state,
-            "task_state": self.task_state,
-            "acceptance_state": self.acceptance_state,
-            "shadow_diff": self.shadow_diff,
-        }
-
-
-def build_wp2_enforce_capabilities(
-    catalog: CapabilityCatalog,
-    *,
-    include_cancel: bool = True,
-) -> frozenset[str]:
-    """Collect canonical IDs for WP2 selective enforce: read_only capabilities + tasks/cancel."""
-    ids = {
-        rec.name_mapping.canonical_id
-        for rec in catalog.records
-        if rec.effect == EffectClass.READ_ONLY
-    }
-    if include_cancel:
-        ids.add(CANCEL_CANONICAL_ID)
-    return frozenset(ids)
-
-
-def build_wp4_production_enforce_capabilities(catalog: CapabilityCatalog) -> frozenset[str]:
-    """Collect all active capability IDs for full production enforcement."""
-    return frozenset(
-        record.name_mapping.canonical_id
-        for record in catalog.records
-        if record.effect != EffectClass.DISABLED
-    )
-
-
-def wp4_production_enforce_requested() -> bool:
-    return os.getenv("ROUTER_ENFORCE_ALL_CATALOG", "").strip().lower() in {"1", "true", "yes"}
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _safe_fs_segment(value: str) -> str:
-    cleaned = _SAFE_TOKEN_RE.sub("_", value).strip("._")
-    return (cleaned or "task")[:64]
-
-
-def _normalize_ledger_task_id(task_id: str) -> str:
-    stripped = str(task_id or "").strip()
-    if len(stripped) < 4:
-        return f"tsk_{stripped or secrets.token_hex(4)}"
-    return stripped[:128]
-
-
-def _normalize_scopes(scopes: Any) -> tuple[str, ...]:
-    if not scopes:
-        return ()
-    if isinstance(scopes, str):
-        return (scopes,)
-    return tuple(sorted({str(item) for item in scopes if isinstance(item, str) and item}))
-
-
-def _normalize_allowed_modules(
-    raw: Any,
-    *,
-    policy_modules: tuple[str, ...] | None = None,
-) -> tuple[str, ...] | None:
-    if raw is None:
-        return policy_modules
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, Iterable):
-        raise ContractHookRejection(
-            -32602,
-            "INVALID_ALLOWED_MODULES",
-            "allowed_modules must be a list or tuple of valid module names",
-        )
-    parsed: list[str] = []
-    for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            raise ContractHookRejection(
-                -32602,
-                "INVALID_ALLOWED_MODULES",
-                "Each entry in allowed_modules must be a non-empty string",
-            )
-        mod = item.strip()
-        if mod not in VALID_CAPABILITY_MODULES:
-            raise ContractHookRejection(
-                -32602,
-                "INVALID_ALLOWED_MODULES",
-                f"Unknown capability module {mod!r}; valid modules: "
-                f"{sorted(VALID_CAPABILITY_MODULES)}",
-            )
-        parsed.append(mod)
-    unique_sorted = tuple(sorted(set(parsed)))
-    if policy_modules is not None:
-        disallowed = sorted(set(unique_sorted) - set(policy_modules))
-        if disallowed:
-            raise ContractHookRejection(
-                -32002,
-                "MODULE_ESCALATION_FORBIDDEN",
-                f"Requested allowed_modules {disallowed} exceed policy allowed_modules "
-                f"{list(policy_modules)}",
-            )
-    return unique_sorted
-
-
-def _compact_summary(description: str, *, max_words: int = 10, max_chars: int = 96) -> str:
-    words = description.strip().split()
-    summary = " ".join(words[:max_words])
-    if len(words) > max_words:
-        summary = summary.rstrip(".,;:") + "..."
-    if len(summary) > max_chars:
-        summary = summary[: max_chars - 3].rstrip(".,;: ") + "..."
-    return summary
-
-
-def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
-    valid_effects = [e.value for e in EffectClass if e != EffectClass.DISABLED]
-    tools: list[dict[str, Any]] = [
-        {
-            "name": "mesh_catalog_index",
-            "canonical_id": "mesh.catalog_index",
-            "module": "code_read",
-            "exposure": "eager",
-            "effect": EffectClass.READ_ONLY.value,
-            "description": (
-                "Compact 1-line index of allowed capabilities (filter by module, query, effect) "
-                "without loading full JSON schemas."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "module": {"type": "string", "enum": sorted(VALID_CAPABILITY_MODULES)},
-                    "query": {"type": "string", "maxLength": 128},
-                    "effect": {"type": "string", "enum": valid_effects},
-                },
-            },
-        },
-        {
-            "name": "mesh_capability_schema",
-            "canonical_id": "mesh.capability_schema",
-            "module": "code_read",
-            "exposure": "eager",
-            "effect": EffectClass.READ_ONLY.value,
-            "description": (
-                "Load the full input/output JSON schema and limits for a single allowed capability."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["canonical_id"],
-                "properties": {
-                    "canonical_id": {"type": "string", "minLength": 3, "maxLength": 128},
-                },
-            },
-        },
-    ]
-    if include_invoke:
-        tools.append({
-            "name": "mesh_invoke",
-            "canonical_id": "mesh.invoke",
-            "description": "Invoke an allowed capability discovered through mesh_catalog_index.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["canonical_id", "arguments"],
-                "properties": {
-                    "canonical_id": {"type": "string"},
-                    "arguments": {"type": "object"},
-                    "metadata": {"type": "object"},
-                },
-            },
-        })
-    return tools
-
-
-def operator_default_scopes_for_catalog(catalog: CapabilityCatalog) -> tuple[str, ...]:
-    """Return all required_scopes needed by root operator (hop_depth=0) across allowed capabilities."""
-    scopes: set[str] = set()
-    for rec in catalog.records:
-        if rec.effect == EffectClass.DISABLED:
-            continue
-        if "operator" in rec.principal_scope.allowed_roles:
-            scopes.update(rec.principal_scope.required_scopes)
-    return tuple(sorted(scopes))
-
-
-def _parse_cleanup_state(raw: Any) -> CleanupState:
-    if isinstance(raw, CleanupState):
-        return raw
-    if not isinstance(raw, str) or not raw.strip():
-        return CleanupState.UNKNOWN
-    mapping = {
-        "not_applicable": CleanupState.NOT_APPLICABLE,
-        "pending": CleanupState.PENDING,
-        "verified": CleanupState.VERIFIED,
-        "quarantined": CleanupState.QUARANTINED,
-        "unknown": CleanupState.UNKNOWN,
-    }
-    return mapping.get(raw.strip().lower(), CleanupState.UNKNOWN)
-
-
-def _as_optional_int(value: Any) -> int | None:
-    return value if type(value) is int else None
-
-
-def _extract_verifier_verdict(result_data: dict[str, Any] | None) -> str | None:
-    if not isinstance(result_data, dict):
-        return None
-    ver_res = result_data.get("verification_result")
-    if not isinstance(ver_res, dict):
-        return None
-    disposition = str(ver_res.get("disposition") or "").upper()
-    if disposition in {"PASS", "FAIL", "STALE", "INCOMPLETE"}:
-        return disposition
-    return None
+__all__ = [
+    "BREAK_GLASS_CANCEL_REASON",
+    "CANCEL_CANONICAL_ID",
+    "CancelAuthorizationResult",
+    "CapabilityHandler",
+    "ContractDispatchContext",
+    "ContractHookRejection",
+    "ContractPostDispatchResult",
+    "DispatchPlan",
+    "GatewayContractHook",
+    "VALID_CAPABILITY_MODULES",
+    "build_wp2_enforce_capabilities",
+    "build_wp4_production_enforce_capabilities",
+    "operator_default_scopes_for_catalog",
+    "wp4_production_enforce_requested",
+]
 
 
 class GatewayContractHook:
