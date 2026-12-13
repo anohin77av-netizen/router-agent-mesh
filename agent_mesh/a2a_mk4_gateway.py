@@ -115,6 +115,8 @@ _ACP_MAX_FALLBACKS = 4
 _ACP_SAFE_TASK_DIR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _ACP_WORKER_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ACP_BOARD_MCP_TOOLS: tuple[str, ...] = (
+    "forum_read",
+    "forum_write",
     "board_read",
     "board_post",
     "board_claim_task",

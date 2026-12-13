@@ -1,0 +1,35 @@
+{
+  "path": "C:/MeshState/forum-demo",
+  "workspace": "C:/Projects/demo",
+  "project": "demo",
+  "profiles": {
+    "codex": [
+      "protocol",
+      "review"
+    ],
+    "grok": [
+      "protocol",
+      "retry"
+    ],
+    "qwen": [
+      "protocol",
+      "recovery"
+    ],
+    "agy": [
+      "protocol",
+      "architecture"
+    ],
+    "dsh": [
+      "protocol",
+      "dedup"
+    ],
+    "gemini": [
+      "desktop",
+      "design"
+    ],
+    "chatgpt": [
+      "desktop",
+      "testing"
+    ]
+  }
+}

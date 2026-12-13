@@ -1,0 +1,350 @@
+"""Bounded top-level Mesh transports. Do not call from a delegated client."""
+
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
+
+from .events import redact_secrets
+from .router_bus_mcp_bridge import RouterBusMcpStdioBridge
+from .gemini_mcp_bridge import GeminiMcpStdioBridge
+from .runtime_config import RuntimeConfig, is_leaf_context
+
+ACP = {"codex", "grok", "qwen", "agy"}
+DESKTOP = {"gemini", "chatgpt"}
+PROFILES = ACP | DESKTOP | {"dsh"}
+
+
+class PreSendError(RuntimeError):
+    """Raised when a transport fails before transmitting any prompt to the agent."""
+
+
+def desktop_text(text):
+    """Strip known UI chrome only. Preserve invalid or multiple JSON objects as failures."""
+    t = text.strip()
+    if not t.startswith("{"):
+        return t
+    _, end = json.JSONDecoder().raw_decode(t)
+    tail = t[end:].strip()
+    if tail and tail not in {"Нравится стиль общения ассистента?", "Do you like this personality?"}:
+        raise ValueError("unexpected UI trailer")
+    return t[:end]
+
+
+def parse_reply(text, marker):
+    text = text.strip()
+    if text.startswith(("\x60\x60\x60json\n", "\x60\x60\x60\n")) and text.endswith("\x60\x60\x60"):
+        text = text.split("\n", 1)[1][:-3].strip()
+    x = json.loads(text)
+    if not (
+        isinstance(x, dict)
+        and set(x)
+        in (
+            {"status", "summary", "files_modified", "action_items"},
+            {"status", "summary", "files_modified", "action_items", "data"},
+        )
+        and x["status"] == "ok"
+        and x["files_modified"] == []
+        and isinstance(x["action_items"], list)
+        and all(isinstance(v, str) for v in x["action_items"])
+        and isinstance(x.get("data", {}), dict)
+        and isinstance(x["summary"], str)
+        and x["summary"].startswith((marker + " ", marker + ": "))
+        and 10 < len(x["summary"][len(marker) :].strip()) <= 650
+    ):
+        raise ValueError("invalid delegated envelope or challenge")
+    return x["summary"]
+
+
+class Transport:
+    def __init__(self, workspace, folder):
+        self.config = RuntimeConfig.from_env(workspace=str(workspace), role="operator")
+        raw_ws_id = os.environ.get("MESH_FORUM_WORKSPACE_ID", "").strip() or Path(workspace).resolve().name
+        self.workspace_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_ws_id).strip("-") or "mesh-forum"
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+
+    def save(self, name, record):
+        # Record only sanitized protocol data; never save headers or owner capabilities.
+        def clean(x):
+            if isinstance(x, dict):
+                return {
+                    k: clean(v)
+                    for k, v in x.items()
+                    if k not in ("owner_key", "authorization", "token", "hop_token")
+                }
+            if isinstance(x, list):
+                return [clean(v) for v in x]
+            return x
+
+        (self.folder / (name + ".json")).write_text(
+            json.dumps(redact_secrets(clean(record)), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def rpc(self, method, params, task, timeout=30):
+        b = RouterBusMcpStdioBridge(runtime_config=self.config, call_timeout_s=timeout)
+        b.endpoint_url = self.config.gateway_url.rstrip("/") + "/a2a/v1"
+        frame = dict(jsonrpc="2.0", id=task, method=method, params=params)
+        ok, r, err = b._forward_rpc(frame, timeout_s=timeout)
+        self.save(task + "-" + method.split("/")[-1], dict(response=r, error=err))
+        if not ok or not r or "error" in r:
+            raise RuntimeError("mesh rpc rejected")
+        return r["result"]
+
+    def dsh(self, task, prompt):
+        bridge = RouterBusMcpStdioBridge(runtime_config=self.config, call_timeout_s=150)
+
+        def invoke(name, **arguments):
+            frame = dict(
+                jsonrpc="2.0", id=task, method="tools/call", params=dict(name=name, arguments=arguments)
+            )
+            r = bridge.handle_frame(frame)
+            if not r or "error" in r or r["result"].get("isError"):
+                raise RuntimeError("mesh bridge failed")
+            return json.loads(r["result"]["content"][0]["text"])
+
+        cid = "ops.cli.agent_bridge"
+        if invoke("mesh_catalog_index", query=cid).get("count") != 1:
+            raise RuntimeError("missing DSH route")
+        schema = invoke("mesh_capability_schema", canonical_id=cid)
+        if "dsh" not in schema["input_schema"]["properties"]["agent"]["enum"]:
+            raise RuntimeError("DSH unavailable")
+        result = invoke(
+            "mesh_invoke", canonical_id=cid, arguments=dict(agent="dsh", task=prompt, timeout_s=100)
+        )
+        self.save(task + "-mesh", result)
+        item = result["tool_result"]
+        if (
+            result["status"]["state"] != "completed"
+            or item["exitCode"] != 0
+            or item["status"] != "success"
+            or not item["data"]["agent_run_gate"]["accepted"]
+        ):
+            raise RuntimeError("DSH rejected")
+        return json.dumps(
+            dict(
+                status="ok",
+                summary=item["summary"],
+                files_modified=item["files_modified"],
+                action_items=item["action_items"],
+            ),
+            ensure_ascii=False,
+        ), None
+
+    def late_reply(self, name, task, attempts=8):
+        """Read only the challenged final JSON twice; never resend an ambiguous turn."""
+        last = None
+        marker = "F" + task[-8:]
+        for _ in range(attempts):
+            state = self.ui(name, task)
+            text = state.get("reply", "").lstrip()
+            if state.get("ok") and not state.get("generating"):
+                try:
+                    value, end = json.JSONDecoder().raw_decode(text)
+                    tail = text[end:].strip()
+                    if tail.startswith("{"):
+                        raise ValueError("multiple JSON objects")
+                    candidate = text[:end]
+                    parse_reply(candidate, marker)
+                except (ValueError, TypeError):
+                    last = None
+                else:
+                    if candidate == last:
+                        self.save(task + "-late", {"reply": candidate})
+                        return candidate
+                    last = candidate
+            else:
+                last = None
+            time.sleep(2)
+        raise TimeoutError("no verified stable reply")
+
+    def prepare_chatgpt(self, task, state):
+        # The WebCatalog transport can ignore new_chat. Only use an empty
+        # composer in a dedicated fresh window, never a user conversation.
+        from .chatgpt_desktop_ui_adapter import Win32ChatGptDriver
+        import subprocess
+
+        driver = Win32ChatGptDriver()
+        hwnd = driver.find_window()
+        if not hwnd or hwnd != state.get("hwnd"):
+            raise PreSendError("ChatGPT window mismatch")
+        page = driver.probe_page(hwnd)
+
+        def idle(p):
+            return (
+                p.get("composer")
+                and not (p["composer"].get("value") or "").strip()
+                and not any(
+                    str(b.get("n", "")).lower().startswith(("stop generating", "остановить генерацию"))
+                    for b in p.get("buttons", [])
+                )
+            )
+
+        if not idle(page):
+            raise PreSendError("ChatGPT not idle")
+        if not (state.get("reply") or "").strip() and len(state.get("transcript", [])) <= 16:
+            return
+        script = """Add-Type -AssemblyName UIAutomationClient
+$ErrorActionPreference='Stop'
+$rootEl=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]HWND_NUMBER)
+$c=$rootEl.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+$buttons=@($c|Where-Object { !$_.Current.IsOffscreen -and $_.Current.Name -match '^(Новый чат|New chat)(\\s|$)' -and $_.Current.ControlType.ProgrammaticName -match 'Button|Hyperlink'})
+if($buttons.Count -ne 1){exit 2}
+$buttons[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()"""
+        import base64
+
+        code = base64.b64encode(script.replace("HWND_NUMBER", str(int(hwnd))).encode("utf-16le")).decode()
+        try:
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", code],
+                capture_output=True,
+                timeout=12,
+                check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.SubprocessError as exc:
+            raise PreSendError("ChatGPT new-chat click failed") from exc
+        time.sleep(2)
+        try:
+            refreshed = self.ui("chatgpt", task)
+        except RuntimeError as exc:
+            raise PreSendError("ChatGPT refresh failed") from exc
+        if (
+            refreshed.get("hwnd") != hwnd
+            or not idle(driver.probe_page(hwnd))
+            or refreshed.get("transcript") == state.get("transcript")
+            or len(refreshed.get("transcript", [])) > 16
+        ):
+            raise PreSendError("new ChatGPT chat not confirmed")
+
+    def fresh_gemini(self, state):
+        """Avoid a second new-chat navigation when the renderer is already idle."""
+        if state.get("reply", "").strip() not in (
+            "С чего начнем?",
+            "С чего начнём?",
+            "Where should we start?",
+        ):
+            return False
+        import base64
+        import subprocess
+
+        script = r"""$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+$hw=[IntPtr]CURRENT_HWND
+$u=[Windows.Automation.AutomationElement]::FromHandle($hw)
+if((Get-Process -Id $u.Current.ProcessId).Name -ne 'Gemini'){exit 2}
+$els=$u.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+$edits=@($els|Where-Object {$_.Current.ControlType.ProgrammaticName -eq "ControlType.Edit" -and !$_.Current.IsOffscreen})
+if($edits.Count -ne 1){exit 2}
+$value=($edits[0].GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)).Current.Value.Trim()
+$placeholder=$value -match '^(Спросите Gemini|Спросить Gemini|Введите запрос|Введите вопрос|Ask Gemini|Enter a prompt|С чего начнем\?|Напишите Gemini|Задайте вопрос|)$'
+if(!$placeholder){exit 2}"""
+        code = base64.b64encode(
+            script.replace("CURRENT_HWND", str(int(state["hwnd"]))).encode("utf-16le")
+        ).decode()
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", code],
+            capture_output=True,
+            timeout=12,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode:
+            raise PreSendError("unverified Gemini composer")
+        return True
+
+    def ui(self, name, task, prompt=None, *, new_chat=True):
+        bridge = GeminiMcpStdioBridge(runtime_config=self.config, call_timeout_s=140)
+        args = {"workspace_id": getattr(self, "workspace_id", "mesh-forum")}
+        if prompt:
+            args.update(prompt=prompt, new_chat=new_chat, reply_timeout_s=110, stable_ms=2400)
+        method = ("ask" if prompt else "read") + "_desktop_" + name + "_ui"
+        frame = dict(jsonrpc="2.0", id=task, method="tools/call", params=dict(name=method, arguments=args))
+        r = bridge.handle_frame(frame)
+        if not r or "error" in r or r["result"].get("isError"):
+            self.save(task + "-error", {"error": (r or {}).get("error", "UI unavailable")})
+            raise RuntimeError("desktop bridge failed")
+        return json.loads(r["result"]["content"][0]["text"])
+
+    def run(self, name, task, prompt, session=None):
+        if name not in PROFILES or is_leaf_context():
+            raise PermissionError("top-level operator only")
+        self.save(task + "-request", {"agent": name, "prompt": prompt, "resume": bool(session)})
+        if name in DESKTOP:
+            try:
+                state = self.ui(name, task)
+            except RuntimeError as exc:
+                raise PreSendError(str(exc)) from exc
+            if not state.get("ok") or state.get("generating") or state.get("composer_text", "").strip():
+                raise PreSendError("desktop unavailable or busy")
+            if name == "chatgpt":
+                self.prepare_chatgpt(task, state)
+            use_new_chat = not (name == "gemini" and self.fresh_gemini(state))
+            try:
+                reply = self.ui(name, task, prompt, new_chat=use_new_chat)
+            except RuntimeError:
+                return self.late_reply(name, task), None
+            text = reply.get("reply", "")
+            self.save(task + "-reply", {"ok": reply.get("ok"), "reply": text})
+            if not reply.get("ok") or reply.get("generating"):
+                raise RuntimeError("desktop incomplete")
+            try:
+                content = desktop_text(text)
+                parse_reply(content, "F" + task[-8:])
+            except ValueError:
+                return self.late_reply(name, task, attempts=25), None
+            return content, None
+        if name == "dsh":
+            return self.dsh(task, prompt)
+        else:
+            data = dict(
+                skill="delegate_acp_session",
+                profile_id=name + "_acp",
+                mode="async",
+                read_only=True,
+                prompt=prompt,
+                deadline_s=120,
+                fallback_profiles=[],
+            )
+            model_override = os.environ.get(f"MESH_FORUM_{name.upper()}_MODEL", "").strip()
+            if model_override:
+                data["model_id"] = model_override
+            if session:
+                data.update(operation="resume", session_id=session)
+        r = self.rpc("tasks/send", dict(id=task, data=data), task, 145)
+        deadline = time.monotonic() + 150
+        while r.get("status", {}).get("state") not in {
+            "completed",
+            "failed",
+            "canceled",
+            "cancel_unconfirmed",
+            "rejected",
+            "expired",
+        }:
+            if time.monotonic() > deadline:
+                raise TimeoutError("task unresolved")
+            time.sleep(2)
+            r = self.rpc("tasks/get", dict(id=task), task)
+        if r["status"]["state"] != "completed":
+            raise RuntimeError("task " + r["status"]["state"])
+        item = r["artifacts"][0]["parts"][0]["data"]
+        if item.get("exitCode", 0) != 0 or item.get("status") in ("error", "failed", "timeout"):
+            raise RuntimeError("provider failed")
+        if item.get("profile_id") != name + "_acp":
+            raise RuntimeError("profile mismatch")
+        if session and item.get("session_id") != session:
+            raise RuntimeError("unexpected new session")
+        uri = urlparse(item["artifact_uri"])
+        if uri.scheme != "file" or uri.netloc:
+            raise RuntimeError("unexpected artifact location")
+        path = Path(url2pathname(uri.path)).resolve()
+        if not path.is_relative_to(Path(self.config.state_dir).resolve()):
+            raise RuntimeError("artifact outside state")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != item["artifact_sha256"]:
+            raise RuntimeError("artifact mismatch")
+        self.save(task + "-artifact", {"stdout": raw.decode(), "stderr": None})
+        return item["summary"], item.get("session_id")

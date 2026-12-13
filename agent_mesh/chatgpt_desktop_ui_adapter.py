@@ -486,6 +486,11 @@ class Win32ChatGptDriver:
         enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
         def _visit(hwnd: int, _lparam: int) -> bool:
+            # WebCatalog may own a larger console with "ChatGPT" in its title.
+            window_class = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, window_class, len(window_class))
+            if window_class.value == "ConsoleWindowClass":
+                return True
             if not user32.IsWindowVisible(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)

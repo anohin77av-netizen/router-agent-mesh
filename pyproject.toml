@@ -28,8 +28,9 @@ classifiers = [
 dependencies = ["pydantic>=2.10,<3", "websockets>=15,<17", "jsonschema>=4.20,<5"]
 
 [project.optional-dependencies]
+forum = ["tiktoken>=0.7,<1"]
 codex = ["websockets>=15.0"]
-dev = ["build>=1.2", "pytest>=8", "setuptools>=77.0", "wheel", "ruff>=0.9"]
+dev = ["tiktoken>=0.7,<1", "build>=1.2", "pytest>=8", "setuptools>=77.0", "wheel", "ruff>=0.9"]
 
 [project.scripts]
 agent-mesh = "agent_mesh.cli:main"
