@@ -44,6 +44,7 @@ FORBIDDEN_WHEEL_SUBSTRINGS = (
 )
 
 REQUIRED_WHEEL_MODULES = (
+    "agent_mesh/posix_containment.py",
     "agent_mesh/__init__.py",
     "agent_mesh/cli.py",
     "agent_mesh/gui_server.py",
@@ -348,6 +349,7 @@ def create_source_archive(repo_root: Path, archive_path: Path) -> Path:
 
 
 REQUIRED_SOURCE_ENTRIES = (
+    "agent_mesh/posix_containment.py",
     "scripts/verify_mesh_install.py",
     "scripts/acceptance/gui_fixture_transition.py",
     "scripts/acceptance/gui_core_v3_fixture.py",

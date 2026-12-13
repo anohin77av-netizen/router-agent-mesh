@@ -1,6 +1,6 @@
 """One attempt's model-free guardian: atomic containment and local deadline.
 
-The target process and its descendants belong to a kernel Job from creation.
+Targets start in a Windows Job or a dedicated POSIX process group.
 Only this guardian owns that Job while it is alive. Supervisors communicate
 through versioned atomic records and a persistent cancellation marker.
 """
@@ -25,6 +25,17 @@ from agent_mesh.process_control import current_process_identity  # noqa: E402
 from agent_mesh.windows_job import WindowsJob  # noqa: E402
 
 _NONCE = re.compile(r"\A[a-zA-Z0-9_-]{8,128}\Z")
+
+
+def _create_containment_job(job_name):
+    if os.name == "nt":
+        return WindowsJob(job_name)
+    from agent_mesh.posix_containment import PosixContainmentJob
+    return PosixContainmentJob(job_name)
+
+
+def containment_mode():
+    return "windows_job_atomic_v1" if os.name == "nt" else "posix_pgid"
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -142,7 +153,7 @@ def run_guardian(root: Path) -> int:
         claim.flush()
         os.fsync(claim.fileno())
     identity = current_process_identity()
-    result = {"version": 1, "nonce": nonce, "job_name": job_name, "outcome": "failed",
+    result = {"version": 1, "containment_mode": containment_mode(), "nonce": nonce, "job_name": job_name, "outcome": "failed",
               "cleanup_state": "unknown", "complete_tree": False, "cli_exit": None,
               "reason": None, "pid": identity.pid, "create_time": identity.creation_time}
     job = None
@@ -150,10 +161,11 @@ def run_guardian(root: Path) -> int:
     registry_job_id: str | None = None
     started = time.monotonic()
     try:
-        job = WindowsJob(job_name)
+        job = _create_containment_job(job_name)
         meta = {"version": 1, "nonce": nonce, "job_name": job_name, "pid": identity.pid,
                 "create_time": identity.creation_time, "child_pid": None, "child_create_time": None,
-                "phase": "ready", "containment": "windows_job_atomic_v1", "started_at": time.time(),
+                "phase": "ready", "containment": containment_mode(),
+                "containment_mode": containment_mode(), "started_at": time.time(),
                 "monotonic_started": None, "execution_budget_s": budget}
         atomic_json(root / "meta.json", meta)
         if (root / "cancel.req").exists():
