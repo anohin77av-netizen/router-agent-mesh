@@ -14,9 +14,15 @@ from .router_bus_mcp_bridge import RouterBusMcpStdioBridge
 from .gemini_mcp_bridge import GeminiMcpStdioBridge
 from .runtime_config import RuntimeConfig, is_leaf_context
 
-ACP = {"codex", "grok", "qwen", "agy"}
+ACP = {"codex", "grok", "qwen", "agy", "claude"}
 DESKTOP = {"gemini", "chatgpt"}
 PROFILES = ACP | DESKTOP | {"dsh"}
+
+
+def uses_acp(name):
+    return name in ACP or (
+        name == "dsh" and os.environ.get("MESH_FORUM_DSH_ACP", "").strip().lower() in {"1", "true", "yes"}
+    )
 
 
 class PreSendError(RuntimeError):
@@ -35,7 +41,7 @@ def desktop_text(text):
     return t[:end]
 
 
-def parse_reply(text, marker):
+def parse_reply(text, marker, max_chars=650):
     text = text.strip()
     if text.startswith(("\x60\x60\x60json\n", "\x60\x60\x60\n")) and text.endswith("\x60\x60\x60"):
         text = text.split("\n", 1)[1][:-3].strip()
@@ -54,7 +60,7 @@ def parse_reply(text, marker):
         and isinstance(x.get("data", {}), dict)
         and isinstance(x["summary"], str)
         and x["summary"].startswith((marker + " ", marker + ": "))
-        and 10 < len(x["summary"][len(marker) :].strip()) <= 650
+        and 10 < len(x["summary"][len(marker) :].strip()) <= max_chars
     ):
         raise ValueError("invalid delegated envelope or challenge")
     return x["summary"]
@@ -108,11 +114,16 @@ class Transport:
             return json.loads(r["result"]["content"][0]["text"])
 
         cid = "ops.cli.agent_bridge"
-        if invoke("mesh_catalog_index", query=cid).get("count") != 1:
-            raise RuntimeError("missing DSH route")
-        schema = invoke("mesh_capability_schema", canonical_id=cid)
-        if "dsh" not in schema["input_schema"]["properties"]["agent"]["enum"]:
-            raise RuntimeError("DSH unavailable")
+        try:
+            if invoke("mesh_catalog_index", query=cid).get("count") != 1:
+                raise PreSendError("missing DSH route")
+            schema = invoke("mesh_capability_schema", canonical_id=cid)
+            if "dsh" not in schema["input_schema"]["properties"]["agent"]["enum"]:
+                raise PreSendError("DSH unavailable")
+        except PreSendError:
+            raise
+        except Exception as exc:
+            raise PreSendError(str(exc) or "DSH pre-send check failed") from exc
         result = invoke(
             "mesh_invoke", canonical_id=cid, arguments=dict(agent="dsh", task=prompt, timeout_s=100)
         )
@@ -297,7 +308,7 @@ if(!$placeholder){exit 2}"""
             except ValueError:
                 return self.late_reply(name, task, attempts=25), None
             return content, None
-        if name == "dsh":
+        if name == "dsh" and not uses_acp("dsh"):
             return self.dsh(task, prompt)
         else:
             data = dict(

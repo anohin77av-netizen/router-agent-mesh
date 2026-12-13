@@ -323,3 +323,209 @@ def test_build_release_allowlists_open_forum_cmd():
     from scripts.build_mesh_release import is_path_allowlisted
 
     assert is_path_allowlisted("scripts/open_forum.cmd")
+
+
+def test_dsh_presend_catalog_errors_raise_presend_error_without_locking_lane(tmp_path, monkeypatch):
+    from agent_mesh import forum_transport as ft
+
+    class MissingBridge:
+        def __init__(self, *a, **kw):
+            pass
+
+        def handle_frame(self, frame):
+            return {"result": {"content": [{"text": json.dumps({"count": 0})}]}}
+
+    monkeypatch.setattr(ft, "RouterBusMcpStdioBridge", MissingBridge)
+    tr = Transport(tmp_path, tmp_path / "runs")
+    with pytest.raises(PreSendError, match="missing DSH route"):
+        tr.dsh("forum-1", "hello")
+
+    class MissingDshEnum:
+        def __init__(self, *a, **kw):
+            pass
+
+        def handle_frame(self, frame):
+            name = frame["params"]["name"]
+            if name == "mesh_catalog_index":
+                payload = {"count": 1}
+            else:
+                payload = {"input_schema": {"properties": {"agent": {"enum": ["codex"]}}}}
+            return {"result": {"content": [{"text": json.dumps(payload)}]}}
+
+    monkeypatch.setattr(ft, "RouterBusMcpStdioBridge", MissingDshEnum)
+    with pytest.raises(PreSendError, match="DSH unavailable"):
+        tr.dsh("forum-2", "hello")
+
+    monkeypatch.setattr(ft, "RouterBusMcpStdioBridge", MissingBridge)
+    op_dsh = Operator(tmp_path / "state", tmp_path, "dsh-test", {"dsh": ["api"]}, tr)
+    op_dsh.open("d1", "dsh presend", 6000, ["api"])
+    op_dsh.tick()
+    assert op_dsh.snapshot("d1")["runs"][0]["state"] == "not_sent"
+    assert op_dsh.snapshot("d1")["runs"][0]["actual"] == 0
+
+    op_dsh.transport = Fake()
+    op_dsh.write("question", topic="d1", text="Retry DSH", key="retry-dsh", mentions=["dsh"])
+    op_dsh.tick()
+    assert [r["state"] for r in op_dsh.snapshot("d1")["runs"]] == ["not_sent", "posted"]
+
+
+def test_configurable_prompt_style_and_claude_and_dsh_acp_opt_in(tmp_path, monkeypatch):
+    from agent_mesh.forum_transport import ACP, PROFILES, uses_acp
+
+    assert "claude" in ACP and "claude" in PROFILES
+    assert uses_acp("claude") is True
+    assert uses_acp("dsh") is False
+    monkeypatch.setenv("MESH_FORUM_DSH_ACP", "1")
+    assert uses_acp("dsh") is True
+    monkeypatch.delenv("MESH_FORUM_DSH_ACP")
+
+    long_summary = "x " * 340
+    assert len(long_summary) > 650
+
+    class LongFake(Fake):
+        def run(self, name, task, prompt, session):
+            self.calls.append((name, session, prompt))
+            return json.dumps(
+                dict(
+                    status="ok",
+                    summary="F" + task[-8:] + " " + long_summary.strip(),
+                    files_modified=[],
+                    action_items=[],
+                )
+            ), name + "-session"
+
+    custom = Operator(
+        tmp_path / "state",
+        tmp_path,
+        "styled",
+        {"claude": ["api"]},
+        LongFake(),
+        prompt_style={
+            "language": "Russian",
+            "max_words": 80,
+            "instruction": "Focus on edge cases.",
+            "max_reply_tokens": 1536,
+            "max_reply_chars": 6000,
+        },
+    )
+    custom.open("s1", "custom style", 6000, ["api"])
+    custom.tick()
+    run_row = custom.snapshot("s1")["runs"][0]
+    assert run_row["state"] == "posted"
+    sent_prompt = custom.transport.calls[0][2]
+    assert "Focus on edge cases." in sent_prompt
+    assert "at most 80 Russian words." in sent_prompt
+
+    with pytest.raises(ValueError, match="invalid prompt_style"):
+        Operator(tmp_path / "bad", tmp_path, "bad", {"claude": ["api"]}, Fake(), prompt_style={"max_words": 0})
+
+
+def test_uncertain_list_and_explicit_operator_resolve_unblocks_lane(op):
+    op.open("stuck", "stuck run", 6000, ["api"])
+
+    def timeout(*args):
+        raise TimeoutError()
+
+    op.transport.run = timeout
+    op.tick()
+    uncertain = op.list_uncertain()
+    assert len(uncertain) == 1 and uncertain[0]["agent"] == "codex" and uncertain[0]["state"] == "uncertain"
+
+    resolved = op.resolve_run("stuck", "codex", uncertain[0]["seq"], outcome="not_sent")
+    assert resolved["state"] == "not_sent"
+    assert op.list_uncertain() == []
+    assert op.snapshot("stuck")["runs"][0]["actual"] == 0
+
+    op.transport = Fake()
+    op.write("question", topic="stuck", text="After clear", key="after-clear", mentions=["codex"])
+    op.tick()
+    assert [r["state"] for r in op.snapshot("stuck")["runs"]] == ["not_sent", "posted"]
+    with pytest.raises(ValueError, match="no uncertain or running"):
+        op.resolve_run("stuck", "codex", uncertain[0]["seq"], outcome="not_sent")
+
+
+def test_retry_run_requeues_not_sent_and_rejected_and_web_api_actions(op):
+    from agent_mesh import forum
+
+    opened = op.open("retryme", "retryable", 6000, ["api"])
+    q_seq = opened["seq"]
+
+    def fail_pre(*args):
+        raise PreSendError("busy")
+
+    op.transport.run = fail_pre
+    op.tick()
+    assert op.snapshot("retryme")["runs"][0]["state"] == "not_sent"
+    assert op.retry_run("retryme", "codex", q_seq)["retried"] is True
+    assert op.snapshot("retryme")["runs"] == []
+
+    op.transport = Fake()
+    op.tick()
+    assert op.snapshot("retryme")["runs"][0]["state"] == "posted"
+    with pytest.raises(ValueError, match="reply already committed"):
+        op.retry_run("retryme", "codex", q_seq)
+
+    def bad_json(*args):
+        return "not json", None
+
+    rej = op.write("question", topic="retryme", text="Reject then retry", key="rej-q", mentions=["codex"])
+    op.transport.run = bad_json
+    op.tick()
+    assert op.snapshot("retryme")["runs"][-1]["state"] == "rejected"
+    assert op.retry_run("retryme", "codex", rej["seq"])["retried"] is True
+    op.transport = Fake()
+    op.tick()
+    assert op.snapshot("retryme")["runs"][-1]["state"] == "posted"
+
+    srv, key = server(op)
+    t = threading.Thread(target=srv.serve_forever)
+    t.start()
+    try:
+        base = "http://" + srv.address
+
+        def post(body):
+            req = Request(
+                base + "/api",
+                json.dumps(body).encode(),
+                headers={"Origin": base, "Authorization": "Bearer " + key},
+            )
+            with urlopen(req, timeout=4) as resp:
+                return json.load(resp)
+
+        opened_b = post({"action": "open", "topic": "blind-ui", "title": "Blind test", "cap": 5000, "skills": ["api"], "blind": True})
+        assert op.read(project="test", topic="blind-ui")["topic"]["state"] == "blind"
+        prop = forum.call(
+            op.board,
+            op.roles["codex"],
+            {"project": "test", "topic": "blind-ui", "action": "proposal", "text": "Use idempotency key", "key": "p1"},
+            True,
+        )
+        post({"action": "reveal", "topic": "blind-ui", "text": "Reveal", "key": "rev-1"})
+        assert op.read(project="test", topic="blind-ui")["topic"]["state"] == "open"
+        dec = post({"action": "decision", "topic": "blind-ui", "parent": prop["seq"], "text": "Approved", "key": "dec-1"})
+        asg = post(
+            {
+                "action": "assign",
+                "topic": "blind-ui",
+                "parent": dec["seq"],
+                "task": "t1",
+                "assignee": "codex",
+                "resource": "src/retry.py",
+                "text": "Implement",
+                "key": "asg-1",
+            }
+        )
+        digest = "a" * 64
+        res = forum.call(
+            op.board,
+            op.roles["codex"],
+            {"project": "test", "topic": "blind-ui", "action": "result", "parent": asg["seq"], "sha256": digest, "text": "Done", "key": "res-1"},
+            True,
+        )
+        post({"action": "verify", "topic": "blind-ui", "parent": res["seq"], "sha256": digest, "text": "Verified", "key": "ver-1"})
+        post({"action": "close", "topic": "blind-ui", "parent": opened_b["seq"], "text": "Closed", "key": "cls-1"})
+        assert op.read(project="test", topic="blind-ui")["topic"]["state"] == "closed"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join()
