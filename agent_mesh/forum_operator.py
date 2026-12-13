@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import forum
 from .bus_config import ScopedTokenRegistry
 from .codex_message_board_mcp import CodexMessageBoard
-from .forum_transport import ACP, DESKTOP, PROFILES, Transport, parse_reply
+from .forum_transport import ACP, DESKTOP, PROFILES, PreSendError, Transport, parse_reply
 from .events import redact_secrets
 
 DB = """
@@ -224,6 +224,8 @@ class Operator:
                     resumed=bool(prev and prev[0] and sid == prev[0]),
                 ),
             )
+        except (PreSendError, PermissionError) as exc:
+            state, actual, error = "not_sent", 0, type(exc).__name__
         except Exception as exc:
             error = type(exc).__name__
         with self.db() as db:
@@ -243,14 +245,14 @@ class Operator:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                """SELECT r.topic,r.agent,r.seq,p.kind FROM forum_runs r
+                """SELECT r.topic,r.agent,r.seq,p.kind,r.state FROM forum_runs r
                 JOIN forum_posts p ON p.project=r.project AND p.topic=r.topic AND p.seq=r.seq
                 WHERE r.project=? AND r.state IN ('posted','running','uncertain')
                 AND p.author='moderator' AND p.created>?""",
                 (self.project, now - 86400),
             ).fetchall()
             for row in rows:
-                topic, name, seq, kind = row
+                topic, name, seq, kind, r_state = row
                 key = "forum-" + self.id(topic, seq, name)
                 receipt = db.execute(
                     "SELECT response FROM forum_receipts WHERE actor=? AND key=?", (name, key)
@@ -264,6 +266,12 @@ class Operator:
                     (self.project, topic, reply, seq, name),
                 ).fetchone():
                     continue
+                if r_state != "posted":
+                    db.execute(
+                        """UPDATE forum_runs SET state='posted', actual=COALESCE(actual, reserve), error=NULL
+                        WHERE project=? AND topic=? AND agent=? AND seq=? AND state IN ('running','uncertain')""",
+                        (self.project, topic, name, seq),
+                    )
                 payload = json.dumps(dict(project=self.project, topic=topic, seq=seq, kind=kind))
                 delivery = uuid.uuid4().hex
                 msgs = db.execute(

@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -15,6 +17,10 @@ from .runtime_config import RuntimeConfig, is_leaf_context
 ACP = {"codex", "grok", "qwen", "agy"}
 DESKTOP = {"gemini", "chatgpt"}
 PROFILES = ACP | DESKTOP | {"dsh"}
+
+
+class PreSendError(RuntimeError):
+    """Raised when a transport fails before transmitting any prompt to the agent."""
 
 
 def desktop_text(text):
@@ -57,6 +63,8 @@ def parse_reply(text, marker):
 class Transport:
     def __init__(self, workspace, folder):
         self.config = RuntimeConfig.from_env(workspace=str(workspace), role="operator")
+        raw_ws_id = os.environ.get("MESH_FORUM_WORKSPACE_ID", "").strip() or Path(workspace).resolve().name
+        self.workspace_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_ws_id).strip("-") or "mesh-forum"
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
 
@@ -137,6 +145,9 @@ class Transport:
             if state.get("ok") and not state.get("generating"):
                 try:
                     value, end = json.JSONDecoder().raw_decode(text)
+                    tail = text[end:].strip()
+                    if tail.startswith("{"):
+                        raise ValueError("multiple JSON objects")
                     candidate = text[:end]
                     parse_reply(candidate, marker)
                 except (ValueError, TypeError):
@@ -160,7 +171,7 @@ class Transport:
         driver = Win32ChatGptDriver()
         hwnd = driver.find_window()
         if not hwnd or hwnd != state.get("hwnd"):
-            raise RuntimeError("ChatGPT window mismatch")
+            raise PreSendError("ChatGPT window mismatch")
         page = driver.probe_page(hwnd)
 
         def idle(p):
@@ -174,7 +185,9 @@ class Transport:
             )
 
         if not idle(page):
-            raise RuntimeError("ChatGPT not idle")
+            raise PreSendError("ChatGPT not idle")
+        if not (state.get("reply") or "").strip() and len(state.get("transcript", [])) <= 16:
+            return
         script = """Add-Type -AssemblyName UIAutomationClient
 $ErrorActionPreference='Stop'
 $rootEl=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]HWND_NUMBER)
@@ -185,21 +198,28 @@ $buttons[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invok
         import base64
 
         code = base64.b64encode(script.replace("HWND_NUMBER", str(int(hwnd))).encode("utf-16le")).decode()
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", code],
-            capture_output=True,
-            timeout=12,
-            check=True,
-        )
+        try:
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", code],
+                capture_output=True,
+                timeout=12,
+                check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.SubprocessError as exc:
+            raise PreSendError("ChatGPT new-chat click failed") from exc
         time.sleep(2)
-        refreshed = self.ui("chatgpt", task)
+        try:
+            refreshed = self.ui("chatgpt", task)
+        except RuntimeError as exc:
+            raise PreSendError("ChatGPT refresh failed") from exc
         if (
             refreshed.get("hwnd") != hwnd
             or not idle(driver.probe_page(hwnd))
             or refreshed.get("transcript") == state.get("transcript")
             or len(refreshed.get("transcript", [])) > 16
         ):
-            raise RuntimeError("new ChatGPT chat not confirmed")
+            raise PreSendError("new ChatGPT chat not confirmed")
 
     def fresh_gemini(self, state):
         """Avoid a second new-chat navigation when the renderer is already idle."""
@@ -230,14 +250,15 @@ if(!$placeholder){exit 2}"""
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", code],
             capture_output=True,
             timeout=12,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode:
-            raise RuntimeError("unverified Gemini composer")
+            raise PreSendError("unverified Gemini composer")
         return True
 
     def ui(self, name, task, prompt=None, *, new_chat=True):
         bridge = GeminiMcpStdioBridge(runtime_config=self.config, call_timeout_s=140)
-        args = {"workspace_id": "mesh-forum"}
+        args = {"workspace_id": getattr(self, "workspace_id", "mesh-forum")}
         if prompt:
             args.update(prompt=prompt, new_chat=new_chat, reply_timeout_s=110, stable_ms=2400)
         method = ("ask" if prompt else "read") + "_desktop_" + name + "_ui"
@@ -253,15 +274,17 @@ if(!$placeholder){exit 2}"""
             raise PermissionError("top-level operator only")
         self.save(task + "-request", {"agent": name, "prompt": prompt, "resume": bool(session)})
         if name in DESKTOP:
-            state = self.ui(name, task)
+            try:
+                state = self.ui(name, task)
+            except RuntimeError as exc:
+                raise PreSendError(str(exc)) from exc
             if not state.get("ok") or state.get("generating") or state.get("composer_text", "").strip():
-                raise RuntimeError("desktop unavailable or busy")
+                raise PreSendError("desktop unavailable or busy")
             if name == "chatgpt":
                 self.prepare_chatgpt(task, state)
+            use_new_chat = not (name == "gemini" and self.fresh_gemini(state))
             try:
-                reply = self.ui(
-                    name, task, prompt, new_chat=not (name == "gemini" and self.fresh_gemini(state))
-                )
+                reply = self.ui(name, task, prompt, new_chat=use_new_chat)
             except RuntimeError:
                 return self.late_reply(name, task), None
             text = reply.get("reply", "")
@@ -286,8 +309,9 @@ if(!$placeholder){exit 2}"""
                 deadline_s=120,
                 fallback_profiles=[],
             )
-            if name == "grok":
-                data["model_id"] = "grok-4.7"
+            model_override = os.environ.get(f"MESH_FORUM_{name.upper()}_MODEL", "").strip()
+            if model_override:
+                data["model_id"] = model_override
             if session:
                 data.update(operation="resume", session_id=session)
         r = self.rpc("tasks/send", dict(id=task, data=data), task, 145)

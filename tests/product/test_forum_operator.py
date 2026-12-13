@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 import pytest
 
 from agent_mesh.forum_operator import Operator, rank, tokens
-from agent_mesh.forum_transport import Transport
+from agent_mesh.forum_transport import PreSendError, Transport
 from agent_mesh.forum_web import server
 
 
@@ -198,3 +198,128 @@ def test_unknown_outcome_blocks_new_work_after_restart(op):
     new.write("question", topic="hold", key="wait", text="check", mentions=["codex"])
     new.tick()
     assert new.transport.calls == []
+
+
+def test_post_commit_crash_reconciles_lane_and_unblocks_agent(op):
+    from agent_mesh import forum
+
+    opened = op.open("crash", "reconcile lane", 6000, ["api"])
+    q_seq = opened["seq"]
+    task = "forum-" + op.id("crash", q_seq, "codex")
+    marker = "F" + task[-8:]
+    forum.call(
+        op.board,
+        op.roles["codex"],
+        dict(
+            project="test",
+            topic="crash",
+            action="answer",
+            parent=q_seq,
+            text=marker + " durable post before crash",
+            key=task,
+        ),
+        True,
+    )
+    with op.db() as db:
+        db.execute(
+            "INSERT INTO forum_runs VALUES(?,?,?,?,?,?,NULL,NULL,NULL,?)",
+            ("test", "crash", "codex", q_seq, "running", 1200, 1.0),
+        )
+    op.confirm_deliveries()
+    with op.db() as db:
+        row = db.execute(
+            "SELECT state,actual,error FROM forum_runs WHERE project='test' AND topic='crash' AND agent='codex' AND seq=?",
+            (q_seq,),
+        ).fetchone()
+        assert tuple(row) == ("posted", 1200, None)
+        assert db.execute("SELECT count(*) FROM inbox_messages WHERE status='acknowledged'").fetchone()[0] == 1
+    op.write("question", topic="crash", text="Followup", key="after-crash", mentions=["codex"])
+    op.tick()
+    assert len(op.transport.calls) == 1
+    assert op.transport.calls[0][0] == "codex"
+
+
+def test_pre_send_error_marks_not_sent_without_locking_lane(op):
+    op.open("presend", "desktop busy", 6000, ["ux"])
+
+    def fail_pre_send(*args):
+        raise PreSendError("desktop unavailable or busy")
+
+    op.transport.run = fail_pre_send
+    op.tick()
+    first = op.snapshot("presend")["runs"][0]
+    assert first["state"] == "not_sent" and first["actual"] == 0
+
+    op.transport = Fake()
+    op.write("question", topic="presend", text="Retry after idle", key="retry-ux", mentions=["chatgpt"])
+    op.tick()
+    runs = op.snapshot("presend")["runs"]
+    assert [r["state"] for r in runs] == ["not_sent", "posted"]
+
+
+def test_prepare_chatgpt_accepts_already_fresh_chat_and_rejects_multi_json(monkeypatch, tmp_path):
+    from agent_mesh import chatgpt_desktop_ui_adapter as ui_mod
+    from agent_mesh import forum_transport as ft
+
+    x = object.__new__(Transport)
+    x.config = None
+    x.workspace_id = "mesh-forum"
+    x.folder = tmp_path
+
+    class FakeDriver:
+        def find_window(self):
+            return 101
+
+        def probe_page(self, hwnd):
+            return {"composer": {"value": ""}, "buttons": []}
+
+    called = {"ps": False}
+    monkeypatch.setattr(ui_mod, "Win32ChatGptDriver", FakeDriver)
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: called.__setitem__("ps", True))
+    x.prepare_chatgpt("forum-1", {"hwnd": 101, "reply": "", "transcript": ["ChatGPT"]})
+    assert not called["ps"]
+
+    with monkeypatch.context() as m:
+        m.setattr(ft, "is_leaf_context", lambda: False)
+        m.setattr(x, "ui", lambda *a, **kw: {"ok": True, "generating": False, "composer_text": "", "reply": "X", "hwnd": 1})
+        m.setattr(x, "fresh_gemini", lambda s: (_ for _ in ()).throw(PreSendError("unverified Gemini composer")))
+        m.setattr(x, "late_reply", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not poll")))
+        with pytest.raises(PreSendError, match="unverified Gemini composer"):
+            x.run("gemini", "forum-12345678", "hello")
+
+    msg = json.dumps(
+        dict(status="ok", summary="F12345678 stable reply received", files_modified=[], action_items=[])
+    )
+    calls = iter([dict(ok=True, reply=msg + msg), dict(ok=True, reply=msg + msg)])
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    x.ui = lambda *a, **kw: next(calls)
+    x.save = lambda *a, **kw: None
+    with pytest.raises(TimeoutError):
+        x.late_reply("gemini", "forum-12345678", 2)
+
+
+def test_browser_dispatch_state_reports_stopped_on_error(op):
+    srv, key = server(op, dispatch=True, dispatch_state={"active": False, "error": "No module named 'tiktoken'"})
+    t = threading.Thread(target=srv.serve_forever)
+    t.start()
+    try:
+        base = "http://" + srv.address
+        req = Request(
+            base + "/api",
+            json.dumps({"action": "list"}).encode(),
+            headers={"Origin": base, "Authorization": "Bearer " + key},
+        )
+        with urlopen(req, timeout=4) as resp:
+            payload = json.load(resp)
+            assert payload["dispatch"] is False
+            assert payload["dispatch_error"] == "No module named 'tiktoken'"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join()
+
+
+def test_build_release_allowlists_open_forum_cmd():
+    from scripts.build_mesh_release import is_path_allowlisted
+
+    assert is_path_allowlisted("scripts/open_forum.cmd")

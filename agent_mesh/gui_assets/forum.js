@@ -23,7 +23,7 @@ function show(){
  const tree=new Map();
  for(const p of posts){let a=tree.get(p.parent)||[];a.push(p);tree.set(p.parent,a)}
  function draw(p,depth){
- if(!q||p.text.toLowerCase().includes(q)||p.author.includes(q)){
+ if(!q||p.text.toLowerCase().includes(q)||p.author.toLowerCase().includes(q)){
  let n=el('article','','depth'+Math.min(3,depth)),r=el('div','','row'),b=el('button','Ответить','quiet');
  b.onclick=()=>{choose(p.seq);$('text').focus()};
  r.append(el('b',p.author),el('time','#'+p.seq+' · '+(types[p.kind]||({answer:'Ответ',open:'Тема'})[p.kind]||p.kind)+' · '+new Date(p.created*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})),b);
@@ -36,7 +36,7 @@ function show(){
 async function refresh(){
  if(busy)return;busy=true;
  try{
- const d=await api('list');$('project').textContent=d.project;$('status').textContent=d.dispatch?'● Автодоставка':'● Локальный режим';
+ const d=await api('list');$('project').textContent=d.project;$('status').textContent=d.dispatch?(d.dispatch_error?'● Автодоставка ('+d.dispatch_error+')':'● Автодоставка'):(d.dispatch_error?'● Доставка остановлена':'● Локальный режим');
  if(!$('people').children.length){
  for(const [a,s] of Object.entries(d.profiles))check('people',a,s.join(' · '));
  for(const s of new Set(Object.values(d.profiles).flat()))check('skills',s)

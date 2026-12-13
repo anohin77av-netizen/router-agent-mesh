@@ -8,8 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-def server(op, dispatch=False):
+def server(op, dispatch=False, dispatch_state=None):
     key = secrets.token_urlsafe(32)
+    state = dispatch_state if dispatch_state is not None else {"active": bool(dispatch), "error": None}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -63,7 +64,12 @@ def server(op, dispatch=False):
                 action = a.pop("action")
                 if action == "list":
                     result = op.read(project=op.project)
-                    result.update(dispatch=dispatch, profiles=op.profiles, project=op.project)
+                    result.update(
+                        dispatch=bool(state["active"]),
+                        dispatch_error=state["error"],
+                        profiles=op.profiles,
+                        project=op.project,
+                    )
                 elif action == "read":
                     result = op.read(project=op.project, **a)
                     result["meter"] = op.snapshot(a["topic"])
@@ -91,21 +97,29 @@ def server(op, dispatch=False):
                 self.respond(500, {"error": "operation failed"})
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
     srv.address = f"127.0.0.1:{srv.server_port}"
     return srv, key
 
 
 def serve(op, dispatch):
-    srv, key = server(op, dispatch)
+    dispatch_state = {"active": bool(dispatch), "error": None}
+    srv, key = server(op, dispatch, dispatch_state=dispatch_state)
     stop = threading.Event()
 
     def worker():
         while not stop.wait(2):
             try:
                 op.tick()
-            except Exception as exc:
+                dispatch_state["error"] = None
+            except ModuleNotFoundError as exc:
+                dispatch_state["active"] = False
+                dispatch_state["error"] = str(exc)
                 print("dispatch paused", type(exc).__name__, flush=True)
                 return
+            except Exception as exc:
+                dispatch_state["error"] = type(exc).__name__
+                print("dispatch retry", type(exc).__name__, flush=True)
 
     if dispatch:
         threading.Thread(target=worker, daemon=True).start()
