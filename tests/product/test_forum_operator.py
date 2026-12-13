@@ -222,7 +222,7 @@ def test_post_commit_crash_reconciles_lane_and_unblocks_agent(op):
     )
     with op.db() as db:
         db.execute(
-            "INSERT INTO forum_runs VALUES(?,?,?,?,?,?,NULL,NULL,NULL,?)",
+            "INSERT INTO forum_runs(project,topic,agent,seq,state,reserve,actual,session,error,created) VALUES(?,?,?,?,?,?,NULL,NULL,NULL,?)",
             ("test", "crash", "codex", q_seq, "running", 1200, 1.0),
         )
     op.confirm_deliveries()
@@ -232,7 +232,9 @@ def test_post_commit_crash_reconciles_lane_and_unblocks_agent(op):
             (q_seq,),
         ).fetchone()
         assert tuple(row) == ("posted", 1200, None)
-        assert db.execute("SELECT count(*) FROM inbox_messages WHERE status='acknowledged'").fetchone()[0] == 1
+        assert (
+            db.execute("SELECT count(*) FROM inbox_messages WHERE status='acknowledged'").fetchone()[0] == 1
+        )
     op.write("question", topic="crash", text="Followup", key="after-crash", mentions=["codex"])
     op.tick()
     assert len(op.transport.calls) == 1
@@ -281,8 +283,14 @@ def test_prepare_chatgpt_accepts_already_fresh_chat_and_rejects_multi_json(monke
 
     with monkeypatch.context() as m:
         m.setattr(ft, "is_leaf_context", lambda: False)
-        m.setattr(x, "ui", lambda *a, **kw: {"ok": True, "generating": False, "composer_text": "", "reply": "X", "hwnd": 1})
-        m.setattr(x, "fresh_gemini", lambda s: (_ for _ in ()).throw(PreSendError("unverified Gemini composer")))
+        m.setattr(
+            x,
+            "ui",
+            lambda *a, **kw: {"ok": True, "generating": False, "composer_text": "", "reply": "X", "hwnd": 1},
+        )
+        m.setattr(
+            x, "fresh_gemini", lambda s: (_ for _ in ()).throw(PreSendError("unverified Gemini composer"))
+        )
         m.setattr(x, "late_reply", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not poll")))
         with pytest.raises(PreSendError, match="unverified Gemini composer"):
             x.run("gemini", "forum-12345678", "hello")
@@ -299,7 +307,9 @@ def test_prepare_chatgpt_accepts_already_fresh_chat_and_rejects_multi_json(monke
 
 
 def test_browser_dispatch_state_reports_stopped_on_error(op):
-    srv, key = server(op, dispatch=True, dispatch_state={"active": False, "error": "No module named 'tiktoken'"})
+    srv, key = server(
+        op, dispatch=True, dispatch_state={"active": False, "error": "No module named 'tiktoken'"}
+    )
     t = threading.Thread(target=srv.serve_forever)
     t.start()
     try:
@@ -417,7 +427,9 @@ def test_configurable_prompt_style_and_claude_and_dsh_acp_opt_in(tmp_path, monke
     assert "at most 80 Russian words." in sent_prompt
 
     with pytest.raises(ValueError, match="invalid prompt_style"):
-        Operator(tmp_path / "bad", tmp_path, "bad", {"claude": ["api"]}, Fake(), prompt_style={"max_words": 0})
+        Operator(
+            tmp_path / "bad", tmp_path, "bad", {"claude": ["api"]}, Fake(), prompt_style={"max_words": 0}
+        )
 
 
 def test_uncertain_list_and_explicit_operator_resolve_unblocks_lane(op):
@@ -492,17 +504,40 @@ def test_retry_run_requeues_not_sent_and_rejected_and_web_api_actions(op):
             with urlopen(req, timeout=4) as resp:
                 return json.load(resp)
 
-        opened_b = post({"action": "open", "topic": "blind-ui", "title": "Blind test", "cap": 5000, "skills": ["api"], "blind": True})
+        opened_b = post(
+            {
+                "action": "open",
+                "topic": "blind-ui",
+                "title": "Blind test",
+                "cap": 5000,
+                "skills": ["api"],
+                "blind": True,
+            }
+        )
         assert op.read(project="test", topic="blind-ui")["topic"]["state"] == "blind"
         prop = forum.call(
             op.board,
             op.roles["codex"],
-            {"project": "test", "topic": "blind-ui", "action": "proposal", "text": "Use idempotency key", "key": "p1"},
+            {
+                "project": "test",
+                "topic": "blind-ui",
+                "action": "proposal",
+                "text": "Use idempotency key",
+                "key": "p1",
+            },
             True,
         )
         post({"action": "reveal", "topic": "blind-ui", "text": "Reveal", "key": "rev-1"})
         assert op.read(project="test", topic="blind-ui")["topic"]["state"] == "open"
-        dec = post({"action": "decision", "topic": "blind-ui", "parent": prop["seq"], "text": "Approved", "key": "dec-1"})
+        dec = post(
+            {
+                "action": "decision",
+                "topic": "blind-ui",
+                "parent": prop["seq"],
+                "text": "Approved",
+                "key": "dec-1",
+            }
+        )
         asg = post(
             {
                 "action": "assign",
@@ -519,13 +554,148 @@ def test_retry_run_requeues_not_sent_and_rejected_and_web_api_actions(op):
         res = forum.call(
             op.board,
             op.roles["codex"],
-            {"project": "test", "topic": "blind-ui", "action": "result", "parent": asg["seq"], "sha256": digest, "text": "Done", "key": "res-1"},
+            {
+                "project": "test",
+                "topic": "blind-ui",
+                "action": "result",
+                "parent": asg["seq"],
+                "sha256": digest,
+                "text": "Done",
+                "key": "res-1",
+            },
             True,
         )
-        post({"action": "verify", "topic": "blind-ui", "parent": res["seq"], "sha256": digest, "text": "Verified", "key": "ver-1"})
-        post({"action": "close", "topic": "blind-ui", "parent": opened_b["seq"], "text": "Closed", "key": "cls-1"})
+        post(
+            {
+                "action": "verify",
+                "topic": "blind-ui",
+                "parent": res["seq"],
+                "sha256": digest,
+                "text": "Verified",
+                "key": "ver-1",
+            }
+        )
+        post(
+            {
+                "action": "close",
+                "topic": "blind-ui",
+                "parent": opened_b["seq"],
+                "text": "Closed",
+                "key": "cls-1",
+            }
+        )
         assert op.read(project="test", topic="blind-ui")["topic"]["state"] == "closed"
     finally:
         srv.shutdown()
         srv.server_close()
         t.join()
+        srv.shutdown()
+        srv.server_close()
+        t.join()
+
+
+def test_operator_deliver_packs_thread_context_and_enforces_prompt_cap(op):
+    op.prompt_style["context_tokens"] = 256
+    op.open("ctx", "review", 5000, ["api"])
+    op.tick()
+    prompt = op.transport.calls[0][2]
+    assert tokens(prompt) <= 376 and all(
+        k in prompt for k in ("open_objections", "active_tasks", "recent_posts")
+    )
+
+
+def test_operator_deliver_triggers_budget_state_with_context_overhead(op):
+    op.open("ctx", "review", op.prompt_style["max_reply_tokens"] + 100, ["api"])
+    op.tick()
+    run = op.snapshot("ctx")["runs"][0]
+    assert not op.transport.calls and run["state"] == "budget" and run["actual"] == 0
+
+
+def test_transport_rpc_maps_session_expired_to_session_expired_error(tmp_path, monkeypatch):
+    from agent_mesh.forum_transport import RouterBusMcpStdioBridge, SessionExpiredError
+
+    tr = Transport(tmp_path, tmp_path)
+    for err, cls in [
+        ({"code": -32002}, SessionExpiredError),
+        ({"message": "session not found"}, SessionExpiredError),
+        ({"code": -1, "data": {"sessionId": "dummy"}}, RuntimeError),
+    ]:
+        monkeypatch.setattr(
+            RouterBusMcpStdioBridge, "_forward_rpc", lambda *a, **kw: (False, {"error": err}, None)
+        )
+        with pytest.raises(cls) as e:
+            tr.rpc("tasks/get", {}, "test")
+        assert type(e.value) is cls
+
+
+def expired_run(op, policy="auto_refresh", fail=False):
+    from agent_mesh.forum_transport import SessionExpiredError
+
+    op.session_policy = policy
+    op.open("ctx", "review", 10000, ["api"])
+    op.tick()
+    op.write("question", topic="ctx", text="more", key="next", mentions=["codex"])
+    calls = []
+    run = op.transport.run
+
+    def invoke(name, task, prompt, session):
+        calls.append(session)
+        if session or fail:
+            raise SessionExpiredError()
+        return run(name, task, prompt, session)
+
+    op.transport.run = invoke
+    op.tick()
+    return calls, op.snapshot("ctx")["runs"][-1]
+
+
+def test_acp_auto_refresh_retries_once_with_none_session_and_records_flag(op):
+    calls, r = expired_run(op)
+    assert calls == ["codex-session", None] and r["state"] == "posted" and r["session_refreshed"] == 1
+    assert op.transport.receipts[-1]["session_refreshed"] and "session" not in r
+
+
+def test_acp_auto_refresh_stops_after_single_retry_on_double_failure(op):
+    calls, r = expired_run(op, fail=True)
+    assert calls == ["codex-session", None] and r["state"] == "uncertain"
+
+
+def test_acp_strict_policy_rejects_expired_session_without_retry(op):
+    calls, r = expired_run(op, "strict")
+    assert calls == ["codex-session"] and r["state"] == "uncertain"
+
+
+def test_reset_session_clears_stored_sessions_without_losing_posts(op):
+    op.open("ctx", "review", 10000, ["api"])
+    op.tick()
+    used = op.snapshot("ctx")["used"]
+    assert op.reset_session("ctx", "codex")["cleared_runs"] == 1
+    assert op.snapshot("ctx")["used"] == used
+    op.write("question", topic="ctx", text="more", key="next", mentions=["codex"])
+    op.tick()
+    assert op.transport.calls[-1][1] is None and "verified test recommendation" in op.transport.calls[-1][2]
+
+
+def test_forum_runs_schema_migration_and_positional_insert_safety(op):
+    with op.db() as db:
+        db.execute("ALTER TABLE forum_runs DROP COLUMN session_refreshed")
+    op = Operator(op.path, op.path.parent, "test", op.profiles, op.transport)
+    for key, cap, state in [("small", 1, "budget"), ("big", 5000, "posted")]:
+        op.open(key, "review", cap, ["api"])
+        op.tick()
+        assert op.snapshot(key)["runs"][0]["state"] == state
+
+
+def test_desktop_health_fails_fast_on_non_win32_without_powershell(op, monkeypatch):
+    import sys
+    import subprocess
+
+    tr = Transport(op.path.parent, op.path)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("launched process"))
+    with pytest.raises(PreSendError):
+        tr.desktop_health("chatgpt")
+    op.transport = tr
+    op.open("ui", "test", 5000, ["ux"])
+    op.tick()
+    assert op.snapshot("ui")["runs"][0]["state"] == "not_sent"

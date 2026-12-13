@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import hashlib
 import json
 import re
@@ -9,7 +10,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing
-from pathlib import PureWindowsPath
+from pathlib import PurePosixPath
 
 KINDS = "question answer help proposal objection resolve evidence summary lesson reply decision assign result verify reject reveal close".split()
 ACTIONS = ["create", "open", "subscribe", "unsubscribe", "seen", *KINDS]
@@ -405,7 +406,15 @@ class Forum:
                 parent["kind"] == "decision" and a.get("task") and a.get("assignee") in self.members,
                 "assignment needs decision, task and member",
             )
-            path = PureWindowsPath(a.get("resource", ""))
+            raw = a.get("resource", "")
+            check(isinstance(raw, str), "invalid resource")
+            norm_res = raw.replace("\\", "/")
+            check(
+                not re.match(r"^[A-Za-z]:", raw)
+                and all(x not in ("", ".", "..") for x in norm_res.split("/")),
+                "invalid resource",
+            )
+            path = PurePosixPath(norm_res.lower() if os.name == "nt" else norm_res)
             check(
                 path.parts
                 and not path.anchor
@@ -415,7 +424,8 @@ class Forum:
             for r in db.execute(
                 "SELECT task,resource,state FROM forum_tasks WHERE project=?", (self.project,)
             ):
-                other = PureWindowsPath(r["resource"])
+                other_raw = r["resource"].replace("\\", "/")
+                other = PurePosixPath(other_raw.lower() if os.name == "nt" else other_raw)
                 check(
                     r["task"] != a["task"]
                     and (
@@ -426,7 +436,7 @@ class Forum:
                 )
             db.execute(
                 "INSERT INTO forum_tasks VALUES(?,?,?,?,?,?,?,NULL)",
-                (*self.loc, a["task"], str(path), a["assignee"], op, seq),
+                (*self.loc, a["task"], norm_res, a["assignee"], op, seq),
             )
             targets.add(a["assignee"])
         if op in ("result", "verify", "reject"):

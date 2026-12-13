@@ -10,6 +10,8 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from . import forum
+from .forum_context import build_turn_context
+from .forum_transport import SessionExpiredError
 from .bus_config import ScopedTokenRegistry
 from .codex_message_board_mcp import CodexMessageBoard
 from .forum_transport import DESKTOP, PROFILES, PreSendError, Transport, parse_reply, uses_acp
@@ -42,6 +44,7 @@ def rank(profiles, skills):
 
 
 DEFAULT_PROMPT_STYLE = {
+    "context_tokens": 1800,
     "language": "English",
     "max_words": 40,
     "instruction": "Give a concrete recommendation and a test.",
@@ -70,11 +73,25 @@ def _normalize_prompt_style(style):
         raise ValueError("invalid prompt_style max_reply_tokens")
     if type(cfg["max_reply_chars"]) is not int or not 256 <= cfg["max_reply_chars"] <= 16384:
         raise ValueError("invalid prompt_style max_reply_chars")
+    if type(cfg["context_tokens"]) is not int or not 256 <= cfg["context_tokens"] <= 8192:
+        raise ValueError("invalid context_tokens")
     return cfg
 
 
 class Operator:
-    def __init__(self, path, workspace, project, profiles, transport=None, prompt_style=None):
+    def __init__(
+        self,
+        path,
+        workspace,
+        project,
+        profiles,
+        transport=None,
+        prompt_style=None,
+        session_policy="auto_refresh",
+    ):
+        if session_policy not in ("auto_refresh", "strict"):
+            raise ValueError("invalid session_policy")
+        self.session_policy = session_policy
         if not forum.valid_id(project) or not profiles or not set(profiles) <= PROFILES:
             raise ValueError("invalid project or agents")
         self.prompt_style = _normalize_prompt_style(prompt_style)
@@ -94,6 +111,9 @@ class Operator:
             self.roles[name] = registry.authenticate(key)
         with self.db() as db:
             db.executescript(DB)
+            db.execute("BEGIN IMMEDIATE")
+            if "session_refreshed" not in {r[1] for r in db.execute("PRAGMA table_info(forum_runs)")}:
+                db.execute("ALTER TABLE forum_runs ADD COLUMN session_refreshed INTEGER DEFAULT 0")
         if project not in self.read()["projects"]:
             self.write("create", members=list(profiles), key="create-" + project)
 
@@ -137,10 +157,33 @@ class Operator:
             ):
                 raise ValueError("existing cap differs")
         extra = {"blind": True} if blind else {}
-        return self.write("open", topic=topic, text=title, key="o-" + self.id(topic), mentions=selected, **extra)
+        return self.write(
+            "open", topic=topic, text=title, key="o-" + self.id(topic), mentions=selected, **extra
+        )
 
     def id(self, *args):
         return hashlib.sha256(json.dumps([self.project, *args]).encode()).hexdigest()[:22]
+
+    def reset_session(self, topic, agent):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (
+                agent not in self.profiles
+                or not db.execute(
+                    "SELECT 1 FROM forum_topics WHERE project=? AND topic=?", (self.project, topic)
+                ).fetchone()
+            ):
+                raise ValueError("unknown agent or topic")
+            if db.execute(
+                "SELECT 1 FROM forum_runs WHERE project=? AND topic=? AND agent=? AND state='running'",
+                (self.project, topic, agent),
+            ).fetchone():
+                raise ValueError("agent running")
+            cur = db.execute(
+                "UPDATE forum_runs SET session=NULL WHERE project=? AND topic=? AND agent=? AND session IS NOT NULL",
+                (self.project, topic, agent),
+            )
+            return dict(reset=True, topic=topic, agent=agent, cleared_runs=cur.rowcount)
 
     def snapshot(self, topic):
         with self.db() as db:
@@ -148,11 +191,17 @@ class Operator:
                 "SELECT cap FROM forum_limits WHERE project=? AND topic=?", (self.project, topic)
             ).fetchone()
             rows = db.execute(
-                """SELECT agent,seq,state,reserve,actual,error,created FROM forum_runs
+                """SELECT agent,seq,state,reserve,actual,error,created,session,session_refreshed FROM forum_runs
                  WHERE project=? AND topic=? ORDER BY created""",
                 (self.project, topic),
             )
             runs = [dict(row) for row in rows]
+            for row in runs:
+                sid = row.pop("session")
+                row.update(
+                    has_session=bool(sid),
+                    session_fingerprint=hashlib.sha256(sid.encode()).hexdigest()[:12] if sid else None,
+                )
             return dict(
                 runs=runs,
                 unit="cl100k_base",
@@ -168,7 +217,7 @@ class Operator:
                     """SELECT p.topic,p.seq,p.text,p.kind,p.parent,j.value agent
               FROM forum_posts p JOIN forum_topics t USING(project,topic)
               JOIN forum_limits l USING(project,topic), json_each(p.details,'$.mentions') j
-              WHERE p.project=? AND p.author='moderator' AND t.state='open' AND t.budget>0
+              WHERE p.project=? AND p.author='moderator' AND (t.state='open' OR (t.state='blind' AND p.kind='open')) AND t.budget>0
                 AND p.kind IN ('open','help','question','reply') AND NOT EXISTS
                 (SELECT 1 FROM forum_runs r WHERE r.project=p.project AND r.topic=p.topic
                 AND r.agent=j.value AND r.seq=p.seq) ORDER BY p.seq,j.value""",
@@ -186,13 +235,8 @@ class Operator:
             if name not in self.profiles or event not in self.pending():
                 return
             s = self.snapshot(topic)
-            context = db.execute(
-                """SELECT text FROM forum_posts WHERE project=? AND topic=? AND seq=?""",
-                (*loc, event["parent"]),
-            ).fetchone()
-            title = db.execute("SELECT title FROM forum_topics WHERE project=? AND topic=?", loc).fetchone()[
-                0
-            ]
+            context = build_turn_context(db, *loc, event, context_tokens=self.prompt_style["context_tokens"])
+            blind = context["topic"]["state"] == "blind"
             prev = db.execute(
                 """SELECT session FROM forum_runs WHERE project=? AND topic=? AND agent=?
                   AND state='posted' ORDER BY seq DESC LIMIT 1""",
@@ -208,7 +252,7 @@ class Operator:
                 + marker
                 + ' ...","files_modified":[],"action_items":[]} '
                 + json.dumps(
-                    dict(topic=title, question=event["text"], reply_to=context[0] if context else None),
+                    context,
                     ensure_ascii=False,
                 )
             )
@@ -217,22 +261,32 @@ class Operator:
             max_reply_chars = ps["max_reply_chars"]
             max_summary_chars = 650 if ps["max_words"] <= 40 else min(max_reply_chars, 4096)
             reserve = tokens(prompt) + max_reply_tokens
-            if s["used"] + reserve > s["limit"]:
+            if tokens(prompt) > 120 + ps["context_tokens"] or s["used"] + reserve > s["limit"]:
                 db.execute(
-                    "INSERT OR IGNORE INTO forum_runs VALUES(?,?,?,?,?,0,0,NULL,NULL,?)",
+                    "INSERT OR IGNORE INTO forum_runs(project,topic,agent,seq,state,reserve,actual,session,error,created,session_refreshed) VALUES(?,?,?,?,?,0,0,NULL,NULL,?,0)",
                     (*loc, name, seq, "budget", time.time()),
                 )
                 return
             try:
                 db.execute(
-                    "INSERT INTO forum_runs VALUES(?,?,?,?,?,?,NULL,NULL,NULL,?)",
+                    "INSERT INTO forum_runs(project,topic,agent,seq,state,reserve,actual,session,error,created,session_refreshed) VALUES(?,?,?,?,?,?,NULL,NULL,NULL,?,0)",
                     (*loc, name, seq, "running", reserve, time.time()),
                 )
             except sqlite3.IntegrityError:
                 return
         state, error, actual = "uncertain", None, None
+        refreshed = 0
         try:
-            raw, sid = self.transport.run(name, task, prompt, session)
+            try:
+                raw, sid = self.transport.run(name, task, prompt, session)
+            except SessionExpiredError:
+                if session is None or self.session_policy == "strict":
+                    raise
+                refreshed = 1
+                self.transport.save(
+                    task + "-session-refresh", dict(agent=name, seq=seq, session_refreshed=True)
+                )
+                raw, sid = self.transport.run(name, task, prompt, None)
             state = "rejected"
             if tokens(raw) > max_reply_tokens or len(raw) > max_reply_chars:
                 raise ValueError("reply exceeds allowance")
@@ -244,8 +298,7 @@ class Operator:
                 dict(
                     project=self.project,
                     topic=topic,
-                    action="answer",
-                    parent=seq,
+                    **(dict(action="proposal") if blind else dict(action="answer", parent=seq)),
                     text=redact_secrets(msg),
                     key=task,
                 ),
@@ -259,6 +312,7 @@ class Operator:
                     agent=name,
                     seq=reply["seq"],
                     parent=seq,
+                    session_refreshed=bool(refreshed),
                     resumed=bool(prev and prev[0] and sid == prev[0]),
                 ),
             )
@@ -268,9 +322,9 @@ class Operator:
             error = type(exc).__name__
         with self.db() as db:
             db.execute(
-                """UPDATE forum_runs SET state=?,actual=?,session=?,error=?
+                """UPDATE forum_runs SET state=?,actual=?,session=?,error=?,session_refreshed=?
                 WHERE project=? AND topic=? AND agent=? AND seq=?""",
-                (state, actual, session, error, *loc, name, seq),
+                (state, actual, session, error, refreshed, *loc, name, seq),
             )
         print(name, seq, state, error or "", flush=True)
 
@@ -299,8 +353,7 @@ class Operator:
                     continue
                 reply = json.loads(receipt[0])["seq"]
                 if not db.execute(
-                    """SELECT 1 FROM forum_posts WHERE project=? AND topic=? AND seq=? AND parent=?
-                     AND author=? AND kind='answer'""",
+                    """SELECT 1 FROM forum_posts WHERE project=? AND topic=? AND seq=? AND ((parent=? AND kind='answer') OR (parent IS NULL AND kind='proposal')) AND author=?""",
                     (self.project, topic, reply, seq, name),
                 ).fetchone():
                     continue
@@ -389,6 +442,7 @@ class Operator:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
+    parser.add_argument("--reset-session", nargs=2)
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--dispatch", action="store_true")
     parser.add_argument("--uncertain", action="store_true")
@@ -397,7 +451,9 @@ def main():
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     op = Operator(**config)
-    if args.serve:
+    if args.reset_session:
+        print(json.dumps(op.reset_session(*args.reset_session)))
+    elif args.serve:
         from .forum_web import serve
 
         serve(op, args.dispatch)
