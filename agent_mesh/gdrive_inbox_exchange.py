@@ -30,8 +30,23 @@ from .contracts.execution_contracts import (
     sha256_canonical,
     utc_now_iso,
 )
+from .redaction import scan_secrets
 
-DEFAULT_DRIVE_ROOT = Path(r"I:\Мой диск\router_v6_argon")
+
+def default_drive_root(environ: dict[str, str] | None = None, *, os_name: str | None = None) -> Path:
+    """Cross-platform Drive exchange root (env override -> Windows default / POSIX home dir)."""
+    env = os.environ if environ is None else environ
+    plat = os.name if os_name is None else os_name
+    for var in ("MESH_GDRIVE_ROOT", "ROUTER_V6_DRIVE_ROOT"):
+        raw = (env.get(var) or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    if plat == "nt":
+        return Path(r"I:\Мой диск\router_v6_argon")
+    return Path.home() / "router_v6_argon"
+
+
+DEFAULT_DRIVE_ROOT = default_drive_root()
 
 ALLOWED_TEXT_SUFFIXES = frozenset(
     {
@@ -48,12 +63,6 @@ FORBIDDEN_SUFFIXES = frozenset(
     }
 )
 _CONFLICT_COPY_RE = re.compile(r"\s\(\d+\)(?:\.[^.]+)?$")
-_BUILTIN_SECRET_PATTERNS = (
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"(?i)\b(?:api[_-]?key|password|passwd|secret|private[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|AIza|sk-)[A-Za-z0-9_\-]{12,}"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-)
 
 
 class ExchangeError(RuntimeError):
@@ -93,11 +102,7 @@ RedactionScannerFn = Callable[[str, str], list[str]]
 
 def default_mk7_scanner(label: str, text: str) -> list[str]:
     """Fallback MK7 scanner; combine with scripts/redaction.py in production."""
-    findings: list[str] = []
-    for idx, pattern in enumerate(_BUILTIN_SECRET_PATTERNS):
-        if pattern.search(text):
-            findings.append(f"{label}:builtin_pattern_{idx}")
-    return findings
+    return scan_secrets(label, text)
 
 
 def _sha256_bytes(data: bytes) -> str:

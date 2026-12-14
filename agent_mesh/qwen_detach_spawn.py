@@ -8,7 +8,6 @@ tree, writes ``meta.json``, prints a demux envelope, and exits.
 from __future__ import annotations
 
 import base64
-import ctypes
 import hashlib
 import json
 import os
@@ -25,32 +24,11 @@ _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
 def _create_time(pid: int) -> int:
-    if os.name == "posix" and pid > 0:
-        if not __package__:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from agent_mesh.posix_containment import observe_posix_process
-        return observe_posix_process(pid).identity.creation_time
-    if os.name != "nt" or pid <= 0:
-        return 0
-    kernel = ctypes.windll.kernel32
-    handle = kernel.OpenProcess(0x1000, False, int(pid))
-    if not handle:
-        return 0
-    try:
-        created = ctypes.c_ulonglong()
-        exited = ctypes.c_ulonglong()
-        kernel_time = ctypes.c_ulonglong()
-        user_time = ctypes.c_ulonglong()
-        ok = kernel.GetProcessTimes(
-            handle,
-            ctypes.byref(created),
-            ctypes.byref(exited),
-            ctypes.byref(kernel_time),
-            ctypes.byref(user_time),
-        )
-        return int(created.value) if ok else 0
-    finally:
-        kernel.CloseHandle(handle)
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from agent_mesh.process_control import query_process_create_time_raw
+
+    return query_process_create_time_raw(pid)
 
 
 def _popen(argv: list[str], cwd: str | None, env: dict[str, str], stdout: Path, stderr: Path) -> subprocess.Popen[bytes]:

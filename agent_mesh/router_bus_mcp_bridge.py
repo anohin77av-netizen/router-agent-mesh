@@ -19,6 +19,7 @@ import json
 import sys
 import threading
 import urllib.error
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,48 @@ class RouterBusMcpStdioBridge:
         self.call_timeout_s = float(call_timeout_s)
         self.control_timeout_s = float(control_timeout_s)
         self.board_only = bool(board_only)
+
+    def _is_isolated_worktree(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return False
+        parts = [p.lower() for p in resolved.parts]
+        return ".worktrees" in parts and parts.index(".worktrees") + 1 < len(parts)
+
+    def _inject_session_context(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Inject non-privileged session defaults into tools/call _meta without overwriting caller values.
+
+        Security invariant: never injects role, scopes, authority_epoch, or permit_id;
+        leaf/worker contexts only receive worktree_path when workspace is an isolated .worktrees/<task>.
+        """
+        if frame.get("method") != "tools/call":
+            return frame
+        params = frame.get("params")
+        if not isinstance(params, dict):
+            return frame
+        existing_meta = params.get("_meta")
+        meta: dict[str, Any] = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+        ws = getattr(self.runtime_config, "workspace", None)
+        is_leaf_or_worker = bool(getattr(self.runtime_config, "leaf", False)) or (
+            str(getattr(self.runtime_config, "role", "")).strip().lower() == "worker"
+        )
+        if ws is not None:
+            ws_path = Path(ws)
+            if "workspace_id" not in meta and ws_path.name:
+                meta["workspace_id"] = ws_path.name
+            if "worktree_path" not in meta:
+                if not is_leaf_or_worker or self._is_isolated_worktree(ws_path):
+                    try:
+                        if ws_path.is_dir():
+                            meta["worktree_path"] = str(ws_path.resolve())
+                    except OSError:
+                        pass
+        if "correlation_id" not in meta:
+            meta["correlation_id"] = f"bridge-{uuid.uuid4().hex[:12]}"
+        new_params = dict(params)
+        new_params["_meta"] = meta
+        return {**frame, "params": new_params}
 
     def _forward_rpc(
         self,
@@ -134,7 +177,8 @@ class RouterBusMcpStdioBridge:
                 }
 
         timeout_s = self.call_timeout_s if method == "tools/call" else self.control_timeout_s
-        ok, resp, err_msg = self._forward_rpc(frame, timeout_s=timeout_s)
+        enriched = self._inject_session_context(frame)
+        ok, resp, err_msg = self._forward_rpc(enriched, timeout_s=timeout_s)
         if ok:
             if (
                 self.board_only

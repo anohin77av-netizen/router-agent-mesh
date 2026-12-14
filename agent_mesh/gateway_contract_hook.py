@@ -67,6 +67,7 @@ from .hooks.contract_discovery import (
     catalog_index as _catalog_index_impl,
     dispatch_capability_handler as _dispatch_capability_handler_impl,
     get_exposed_tools_for_context as _get_exposed_tools_for_context_impl,
+    inject_workspace_argument as _inject_workspace_argument_impl,
     validate_modular_arguments as _validate_modular_arguments_impl,
 )
 from .hooks.contract_scope import (
@@ -759,6 +760,7 @@ class GatewayContractHook:
         module: str | None = None,
         query: str | None = None,
         effect: str | None = None,
+        include_schemas: bool = False,
     ) -> dict[str, Any]:
         """Level-2 meta-method: 1-line index of allowed capabilities without full schemas."""
         snap = self._policy_snapshot
@@ -772,6 +774,7 @@ class GatewayContractHook:
             module=module,
             query=query,
             effect=effect,
+            include_schemas=include_schemas,
             modular_adapters_enabled=snap.modular_adapters_enabled,
             default_allowed_modules=self.default_allowed_modules,
             role_default_scopes=self._role_default_scopes,
@@ -1155,14 +1158,27 @@ class GatewayContractHook:
         if len(eff_corr) < 4:
             eff_corr = f"corr_{eff_corr}"
 
-        raw_epoch = metadata.get("authority_epoch", 1)
-        if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 1:
-            raise ContractHookRejection(
-                -32602,
-                "INVALID_AUTHORITY_EPOCH",
-                "metadata.authority_epoch must be an integer >= 1",
-            )
-        expected_epoch = raw_epoch
+        if "authority_epoch" in metadata and metadata["authority_epoch"] is not None:
+            raw_epoch = metadata["authority_epoch"]
+            if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 1:
+                raise ContractHookRejection(
+                    -32602,
+                    "INVALID_AUTHORITY_EPOCH",
+                    "metadata.authority_epoch must be an integer >= 1",
+                )
+            expected_epoch = raw_epoch
+        elif (
+            cap is not None
+            and cap.effect == EffectClass.READ_ONLY
+            and snap.v7_client is not None
+            and hasattr(snap.v7_client, "get_current_epoch")
+        ):
+            try:
+                expected_epoch = max(1, int(snap.v7_client.get_current_epoch(workspace_id, timeout_s=0.5)))
+            except Exception:
+                expected_epoch = 1
+        else:
+            expected_epoch = 1
 
         raw_deadline = payload.get("deadline_s")
         if raw_deadline is not None:
@@ -1187,8 +1203,14 @@ class GatewayContractHook:
         permit_id = str(permit_id_raw) if isinstance(permit_id_raw, str) and permit_id_raw else None
 
         if cap is not None:
-            if snap.modular_adapters_enabled and not modular_call:
+            direct_eager_call = (
+                snap.modular_adapters_enabled
+                and not modular_call
+                and cap.exposure == "eager"
+            )
+            if snap.modular_adapters_enabled and not modular_call and not direct_eager_call:
                 raise ContractHookRejection(-32602, "USE_MESH_INVOKE", "Invoke WP3 capabilities through the modular tool surface")
+            enforce_modular_surface = modular_call or direct_eager_call
             if canonical_payload_bytes > cap.limits.max_payload_bytes:
                 raise ContractHookRejection(
                     -32602,
@@ -1197,7 +1219,7 @@ class GatewayContractHook:
                     f"max_payload_bytes={cap.limits.max_payload_bytes} "
                     f"for {cap.name_mapping.canonical_id}",
                 )
-            if modular_call:
+            if enforce_modular_surface:
                 route = cap.backend.endpoint_ref.rpartition("#")[2]
                 if (not cap.principal_scope.leaf_allowed and eff_hop_depth > 0) or (
                     route == "cli_agent_bridge" and eff_role not in cap.principal_scope.allowed_roles
@@ -1205,8 +1227,16 @@ class GatewayContractHook:
                     raise ContractHookRejection(-32002, "MK4_LEAF_FORBIDDEN", "Capability unavailable to leaf callers")
                 if route == "web_fetch" and "network:egress" not in eff_scopes:
                     raise ContractHookRejection(-32002, "INSUFFICIENT_SCOPE", "web_fetch requires network:egress")
-                arguments = payload.get("arguments")
-                if not isinstance(arguments, dict):
+                raw_arguments = payload.get("arguments")
+                if isinstance(raw_arguments, dict):
+                    arguments = raw_arguments
+                elif direct_eager_call and raw_arguments is None:
+                    _direct_meta_keys = {
+                        "capability", "skill", "deadline_s", "worktree_path",
+                        "workspace_id", "permit_id", "_task_id",
+                    }
+                    arguments = {k: v for k, v in payload.items() if k not in _direct_meta_keys}
+                else:
                     raise ContractHookRejection(-32602, "INPUT_SCHEMA_INVALID", "arguments must be an object")
                 self.validate_modular_arguments(cap, arguments)
             if deadline_s > cap.limits.max_timeout_s:
@@ -1246,7 +1276,7 @@ class GatewayContractHook:
             source_surface = "a2a_gateway"
         worktree_path_raw = metadata.get("worktree_path") or payload.get("worktree_path")
         if (
-            modular_call
+            (modular_call or (cap is not None and snap.modular_adapters_enabled and cap.exposure == "eager"))
             and worktree_path_raw is None
             and cap is not None
             and cap.effect != EffectClass.WRITE_TWO_STEP
@@ -1256,7 +1286,7 @@ class GatewayContractHook:
             arg_ws = (
                 payload.get("arguments", {}).get("workspace")
                 if isinstance(payload.get("arguments"), dict)
-                else None
+                else payload.get("workspace")
             )
             if isinstance(arg_ws, str) and arg_ws.strip():
                 worktree_path_raw = arg_ws.strip()
@@ -1265,7 +1295,10 @@ class GatewayContractHook:
             if isinstance(worktree_path_raw, str) and worktree_path_raw
             else None
         )
-        if modular_call and cap is not None and worktree_path is None and (
+        enforce_worktree_surface = modular_call or (
+            cap is not None and snap.modular_adapters_enabled and cap.exposure == "eager"
+        )
+        if enforce_worktree_surface and cap is not None and worktree_path is None and (
             cap.effect == EffectClass.WRITE_TWO_STEP
             or cap.backend.endpoint_ref.rpartition("#")[2] in {
                 "code_test_runner", "code_sandbox_exec", "runtime_anomaly_check",
@@ -1276,7 +1309,7 @@ class GatewayContractHook:
                 "WORKTREE_REQUIRED",
                 "Capability requires an assigned worktree (pass metadata.worktree_path, or arguments.workspace for operator read/verify tools)",
             )
-        if modular_call and worktree_path is not None:
+        if enforce_worktree_surface and worktree_path is not None:
             primary_root = self.ledger.repo_root.resolve()
             extra_roots: list[Path] = []
             for raw_root in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
@@ -1312,6 +1345,12 @@ class GatewayContractHook:
             if not inside:
                 raise ContractHookRejection(-32002, "WORKTREE_SCOPE_FORBIDDEN", "Worktree must be a directory in the configured workspace")
             worktree_path = str(requested_worktree)
+            if cap is not None and isinstance(payload.get("arguments"), dict):
+                payload["arguments"] = _inject_workspace_argument_impl(
+                    cap,
+                    payload["arguments"],
+                    worktree_path=worktree_path,
+                )
 
         # Serialize same-(workspace_id, idempotency_key) calls so idempotent pre-check
         # executes strictly BEFORE permit redemption without cross-key contention.

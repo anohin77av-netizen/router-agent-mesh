@@ -12,25 +12,15 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 import json
-import re
 import secrets
 import time
 from typing import Any
 
-SENSITIVE_KEY_SUBSTRINGS = {
-    "token",
-    "authorization",
-    "api_key",
-    "apikey",
-    "secret",
-    "password",
-    "passwd",
-    "private_key",
-}
-_ENV_KEY_RE = re.compile(r"(?:^|[_-])env(?:$|[_-])|environ")
-_AUTH_KEY_RE = re.compile(r"(?:^|[_-])o?auth(?:$|[_-])")
-
-BEARER_REGEX = re.compile(r"(?i)\b(?:(?:Bearer\s+[A-Za-z0-9_\-\.]+)|(?:sk-[A-Za-z0-9_\-]{8,}))")
+from .redaction import (
+    BEARER_REGEX as BEARER_REGEX,
+    SENSITIVE_KEY_SUBSTRINGS as SENSITIVE_KEY_SUBSTRINGS,
+    redact_secrets as redact_secrets,
+)
 
 
 class EventProvenance(str, Enum):
@@ -38,32 +28,6 @@ class EventProvenance(str, Enum):
     CLIENT_EXECUTED = "client_executed"
     GUARDIAN_OBSERVED = "guardian_observed"
     INDEPENDENTLY_VERIFIED = "independently_verified"
-
-
-def redact_secrets(val: Any) -> Any:
-    """Recursively redact passwords, API keys, tokens, and authorization values."""
-    if isinstance(val, dict):
-        cleaned: dict[str, Any] = {}
-        for k, v in val.items():
-            k_str = str(k).lower()
-            if (
-                any(sub in k_str for sub in SENSITIVE_KEY_SUBSTRINGS)
-                or _ENV_KEY_RE.search(k_str)
-                or _AUTH_KEY_RE.search(k_str)
-            ):
-                cleaned[k] = "<redacted>"
-            else:
-                cleaned[k] = redact_secrets(v)
-        return cleaned
-    if isinstance(val, list):
-        return [redact_secrets(item) for item in val]
-    if isinstance(val, tuple):
-        return tuple(redact_secrets(item) for item in val)
-    if isinstance(val, str):
-        if BEARER_REGEX.search(val):
-            return BEARER_REGEX.sub("<redacted>", val)
-        return val
-    return val
 
 
 @dataclass

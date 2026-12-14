@@ -20,18 +20,17 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, Generator
-from unittest.mock import NonCallableMock
 
 
 def _is_pooled_client_alive(client: Any, *, timeout_s: float | None = None) -> bool:
     if client is None:
         return False
-    if isinstance(client, NonCallableMock) and (
-        "guardian_client" not in vars(client)
-        and "guardian_client" not in getattr(client, "_mock_children", {})
-    ):
-        return True
-    guardian = getattr(client, "guardian_client", None)
+    # Read instance dict first when available so unconfigured test doubles
+    # without an explicit guardian_client do not synthesize attributes on getattr.
+    if hasattr(client, "__dict__"):
+        guardian = vars(client).get("guardian_client")
+    else:
+        guardian = getattr(client, "guardian_client", None)
     if guardian is None:
         return True
     inspect_fn = getattr(guardian, "inspect", None)
@@ -47,8 +46,6 @@ def _is_pooled_client_alive(client: Any, *, timeout_s: float | None = None) -> b
             info = inspect_fn()
     except Exception:
         return False
-    if isinstance(guardian, NonCallableMock) and isinstance(info, NonCallableMock):
-        return True
     if not isinstance(info, dict):
         return False
     if info.get("status") == "error" or info.get("quarantined") is True:

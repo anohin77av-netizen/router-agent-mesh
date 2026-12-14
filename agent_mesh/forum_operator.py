@@ -3,11 +3,9 @@
 import argparse
 import hashlib
 import json
-import re
 import sqlite3
 import threading
 import time
-import unicodedata
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
@@ -19,7 +17,7 @@ from .forum_transport import SessionExpiredError
 from .bus_config import ScopedTokenRegistry
 from .codex_message_board_mcp import CodexMessageBoard
 from .forum_transport import DESKTOP, PROFILES, PreSendError, Transport, parse_reply, uses_acp
-from .events import redact_secrets
+from .redaction import redact_secrets, sanitize_detail as _shared_sanitize_detail
 
 DB = """
 CREATE TABLE IF NOT EXISTS forum_runs(
@@ -67,39 +65,9 @@ def tokens(text):
     return (len(text.encode("utf-8")) + 2) // 3 if text else 0
 
 
-_SECRET_KEYS = (
-    r"access_token|refresh_token|client_secret|api_key|session_id|password|passwd"
-    r"|signature|secret|token|auth|key"
-)
-_AUTH_RE = re.compile(
-    r"""(?i)\b(authorization)\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""
-)
-_BEARER_RE = re.compile(r"""(?i)\bbearer\s+(?!\[redacted\])[^\s,;"']+""")
-_KV_RE = re.compile(
-    r"""(?i)(["']?\b(?:"""
-    + _SECRET_KEYS
-    + r""")\b["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&"'}]+)"""
-)
-_FRAG_RE = re.compile(r"#(?=[0-9a-fA-F]{8,}\b)(?:[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*|[0-9]{16,})\b")
-
-
 def sanitize_detail(text, limit=280):
     """Short single-line secret-free description for UI/DB display."""
-    if text is None:
-        return ""
-    text = "".join(
-        " " if c.isspace() else c
-        for c in str(text)
-        if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf")
-    )
-    text = _AUTH_RE.sub(lambda m: m.group(1) + ": [redacted]", text)
-    text = _BEARER_RE.sub("Bearer [redacted]", text)
-    text = _KV_RE.sub(lambda m: m.group(1) + "[redacted]", text)
-    text = _FRAG_RE.sub("#[redacted]", text)
-    text = " ".join(text.split())
-    if len(text) > limit:
-        text = text[: max(0, limit - 1)].rstrip() + "…"
-    return text
+    return _shared_sanitize_detail(text, limit=limit, replacement="[redacted]")
 
 
 def migrate_runs(db):

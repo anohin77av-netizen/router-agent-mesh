@@ -29,8 +29,9 @@ import time
 from typing import Any
 
 from .bus_config import PrincipalIdentity, ScopedTokenRegistry
-from .events import redact_secrets
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION, negotiate_mcp_protocol_version
+from .mcp_stdio_base import extract_bearer as _bearer
+from .redaction import redact_secrets, redact_text
 from .gemini_desktop_ui_adapter import (
     DEFAULT_CHAT_PREFIX,
     GeminiDesktopUIAdapter,
@@ -69,15 +70,6 @@ _FORBIDDEN_MCP_KEYS = frozenset(
 )
 
 
-def _bearer(header: str | None) -> str:
-    if not isinstance(header, str):
-        return ""
-    stripped = header.strip()
-    if stripped.lower().startswith("bearer "):
-        return stripped[7:].strip()
-    return ""
-
-
 def _clip_utf8(text: str, max_bytes: int, marker: str = "...[TRUNCATED]") -> tuple[str, bool]:
     if max_bytes <= 0:
         return "", bool(text)
@@ -90,23 +82,6 @@ def _clip_utf8(text: str, max_bytes: int, marker: str = "...[TRUNCATED]") -> tup
     return raw[: max_bytes - len(marker_b)].decode("utf-8", errors="ignore") + marker, True
 
 
-_MK7_FALLBACK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----[\s\S]*?-----END [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----)"), "[REDACTED]"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
-    (re.compile(r"\bAIza[0-9A-Za-z\-_]{25,}\b|\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9\-_]{10,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)"), r"\1[REDACTED]\3"),
-    (
-        re.compile(
-            r"(?i)(['\"]?(?:api[_-]?key|password|passwd|secret|token|private[_-]?key)['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}{]{6,})"
-        ),
-        r"\1[REDACTED]",
-    ),
-)
-
-
 def _redact_mk7_text(text: str) -> str:
     cleaned = str(text)
     try:
@@ -114,21 +89,14 @@ def _redact_mk7_text(text: str) -> str:
 
         cleaned = redact(cleaned, generic=False)
     except Exception:
-        for pat, repl in _MK7_FALLBACK_PATTERNS:
-            cleaned = pat.sub(repl, cleaned)
-    return redact_secrets(cleaned)
+        pass
+    return redact_text(cleaned, replacement="[REDACTED]")
 
 
 def _redact_mk7_value(value: Any) -> Any:
     if isinstance(value, str):
         return _redact_mk7_text(value)
-    if isinstance(value, list):
-        return [_redact_mk7_value(v) for v in value]
-    if isinstance(value, tuple):
-        return [_redact_mk7_value(v) for v in value]
-    if isinstance(value, Mapping):
-        return {k: _redact_mk7_value(v) for k, v in value.items()}
-    return redact_secrets(value)
+    return redact_secrets(value, replacement="[REDACTED]")
 
 
 def _extract_desktop_context_text(desktop_context: str | Mapping[str, Any] | None) -> str:

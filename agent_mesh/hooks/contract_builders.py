@@ -125,6 +125,9 @@ def _compact_summary(description: str, *, max_words: int = 10, max_chars: int = 
     return summary
 
 
+MAX_INLINE_SCHEMA_ITEMS: int = 3
+
+
 def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
     valid_effects = [e.value for e in EffectClass if e != EffectClass.DISABLED]
     tools: list[dict[str, Any]] = [
@@ -135,8 +138,8 @@ def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
             "exposure": "eager",
             "effect": EffectClass.READ_ONLY.value,
             "description": (
-                "Compact 1-line index of allowed capabilities (filter by module, query, effect) "
-                "without loading full JSON schemas."
+                "Compact 1-line index of allowed capabilities (filter by module, query, effect). "
+                "Set include_schemas=true to inline input schemas when <= 3 items match."
             ),
             "inputSchema": {
                 "type": "object",
@@ -145,6 +148,14 @@ def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
                     "module": {"type": "string", "enum": sorted(VALID_CAPABILITY_MODULES)},
                     "query": {"type": "string", "maxLength": 128},
                     "effect": {"type": "string", "enum": valid_effects},
+                    "include_schemas": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            f"Inline full input_schema and limits when <= {MAX_INLINE_SCHEMA_ITEMS} "
+                            "capabilities match the filter."
+                        ),
+                    },
                 },
             },
         },

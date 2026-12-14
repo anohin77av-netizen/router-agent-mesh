@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+import difflib
+import json
+import threading
 from typing import Any
 
 from ..contracts.capability_catalog import CapabilityCatalog, CapabilityRecord, EffectClass
 from ..contracts.catalog_loader import compute_catalog_digest
-from .contract_builders import _build_meta_tools, _compact_summary, _normalize_allowed_modules
+from .contract_builders import (
+    MAX_INLINE_SCHEMA_ITEMS,
+    _build_meta_tools,
+    _compact_summary,
+    _normalize_allowed_modules,
+)
 from .contract_models import (
     VALID_CAPABILITY_MODULES,
     CapabilityHandler,
@@ -19,6 +28,123 @@ from .contract_scope import (
     effective_scopes,
     enforce_exposure_and_modules,
 )
+
+_VALIDATOR_CACHE_MAXSIZE: int = 256
+_VALIDATOR_CACHE_LOCK = threading.Lock()
+_VALIDATOR_CACHE: OrderedDict[tuple[str, str], Any] = OrderedDict()
+_EXAMPLE_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+_MAX_EXAMPLE_CHARS: int = 180
+
+
+def _get_cached_validator(cap: CapabilityRecord) -> Any:
+    """Return a thread-safe cached Draft202012Validator keyed by (canonical_id, schema_digest)."""
+    from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+
+    key = (cap.name_mapping.canonical_id, str(cap.schema_digest or ""))
+    with _VALIDATOR_CACHE_LOCK:
+        cached = _VALIDATOR_CACHE.get(key)
+        if cached is not None:
+            _VALIDATOR_CACHE.move_to_end(key)
+            return cached
+    validator = Draft202012Validator(cap.input_schema)
+    with _VALIDATOR_CACHE_LOCK:
+        _VALIDATOR_CACHE[key] = validator
+        _VALIDATOR_CACHE.move_to_end(key)
+        while len(_VALIDATOR_CACHE) > _VALIDATOR_CACHE_MAXSIZE:
+            _VALIDATOR_CACHE.popitem(last=False)
+    return validator
+
+
+def clear_validator_cache() -> None:
+    """Clear cached JSON Schema validators and generated examples (for tests/reloads)."""
+    with _VALIDATOR_CACHE_LOCK:
+        _VALIDATOR_CACHE.clear()
+        _EXAMPLE_CACHE.clear()
+
+
+def _sample_value_for_schema(prop_name: str, prop_schema: Any, *, depth: int = 0) -> Any:
+    if not isinstance(prop_schema, Mapping):
+        return "<value>"
+    if "const" in prop_schema:
+        return prop_schema["const"]
+    if "default" in prop_schema and prop_schema["default"] is not None:
+        return prop_schema["default"]
+    enum_vals = prop_schema.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        return enum_vals[0]
+    any_of = prop_schema.get("anyOf")
+    if isinstance(any_of, list) and any_of and depth < 2:
+        for branch in any_of:
+            if isinstance(branch, Mapping) and branch.get("type") != "null":
+                return _sample_value_for_schema(prop_name, branch, depth=depth + 1)
+    raw_type = prop_schema.get("type")
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if t != "null"]
+        raw_type = non_null[0] if non_null else "string"
+    if raw_type == "string":
+        low = prop_name.lower()
+        if "path" in low:
+            return "path/to/file.py"
+        if "url" in low:
+            return "https://example.com"
+        if "query" in low:
+            return "symbol_name"
+        if "task" in low:
+            return "task_001"
+        min_len = int(prop_schema.get("minLength") or 1)
+        return "x" * max(1, min(min_len, 4)) if min_len > 3 else "value"
+    if raw_type == "integer":
+        minimum = prop_schema.get("minimum")
+        return int(minimum) if isinstance(minimum, (int, float)) else 1
+    if raw_type == "number":
+        minimum = prop_schema.get("minimum")
+        return float(minimum) if isinstance(minimum, (int, float)) else 1.0
+    if raw_type == "boolean":
+        return True
+    if raw_type == "array":
+        min_items = int(prop_schema.get("minItems") or 0)
+        if min_items > 0 and depth < 2:
+            item_val = _sample_value_for_schema(prop_name, prop_schema.get("items"), depth=depth + 1)
+            return [item_val]
+        return []
+    if raw_type == "object":
+        return {}
+    return "value"
+
+
+def build_compact_example(input_schema: Mapping[str, Any], *, max_chars: int = _MAX_EXAMPLE_CHARS) -> str:
+    """Build a deterministic 1-line JSON example object satisfying required schema fields."""
+    properties = input_schema.get("properties")
+    props: Mapping[str, Any] = properties if isinstance(properties, Mapping) else {}
+    required = input_schema.get("required")
+    req_keys = [str(k) for k in required] if isinstance(required, list) else []
+    selected_keys = list(req_keys)
+    if not selected_keys and props:
+        selected_keys = [sorted(props.keys())[0]]
+    example_obj: dict[str, Any] = {}
+    for key in selected_keys:
+        if key in props:
+            example_obj[key] = _sample_value_for_schema(key, props[key])
+    rendered = json.dumps(example_obj, ensure_ascii=False, separators=(",", ":"))
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 3] + "..."
+    return rendered
+
+
+def _get_cached_example(cap: CapabilityRecord) -> str:
+    key = (cap.name_mapping.canonical_id, str(cap.schema_digest or ""))
+    with _VALIDATOR_CACHE_LOCK:
+        cached = _EXAMPLE_CACHE.get(key)
+        if cached is not None:
+            _EXAMPLE_CACHE.move_to_end(key)
+            return cached
+    rendered = build_compact_example(cap.input_schema)
+    with _VALIDATOR_CACHE_LOCK:
+        _EXAMPLE_CACHE[key] = rendered
+        _EXAMPLE_CACHE.move_to_end(key)
+        while len(_EXAMPLE_CACHE) > _VALIDATOR_CACHE_MAXSIZE:
+            _EXAMPLE_CACHE.popitem(last=False)
+    return rendered
 
 
 def get_exposed_tools_for_context(
@@ -106,11 +232,19 @@ def catalog_index(
     module: str | None = None,
     query: str | None = None,
     effect: str | None = None,
+    include_schemas: bool = False,
+    max_inline_schemas: int = MAX_INLINE_SCHEMA_ITEMS,
     modular_adapters_enabled: bool = False,
     default_allowed_modules: tuple[str, ...] | None = None,
     role_default_scopes: Mapping[str, tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
-    """Level-2 meta-method: 1-line index of allowed capabilities without full schemas."""
+    """Level-2 meta-method: 1-line index of allowed capabilities (optional inline schemas when <= max_inline_schemas)."""
+    if not isinstance(include_schemas, bool):
+        raise ContractHookRejection(
+            -32602,
+            "INVALID_INCLUDE_SCHEMAS",
+            "include_schemas must be a boolean",
+        )
     eff_digest = catalog_digest if catalog_digest is not None else compute_catalog_digest(catalog)
     eff_role = str(principal_role or "anonymous")
     eff_hop = int(hop_depth or 0)
@@ -163,6 +297,7 @@ def catalog_index(
         query_norm = q_clean if q_clean else None
 
     items: list[dict[str, Any]] = []
+    matched_records: list[CapabilityRecord] = []
     for rec in catalog.records:
         if rec.effect == EffectClass.DISABLED:
             continue
@@ -204,6 +339,7 @@ def catalog_index(
             if query_norm not in haystack:
                 continue
 
+        matched_records.append(rec)
         items.append(
             {
                 "canonical_id": rec.name_mapping.canonical_id,
@@ -215,12 +351,30 @@ def catalog_index(
             }
         )
 
-    return {
+    response: dict[str, Any] = {
         "catalog_version": catalog.catalog_version,
         "catalog_digest": eff_digest,
         "count": len(items),
         "items": items,
     }
+    if include_schemas:
+        limit = max(1, int(max_inline_schemas))
+        if len(items) <= limit:
+            for item, rec in zip(items, matched_records):
+                item["schema_digest"] = rec.schema_digest
+                item["input_schema"] = rec.input_schema
+                item["limits"] = {
+                    "default_timeout_s": rec.limits.default_timeout_s,
+                    "max_timeout_s": rec.limits.max_timeout_s,
+                }
+            response["schemas_included"] = True
+        else:
+            response["schemas_included"] = False
+            response["schemas_omitted_reason"] = (
+                f"Matched {len(items)} capabilities (limit={limit}); "
+                "narrow query/module filter or call mesh_capability_schema."
+            )
+    return response
 
 
 def capability_schema(
@@ -352,10 +506,8 @@ def dispatch_capability_handler(
 
 
 def validate_modular_arguments(cap: CapabilityRecord, arguments: dict[str, Any]) -> None:
-    from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
-
     schema = cap.input_schema
-    validator = Draft202012Validator(schema)
+    validator = _get_cached_validator(cap)
     first = min(
         validator.iter_errors(arguments),
         key=lambda err: (
@@ -367,7 +519,18 @@ def validate_modular_arguments(cap: CapabilityRecord, arguments: dict[str, Any])
     )
     if "_approval" in arguments or first is not None:
         required = ", ".join(sorted(schema.get("required", [])))
-        properties = ", ".join(sorted(schema.get("properties", {})))
+        prop_names = sorted(str(k) for k in schema.get("properties", {}))
+        properties = ", ".join(prop_names)
+        typo_hint = ""
+        if isinstance(arguments, dict) and prop_names:
+            unknown_keys = sorted(set(arguments.keys()) - set(prop_names) - {"_approval"})
+            suggestions: list[str] = []
+            for bad_key in unknown_keys[:3]:
+                matches = difflib.get_close_matches(bad_key, prop_names, n=1, cutoff=0.6)
+                if matches:
+                    suggestions.append(f"{bad_key!r}->{matches[0]!r}")
+            if suggestions:
+                typo_hint = f" Did you mean: {', '.join(suggestions)}?"
         detail = ""
         if first is not None:
             err_path = ".".join(str(part) for part in first.absolute_path)
@@ -375,18 +538,43 @@ def validate_modular_arguments(cap: CapabilityRecord, arguments: dict[str, Any])
             if len(raw_detail) > 200:
                 raw_detail = raw_detail[:197] + "..."
             detail = f" Detail: {raw_detail}."
+        example = _get_cached_example(cap)
         raise ContractHookRejection(
             -32602,
             "INPUT_SCHEMA_INVALID",
             f"Invalid arguments for {cap.name_mapping.canonical_id}. "
-            f"Required [{required}]. Allowed properties [{properties}].{detail}",
+            f"Required [{required}]. Allowed properties [{properties}].{typo_hint}{detail} "
+            f"Example: {example}",
         )
 
 
+def inject_workspace_argument(
+    cap: CapabilityRecord,
+    arguments: dict[str, Any],
+    *,
+    worktree_path: str | None,
+) -> dict[str, Any]:
+    """Return arguments with validated worktree_path injected into 'workspace' when omitted."""
+    if not worktree_path:
+        return arguments
+    props = cap.input_schema.get("properties")
+    if not isinstance(props, Mapping) or "workspace" not in props:
+        return arguments
+    current = arguments.get("workspace")
+    if isinstance(current, str) and current.strip():
+        return arguments
+    updated = dict(arguments)
+    updated["workspace"] = worktree_path
+    return updated
+
+
 __all__ = [
+    "build_compact_example",
     "capability_schema",
     "catalog_index",
+    "clear_validator_cache",
     "dispatch_capability_handler",
     "get_exposed_tools_for_context",
+    "inject_workspace_argument",
     "validate_modular_arguments",
 ]

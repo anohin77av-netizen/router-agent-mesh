@@ -77,10 +77,13 @@ SCOPE_PUBLIC = frozenset(
 
 DISCOVERY_PUBLIC = frozenset(
     {
+        "build_compact_example",
         "capability_schema",
         "catalog_index",
+        "clear_validator_cache",
         "dispatch_capability_handler",
         "get_exposed_tools_for_context",
+        "inject_workspace_argument",
         "validate_modular_arguments",
     }
 )
