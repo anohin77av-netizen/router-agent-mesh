@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .bus_config import PrincipalIdentity, ScopedTokenRegistry
 from .events import redact_secrets
+from .mcp_stdio_base import extract_bearer as _bearer
 from .handoff_adapter import (
     HandoffAdapter,
     HandoffConflictError,
@@ -33,15 +34,6 @@ DEFAULT_ALLOWED_ORIGINS = frozenset({"https://gemini.google.com"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_BODY_BYTES = 1024 * 1024
 MAX_LONG_POLL_S = 25.0
-
-
-def _bearer(header: str | None) -> str:
-    if not isinstance(header, str):
-        return ""
-    stripped = header.strip()
-    if stripped.lower().startswith("bearer "):
-        return stripped[7:].strip()
-    return ""
 
 
 def _normalize_headers(headers: dict[str, str] | Any) -> dict[str, str]:

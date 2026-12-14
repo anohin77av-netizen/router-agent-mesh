@@ -1667,8 +1667,24 @@ class MK4A2AGateway:
                         if hook_snap is not None and "_snapshot" in inspect.signature(self.contract_hook.dispatch_capability).parameters
                         else {}
                     )
+                    direct_payload = payload
+                    if (
+                        dispatch_ctx.modular_adapters_enabled
+                        and dispatch_ctx.capability is not None
+                        and dispatch_ctx.capability.exposure == "eager"
+                        and not isinstance(payload.get("arguments"), dict)
+                    ):
+                        _direct_meta_keys = {
+                            "capability", "skill", "deadline_s", "worktree_path",
+                            "workspace_id", "permit_id", "_task_id",
+                        }
+                        direct_payload = {
+                            "capability": dispatch_ctx.canonical_id,
+                            "arguments": {k: v for k, v in payload.items() if k not in _direct_meta_keys},
+                            "metadata": metadata,
+                        }
                     result_data = self.contract_hook.dispatch_capability(
-                        dispatch_ctx, payload, **dispatch_kwargs,
+                        dispatch_ctx, direct_payload, **dispatch_kwargs,
                     )
                 else:
                     raise QwenTransportError(f"Unknown skill: {skill!r}")
@@ -1856,6 +1872,7 @@ class MK4A2AGateway:
                 module=params.get("module"),
                 query=params.get("query"),
                 effect=params.get("effect"),
+                include_schemas=params.get("include_schemas", False),
             )
         except Exception as exc:
             rpc_err = _rpc_error_from_exception(req_id, exc)
@@ -2700,6 +2717,7 @@ def create_a2a_http_server(
         *,
         catalog_schema: bool = False,
         exposed_tools_schema: bool = False,
+        catalog_index_schema: bool = False,
     ):
         public = redact_secrets(value)
         if (
@@ -2734,6 +2752,37 @@ def create_a2a_http_server(
                     for schema_key in ("inputSchema", "outputSchema"):
                         if schema_key in orig_tool:
                             pub_tool[schema_key] = orig_tool[schema_key]
+        if (
+            catalog_index_schema
+            and isinstance(value, dict)
+            and isinstance(value.get("result"), dict)
+            and isinstance(public, dict)
+            and isinstance(public.get("result"), dict)
+        ):
+            def _restore_index_items(orig_obj: Any, pub_obj: Any) -> None:
+                if not (isinstance(orig_obj, dict) and isinstance(pub_obj, dict)):
+                    return
+                orig_items = orig_obj.get("items")
+                pub_items = pub_obj.get("items")
+                if isinstance(orig_items, list) and isinstance(pub_items, list):
+                    for orig_item, pub_item in zip(orig_items, pub_items):
+                        if isinstance(orig_item, dict) and isinstance(pub_item, dict):
+                            if "input_schema" in orig_item:
+                                pub_item["input_schema"] = orig_item["input_schema"]
+
+            _restore_index_items(value["result"], public["result"])
+            _restore_index_items(
+                value["result"].get("structuredContent"),
+                public["result"].get("structuredContent"),
+            )
+            if (
+                isinstance(value["result"].get("content"), list)
+                and isinstance(public["result"].get("content"), list)
+                and isinstance(value["result"].get("structuredContent"), dict)
+            ):
+                for orig_c, pub_c in zip(value["result"]["content"], public["result"]["content"]):
+                    if isinstance(orig_c, dict) and isinstance(pub_c, dict) and orig_c.get("type") == "text":
+                        pub_c["text"] = orig_c["text"]
         return status, {"Content-Type": "application/json"}, json.dumps(public).encode("utf-8")
 
     def health(method, path, headers, body):
@@ -2891,7 +2940,16 @@ def create_a2a_http_server(
                 req_path == "/mcp"
                 and rpc_method == "tools/call"
                 and isinstance(req_params, dict)
-                and req_params.get("name") == "mesh.capability_schema"
+                and req_params.get("name") in {"mesh.capability_schema", "mesh_capability_schema"}
+            )
+        )
+        is_catalog_index = isinstance(rpc_method, str) and (
+            rpc_method in {"mesh.catalog_index", "mesh/catalog_index"}
+            or (
+                req_path == "/mcp"
+                and rpc_method == "tools/call"
+                and isinstance(req_params, dict)
+                and req_params.get("name") in {"mesh.catalog_index", "mesh_catalog_index"}
             )
         )
         is_exposed_tools = isinstance(rpc_method, str) and rpc_method in {
@@ -2901,6 +2959,7 @@ def create_a2a_http_server(
             result,
             catalog_schema=is_catalog_schema,
             exposed_tools_schema=is_exposed_tools,
+            catalog_index_schema=is_catalog_index,
         )
 
     registry.register(McpAppModule(name="gateway", routes=[RouteSpec("GET", "/health")], handler=health))

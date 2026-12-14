@@ -166,6 +166,39 @@ def _observe_handle(api, handle: int, identity: ProcessIdentity) -> ProcessObser
                               actual, api.exit_code(handle))
 
 
+def query_process_create_time_raw(pid: int) -> int:
+    """Cross-platform integer process creation timestamp (FILETIME 100ns on Windows, /proc ticks on Linux).
+
+    Returns 0 when the process is absent, inaccessible, or pid is invalid.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return 0
+    if os.name == "nt":
+        try:
+            api = WindowsProcessApi()
+            handle = api.open_process(pid, terminate=False)
+            try:
+                return int(api.creation_time(handle))
+            finally:
+                api.kernel.CloseHandle(handle)
+        except Exception:
+            return 0
+    try:
+        from .posix_containment import observe_posix_process
+
+        obs = observe_posix_process(pid)
+        return int(obs.identity.creation_time) if obs.state is ProcessState.RUNNING else 0
+    except Exception:
+        return 0
+
+
+def filetime_to_unix_seconds(filetime_100ns: int) -> float | None:
+    """Convert Windows 100ns FILETIME integer to Unix epoch seconds."""
+    if filetime_100ns <= 0:
+        return None
+    return (float(filetime_100ns) / 10_000_000.0) - 11644473600.0
+
+
 def observe_process(identity: ProcessIdentity, *, _api=None) -> ProcessObservation:
     """Query a PID without ever converting failed queries into death evidence."""
     if not isinstance(identity, ProcessIdentity) or not identity.valid:

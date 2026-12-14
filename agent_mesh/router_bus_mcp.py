@@ -12,6 +12,7 @@ from . import forum
 from .bus_config import PrincipalIdentity, ScopedTokenRegistry
 from .codex_message_board_mcp import CodexMessageBoard
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION, negotiate_mcp_protocol_version
+from .mcp_stdio_base import extract_bearer as _extract_bearer
 from .runtime_config import is_leaf_context, RuntimeConfig, add_runtime_arguments, config_from_namespace
 
 MCP_PROTOCOL_VERSION = LATEST_MCP_PROTOCOL_VERSION
@@ -93,15 +94,6 @@ _FORBIDDEN_OVERRIDE_KEYS = frozenset({
     "principal",
 })
 _IDENTITY_SPOOF_KEYS = ("sender", "sender_owner", "owner_id", "from")
-
-
-def _extract_bearer(header: Optional[str]) -> str:
-    if not isinstance(header, str):
-        return ""
-    stripped = header.strip()
-    if stripped.lower().startswith("bearer "):
-        return stripped[7:].strip()
-    return ""
 
 
 def _require_clean_str(value: Any, field_name: str, *, max_len: int = 4096) -> str:

@@ -122,29 +122,9 @@ def _win32_process_create_time(pid: int) -> float | None:
     """Process creation time as Unix seconds, or None when the pid is not alive."""
     if os.name != "nt" or pid <= 0:
         return None
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
-        return None
-    try:
-        creation = ctypes.c_ulonglong(0)
-        exit_t = ctypes.c_ulonglong(0)
-        kernel_t = ctypes.c_ulonglong(0)
-        user_t = ctypes.c_ulonglong(0)
-        ok = kernel32.GetProcessTimes(
-            handle,
-            ctypes.byref(creation),
-            ctypes.byref(exit_t),
-            ctypes.byref(kernel_t),
-            ctypes.byref(user_t),
-        )
-        if not ok or not creation.value:
-            return None
-        return (float(creation.value) / 10_000_000.0) - 11644473600.0
-    except Exception:
-        return None
-    finally:
-        kernel32.CloseHandle(handle)
+    from .process_control import filetime_to_unix_seconds, query_process_create_time_raw
+
+    return filetime_to_unix_seconds(query_process_create_time_raw(pid))
 
 
 def _process_create_time(pid: int) -> float | None:
