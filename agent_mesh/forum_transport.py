@@ -420,6 +420,18 @@ if(!$placeholder){exit 2}"""
                 raise TimeoutError("task unresolved")
             time.sleep(2)
             r = self.rpc("tasks/get", dict(id=task), task)
+        return self._acp_result(name, task, r, session)
+
+    def recover_acp(self, name, task):
+        """Read an existing run without sending or resuming a task."""
+        if is_leaf_context() or not uses_acp(name) or not re.fullmatch(r"forum-[a-f0-9]{32}", task):
+            raise PermissionError("top-level ACP recovery only")
+        r = self.rpc("tasks/get", {"id": task}, task)
+        if r.get("id") != task:
+            raise ValueError("unexpected task")
+        return self._acp_result(name, task, r, None)
+
+    def _acp_result(self, name, task, r, session):
         if r["status"]["state"] != "completed":
             if session and expired([r["status"], r.get("error_cause"), r.get("error")]):
                 raise SessionExpiredError("session expired")

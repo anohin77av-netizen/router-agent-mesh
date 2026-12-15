@@ -159,7 +159,7 @@ def validate(a, write):
     check(1 <= a.get("limit", 40) <= 100, "limit must be 1..100")
 
 
-def call(board, principal, args, write, *, roles=None, proof=None):
+def call(board, principal, args, write, *, roles=None, proof=None, before_write=None):
     review_only = principal.has_scope("forum:review") and not principal.has_scope("board:write")
     if not principal.has_scope("board:read") or (write and not (principal.has_scope("board:write") or review_only)):
         raise PermissionError("missing board scope")
@@ -184,6 +184,8 @@ def call(board, principal, args, write, *, roles=None, proof=None):
         if prior:
             check(prior["digest"] == digest, "key reused with different request")
             return json.loads(prior["response"])
+        if before_write is not None:
+            before_write(db)
         result = f.write()
         db.execute(
             "INSERT INTO forum_receipts VALUES(?,?,?,?)", (actor, args["key"], digest, json.dumps(result))
