@@ -27,7 +27,14 @@ from agent_mesh.windows_job import WindowsJob  # noqa: E402
 _NONCE = re.compile(r"\A[a-zA-Z0-9_-]{8,128}\Z")
 
 
-def _create_containment_job(job_name):
+def _create_containment_job(job_name, raw_limits=None):
+    if raw_limits is not None:
+        from agent_mesh.windows_sandbox_boundary import WindowsJobResourceLimits
+
+        if os.name != "nt" or not isinstance(raw_limits, dict):
+            raise ValueError("Invalid Windows job configuration")
+        limits = WindowsJobResourceLimits(**raw_limits)
+        return WindowsJob(job_name, limits=limits)
     if os.name == "nt":
         return WindowsJob(job_name)
     from agent_mesh.posix_containment import PosixContainmentJob
@@ -161,7 +168,13 @@ def run_guardian(root: Path) -> int:
     registry_job_id: str | None = None
     started = time.monotonic()
     try:
-        job = _create_containment_job(job_name)
+        if "boundary_policy_digest" in cfg:
+            if not cfg.get("job_limits"):
+                raise ValueError("Missing Windows job limits")
+            job = _create_containment_job(job_name, cfg["job_limits"])
+            result["boundary_policy_digest"] = cfg["boundary_policy_digest"]
+        else:
+            job = _create_containment_job(job_name)
         meta = {"version": 1, "nonce": nonce, "job_name": job_name, "pid": identity.pid,
                 "create_time": identity.creation_time, "child_pid": None, "child_create_time": None,
                 "phase": "ready", "containment": containment_mode(),

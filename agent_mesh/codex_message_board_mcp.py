@@ -124,6 +124,7 @@ class CodexMessageBoard:
         artifact_path: Optional[str] = None,
         tags: Optional[List[str]] = None,
         ttl_s: Optional[float] = None,
+        deduplicate: bool = False,
     ) -> Dict[str, Any]:
         if not channel or not summary:
             raise ValueError("channel and summary are required")
@@ -135,6 +136,18 @@ class CodexMessageBoard:
         with self._lock:
             with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
                 db.execute("PRAGMA busy_timeout=10000")
+                if deduplicate and role == "worker":
+                    db.execute("BEGIN IMMEDIATE")
+                    old = db.execute(
+                        """SELECT seq,msg_id,created_at,expires_at FROM board_messages
+                        WHERE sender=? AND role=? AND channel=? AND summary=? AND artifact_path IS ?
+                        AND tags_json=? AND created_at>=? AND expires_at>? ORDER BY seq DESC LIMIT 1""",
+                        (sender, role, channel, summary, artifact_path, tags_json, now - 60, now),
+                    ).fetchone()
+                    if old:
+                        return dict(seq=old[0], msg_id=old[1], channel=channel, sender=sender, role=role,
+                                    summary=summary, artifact_path=artifact_path, tags=list(tags or []),
+                                    created_at=old[2], expires_at=old[3], duplicate=True)
                 cur = db.execute(
                     """
                     INSERT INTO board_messages (
@@ -270,6 +283,7 @@ class CodexMessageBoard:
         artifact_path: Optional[str] = None,
         artifact_sha256: Optional[str] = None,
         ttl_s: float = 3600.0,
+        deduplicate: bool = False,
     ) -> Dict[str, Any]:
         if not recipient or not summary or not sender_owner:
             raise ValueError("recipient, summary, and sender_owner are required")
@@ -281,6 +295,21 @@ class CodexMessageBoard:
             with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
                 db.execute("PRAGMA busy_timeout=10000")
                 db.execute("BEGIN IMMEDIATE")
+                if deduplicate:
+                    old = db.execute(
+                        """SELECT msg_id, seq, created_at, expires_at FROM inbox_messages
+                        WHERE sender_owner=? AND recipient=? AND channel=? AND task_id IS ? AND summary=?
+                        AND artifact_path IS ? AND artifact_sha256 IS ? AND status='pending'
+                        AND created_at>=? AND expires_at>? ORDER BY seq DESC LIMIT 1""",
+                        (sender_owner, recipient, channel, task_id, summary, artifact_path, artifact_sha256,
+                         now - 60, now),
+                    ).fetchone()
+                    if old:
+                        return dict(msg_id=old[0], seq=old[1], created_at=old[2], expires_at=old[3],
+                                    sender_owner=sender_owner, recipient=recipient, channel=channel,
+                                    task_id=task_id, summary=summary, artifact_path=artifact_path,
+                                    artifact_sha256=artifact_sha256, status="pending", delivery_id=None,
+                                    delivery_count=0, lease_until=None, acked_at=None, duplicate=True)
                 row = db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM inbox_messages").fetchone()
                 seq = int(row[0]) if row and row[0] else 1
                 db.execute(

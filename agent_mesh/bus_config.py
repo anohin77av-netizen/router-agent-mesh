@@ -101,6 +101,7 @@ class ScopedTokenRegistry:
             "inbox:lease",
             "inbox:ack",
         },
+        "reviewer": {"task:get", "board:read", "forum:review", "health:read"},
         "observer": {
             "task:get",
             "task:list",
@@ -215,6 +216,16 @@ class ScopedTokenRegistry:
             max_depth=max_depth,
             owner_id=owner_id,
         )
+
+    def forum_roles(self) -> dict[str, str]:
+        """Resolve local assignment candidates without returning credentials."""
+        roles = {}
+        for role, token in list(self.tokens_by_role.items()) + list(getattr(self, "_extra", [])):
+            scopes = self.scopes_by_role.get(role, set())
+            if "board:read" in scopes and ("forum:review" in scopes or {"board:write", "inbox:send"} <= scopes):
+                key = _token_owner_key(token)
+                roles[self._owners_by_token_key.get(key, key)] = role
+        return roles
 
     def get_token_for_role(self, role: str) -> str:
         """Return bearer token for a role (operator/worker/observer/chatgpt_web)."""

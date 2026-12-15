@@ -51,6 +51,9 @@ PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
+JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
+JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x00000400
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 
 JobObjectBasicAccountingInformation = 1
@@ -237,8 +240,23 @@ class WindowsJobApi:
         return int(raw_val)
 
     def set_kill_on_job_close(self, handle: int) -> None:
+        self.set_job_limits(handle, None)
+
+    def set_job_limits(self, handle: int, limits) -> None:
         info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if limits is not None:
+            if limits.active_process_limit is not None:
+                flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                info.BasicLimitInformation.ActiveProcessLimit = limits.active_process_limit
+            if limits.job_memory_limit_bytes is not None:
+                if limits.job_memory_limit_bytes > SIZE_T(-1).value:
+                    raise ValueError("Memory limit exceeds SIZE_T")
+                flags |= JOB_OBJECT_LIMIT_JOB_MEMORY
+                info.JobMemoryLimit = limits.job_memory_limit_bytes
+            if limits.die_on_unhandled_exception:
+                flags |= JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        info.BasicLimitInformation.LimitFlags = flags
         if not self.kernel.SetInformationJobObject(
             handle,
             JobObjectExtendedLimitInformation,
@@ -505,6 +523,7 @@ class WindowsJob:
         self,
         name: str | None = None,
         *,
+        limits=None,
         _api: WindowsJobApi | None = None,
         _process_api: WindowsProcessApi | None = None,
     ):
@@ -513,7 +532,10 @@ class WindowsJob:
         self._process_api = _process_api
         self._handle: int | None = self._api.create_job_object(name)
         try:
-            self._api.set_kill_on_job_close(self._handle)
+            if limits is None:
+                self._api.set_kill_on_job_close(self._handle)
+            else:
+                self._api.set_job_limits(self._handle, limits)
         except Exception:
             try:
                 self._api.close_handle(self._handle)

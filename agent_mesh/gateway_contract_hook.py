@@ -738,17 +738,26 @@ class GatewayContractHook:
     ) -> list[dict[str, Any]]:
         """Build filtered tools/list for a session context (eager + operator_only + 2 meta-tools)."""
         snap = self._policy_snapshot
-        return _get_exposed_tools_for_context_impl(
+        scopes = None if principal_scopes is None else tuple(principal_scopes)
+        tools = _get_exposed_tools_for_context_impl(
             catalog=snap.catalog,
             allowed_modules=allowed_modules,
             principal_role=principal_role,
-            principal_scopes=principal_scopes,
+            principal_scopes=scopes,
             hop_depth=hop_depth,
             include_meta_tools=include_meta_tools,
             modular_adapters_enabled=snap.modular_adapters_enabled,
             default_allowed_modules=self.default_allowed_modules,
             role_default_scopes=self._role_default_scopes,
         )
+
+        if include_meta_tools and scopes and allowed_modules is None and self.default_allowed_modules is None:
+            from .router_bus_mcp import _CONTROL_PLANE_TOOL_DEFS, _TOOL_SCOPES
+
+            names = {t["name"] for t in tools}
+            tools.extend(t for t in _CONTROL_PLANE_TOOL_DEFS
+                         if t["name"] not in names and _TOOL_SCOPES[t["name"]] in scopes)
+        return tools
 
     def catalog_index(
         self,

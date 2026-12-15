@@ -23,6 +23,15 @@ from .windows_job import inspect_named_job
 _NONCE = re.compile(r"\A[a-zA-Z0-9_-]{8,128}\Z")
 
 
+def _read_boundary_output(path: Path, limit: int = 1024 * 1024) -> tuple[bytes, bool]:
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except FileNotFoundError:
+        return b"", False
+    return data[:limit], len(data) > limit
+
+
 def _read_bytes(path: Path) -> bytes:
     try:
         return path.read_bytes()
@@ -85,7 +94,8 @@ class ExecutionManager:
         return root
 
     def execute(self, argv, *, cwd, deadline_s, cancel_event=None, on_started=None,
-                extra_env=None, drop_env=None, attempt=None, stdin_bytes: bytes | None = None) -> QwenTransportResult:
+                extra_env=None, drop_env=None, attempt=None, stdin_bytes: bytes | None = None,
+                sandbox_policy=None) -> QwenTransportResult:
         if os.name == "posix":
             from . import posix_containment
 
@@ -98,6 +108,22 @@ class ExecutionManager:
         from .bus_clocks import validate_budget
         eff = validate_budget(deadline_s, default_s=120.0, policy_max_s=3600.0, source="execution")
         deadline_s = eff.budget_s
+        spec = None
+        if sandbox_policy is not None:
+            from dataclasses import replace
+            from .windows_sandbox_boundary import prepare_windows_launch
+
+            if os.name != "nt":
+                raise UnsupportedPlatformError("Windows sandbox policy requires Windows")
+            if Path(sandbox_policy.workspace).resolve() != self.workspace:
+                raise ValueError("Sandbox workspace differs from execution workspace")
+            if sandbox_policy.state_dir is not None and Path(sandbox_policy.state_dir).resolve() != self.state_dir:
+                raise ValueError("Sandbox state_dir differs from execution state_dir")
+            policy = replace(sandbox_policy, state_dir=self.state_dir)
+            spec = prepare_windows_launch(argv, cwd, policy, extra_env=extra_env, drop_env=drop_env)
+            argv, cwd = list(spec.argv), spec.cwd
+            extra_env, drop_env = spec.extra_env, spec.drop_env
+            deadline_s = min(deadline_s, spec.deadline_s)
         cwd = Path(cwd).resolve()
         allowed_roots: list[Path] = [self.workspace]
         for raw_root in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
@@ -128,6 +154,10 @@ class ExecutionManager:
                "execution_budget_s": float(deadline_s), "drop_env": list(drop_env or []),
                "env": dict(extra_env or {}), "guardian_script": str(Path(__file__).with_name("guardian.py")),
                **({"stdin_file": stdin_file} if stdin_file is not None else {})}
+        if spec is not None:
+            from dataclasses import asdict
+            cfg["job_limits"] = asdict(spec.job_limits)
+            cfg["boundary_policy_digest"] = spec.policy_digest
         atomic_json(root / "spawn_argv.json", cfg)
         if cancel_event is not None and cancel_event.is_set():
             return QwenTransportResult(130, b"", b"canceled before dispatch", {
@@ -320,6 +350,12 @@ class ExecutionManager:
             exit_code=exit_code if type(exit_code) is int else None,
             still_running=outcome == "running",
         )
+        if "boundary_policy_digest" in result or (read_json(root / "spawn_argv.json") or {}).get("boundary_policy_digest"):
+            out, out_cut = _read_boundary_output(root / "child_stdout.bin")
+            err, err_cut = _read_boundary_output(root / "child_stderr.bin")
+            execution.update(stdout_truncated=out_cut, stderr_truncated=err_cut)
+            self.last_run_report.update(execution)
+            return QwenTransportResult(code, out, err, execution)
         return QwenTransportResult(code, _read_bytes(root / "child_stdout.bin"),
                                    _read_bytes(root / "child_stderr.bin"), execution)
 

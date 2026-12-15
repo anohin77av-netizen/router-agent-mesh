@@ -9,6 +9,7 @@ import uuid
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from . import forum
+from .board_delta import BoardRevisions
 from .bus_config import PrincipalIdentity, ScopedTokenRegistry
 from .codex_message_board_mcp import CodexMessageBoard
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION, negotiate_mcp_protocol_version
@@ -44,14 +45,16 @@ _BOARD_INBOX_TOOL_SCOPES: tuple[tuple[str, str], ...] = (
     ("forum_read", "board:read"),
     ("forum_write", "board:write"),
     ("board_read", "board:read"),
+    ("board_summary", "board:read"),
     ("board_post", "board:write"),
     ("board_claim_task", "board:claim"),
     ("inbox_send", "inbox:send"),
     ("inbox_lease", "inbox:lease"),
     ("inbox_ack", "inbox:ack"),
 )
-# Control-plane tools. Deliberately NOT part of RouterBusMcpServer.TOOLS: the
-# legacy /mcp listing (10 tools) and the 42-capability WP3 catalog stay frozen.
+# Discovery is additive. Keep the legacy dispatch table and WP3 catalog unchanged.
+_TOOL_SCOPES = dict(_BOARD_INBOX_TOOL_SCOPES, tasks_wait_any="task:get", get_task="task:get",
+                    cancel_task="task:cancel", delegate_cli_agent="task:send", isolated_worktree_task="task:send")
 _CONTROL_PLANE_TOOL_DEFS: tuple[dict[str, Any], ...] = (
     {
         "name": "tasks_wait_any",
@@ -74,6 +77,8 @@ _CONTROL_PLANE_TOOL_DEFS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "channel": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+                "since_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$",
+                                   "description": "Previous revision for this view. On reset replace the snapshot."},
             },
         },
     },
@@ -236,6 +241,10 @@ class RouterBusMcpServer:
                     "agent": {"type": "string", "description": "Preferred CLI profile (qwen, dsh, grok, cursor)"},
                     "task_id": {"type": "string"},
                     "prompt": {"type": "string"},
+                    "context_level": {"enum": ["L0_compact", "L0", "L1"]},
+                    "context_tokens": {"type": "integer", "minimum": 300, "maximum": 800,
+                                       "description": "L0_compact only (default 600)"},
+                    "context_pack_uri": {"type": "string", "description": "mesh://tasks/<owned-id>/summary"},
                     "base_ref": {"type": "string", "default": "HEAD"},
                     "verify_argv": {"type": "array", "items": {"type": "string"}},
                     "verification": {
@@ -381,6 +390,7 @@ class RouterBusMcpServer:
         modular_mcp_tools: bool | None = None,
         contract_hook: Any = None,
     ) -> None:
+        self._revisions = BoardRevisions()
         self.config = config
         if config is not None and gateway_url == "http://127.0.0.1:4940" and getattr(config, "gateway_url", None):
             self.gateway_url = config.gateway_url.rstrip("/")
@@ -388,7 +398,12 @@ class RouterBusMcpServer:
             self.gateway_url = gateway_url.rstrip("/")
 
         if bearer_token is None:
-            if self._is_leaf():
+            if getattr(config, "role", None) == "reviewer":
+                try:
+                    bearer_token = config.read_token()
+                except (OSError, ValueError):
+                    bearer_token = ""
+            elif self._is_leaf():
                 bearer_token = ""
             elif config is not None:
                 try:
@@ -501,7 +516,29 @@ class RouterBusMcpServer:
         self._validate_principal_args(principal, arguments)
 
         if name in ("forum_read", "forum_write"):
-            result = forum.call(self.board, principal, arguments, name == "forum_write")
+            roles = None
+            if self.token_registry and arguments.get("action") in ("assign", "reroute"):
+                roles = self.token_registry.forum_roles()
+
+            def proof(run_id: str, digest: str) -> bool:
+                if not principal.has_scope("task:get") or self._gateway_dispatch_fn is None:
+                    return False
+                reply = self._gateway_dispatch_fn(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": run_id}},
+                    authorization=f"Bearer {principal.token}",
+                )
+                rec = reply.get("result") or {}
+                if (rec.get("id") != run_id or rec.get("outcome") != "completed"
+                        or rec.get("stop_confirmed") is not True or rec.get("cleanup_state") != "verified"):
+                    return False
+                for artifact in rec.get("artifacts", []):
+                    for part in artifact.get("parts", []):
+                        data = part.get("data") or {}
+                        if digest and digest in (data.get("artifact_sha256"), data.get("sha256_stdout")):
+                            return True
+                return False
+
+            result = forum.call(self.board, principal, arguments, name == "forum_write", roles=roles, proof=proof)
             return {"untrusted_data": True, "untrusted_data_notice": _UNTRUSTED_BOARD_NOTICE, **result}
 
         if name == "board_post":
@@ -527,6 +564,7 @@ class RouterBusMcpServer:
                 summary=summary,
                 artifact_path=artifact_path,
                 tags=tags,
+                deduplicate=principal.role == "worker",
                 ttl_s=ttl_s,
             )
 
@@ -580,6 +618,7 @@ class RouterBusMcpServer:
                 recipient=recipient,
                 summary=summary,
                 sender_owner=principal.owner_id,
+                deduplicate=principal.role == "worker",
                 channel=channel,
                 task_id=task_id,
                 artifact_path=artifact_path,
@@ -653,6 +692,11 @@ class RouterBusMcpServer:
         limit = arguments.get("limit", 10)
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
             raise ValueError("limit must be an integer in [1, 50]")
+        since = arguments.get("since_revision")
+        if "since_revision" in arguments and (
+            not isinstance(since, str) or not re.fullmatch(r"[0-9a-f]{64}", since)
+        ):
+            raise ValueError("invalid since_revision")
         board = getattr(self, "message_board", None) or self.board
         db_path = getattr(board, "db_path", None)
         now = time.time()
@@ -665,10 +709,11 @@ class RouterBusMcpServer:
         channels: Dict[str, int] = {}
         claims: list[Dict[str, Any]] = []
         inbox: Dict[str, int] = {}
-        inbox_scope = "own" if principal.role == "worker" else "all"
+        inbox_scope = "own" if principal.role in {"worker", "reviewer"} else "all"
         if db_path is not None:
             with closing(sqlite3.connect(str(db_path), timeout=10)) as db:
                 db.execute("PRAGMA busy_timeout=10000")
+                db.execute("BEGIN")
                 post_sql = (
                     "SELECT seq, msg_id, channel, sender, role, summary, artifact_path, created_at "
                     "FROM board_messages WHERE expires_at > ?"
@@ -691,7 +736,7 @@ class RouterBusMcpServer:
                     channels[str(ch)] = int(cnt)
                 for r in db.execute(
                     "SELECT task_id, owner_id, lease_until, fencing_token FROM task_claims "
-                    "WHERE lease_until > ? ORDER BY lease_until DESC LIMIT ?",
+                    "WHERE lease_until > ? ORDER BY lease_until DESC, task_id LIMIT ?",
                     (now, limit),
                 ).fetchall():
                     claims.append({
@@ -705,7 +750,7 @@ class RouterBusMcpServer:
                 inbox_sql += " GROUP BY status ORDER BY status"
                 for status, cnt in db.execute(inbox_sql, inbox_params).fetchall():
                     inbox[str(status)] = int(cnt)
-        return {
+        snapshot = {
             "untrusted_data": True,
             "untrusted_data_notice": _UNTRUSTED_BOARD_NOTICE,
             "generated_at": now,
@@ -715,6 +760,9 @@ class RouterBusMcpServer:
             "open_claims": claims,
             "inbox_queue": {"scope": inbox_scope, "by_status": inbox, "total": sum(inbox.values())},
         }
+
+        return self._revisions.render(snapshot, owner=principal.owner_id, role=principal.role,
+                                      limit=limit, since=since)
 
     def _post_gateway(
         self,
@@ -833,6 +881,8 @@ class RouterBusMcpServer:
         caller_owner = principal.owner_id if principal is not None else self.owner_id
 
         if name == "tasks_wait_any":
+            if principal is not None and not principal.has_scope("task:get"):
+                raise PermissionError("missing task:get scope")
             # Read-only control-plane call: the gateway enforces task:get and
             # per-task owner checks (same semantics as tasks/get).
             task_ids = arguments.get("task_ids")
@@ -893,6 +943,7 @@ class RouterBusMcpServer:
                 "agent": arguments["agent"],
                 "task_id": arguments["task_id"],
                 "prompt": arguments["prompt"],
+                **{k: arguments[k] for k in ("context_level", "context_tokens", "context_pack_uri") if k in arguments},
                 "base_ref": arguments.get("base_ref", "HEAD"),
                 "verify_argv": arguments.get("verify_argv"),
                 "verification": arguments.get("verification"),
@@ -1004,6 +1055,26 @@ class RouterBusMcpServer:
 
         raise ValueError(f"Unknown MCP tool: {name}")
 
+    def _visible_tool(self, name: str, principal: PrincipalIdentity | None, hop: str | None) -> bool:
+        scope = _TOOL_SCOPES.get(name)
+        if scope is None:
+            return True  # Non-legacy catalog tools are filtered by the gateway.
+        if principal is None:
+            if name in _BOARD_INBOX_TOOLS:
+                return False  # Local board requires a registry.
+        elif name == "forum_write" and principal.has_scope("forum:review"):
+            return principal.has_scope("board:read")
+        elif not principal.has_scope(scope):
+            return False
+        if name == "forum_write" and (principal is None or not principal.has_scope("board:read")):
+            return False
+        if scope == "task:send":
+            try:
+                self._check_recursion_guard(principal=principal, hop_token=hop)
+            except RecursionDepthError:
+                return False
+        return True
+
     def handle_rpc(
         self,
         request: Any,
@@ -1036,24 +1107,23 @@ class RouterBusMcpServer:
                 },
             }
         if method == "tools/list":
-            if not self.modular_mcp_tools:
-                tools = self.TOOLS
-                if self.token_registry is not None and authorization:
-                    identity = self.token_registry.authenticate(_extract_bearer(authorization))
-                    if identity and identity.has_scope("board:read"):
-                        tools = tools + forum.TOOLS[:2 if identity.has_scope("board:write") else 1]
-                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
-            if self.current_depth > 0 and not (hop_token or os.environ.get("ROUTER_BUS_HOP")
-                                               or (self.config and self.config.hop_token)):
-                return {"jsonrpc": "2.0", "id": req_id, "error": {
-                    "code": -32002, "message": "Signed hop required for a leaf caller",
-                }}
             metadata = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
             try:
                 principal = self._authenticate_call("tools/list", authorization, metadata)
             except PermissionError as exc:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {
                     "code": -32001, "message": str(exc),
+                }}
+            local = [*self.TOOLS, *forum.TOOLS, *self.CONTROL_PLANE_TOOLS]
+            visible = [t for t in local if self._visible_tool(t["name"], principal, hop_token)]
+            if principal and principal.has_scope("forum:review") and not principal.has_scope("board:write"):
+                visible = [forum.review_tool(t) if t["name"] == "forum_write" else t for t in visible]
+            if not self.modular_mcp_tools:
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": visible}}
+            if self.current_depth > 0 and not (hop_token or os.environ.get("ROUTER_BUS_HOP")
+                                               or (self.config and self.config.hop_token)):
+                return {"jsonrpc": "2.0", "id": req_id, "error": {
+                    "code": -32002, "message": "Signed hop required for a leaf caller",
                 }}
             if authorization is not None:
                 effective_auth: Optional[str] = authorization
@@ -1074,51 +1144,24 @@ class RouterBusMcpServer:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {
                     "code": -32000, "message": f"gateway tools/list failed: {exc}",
                 }}
-            board_module_allowed = (
-                allowed_modules is None
-                or (isinstance(allowed_modules, (list, tuple, set, frozenset)) and "board" in allowed_modules)
-            )
-            if (
-                principal is not None
-                and self.board is not None
-                and isinstance(resp, dict)
-                and isinstance(resp.get("result"), dict)
-                and isinstance(resp["result"].get("tools"), list)
-                and board_module_allowed
-            ):
-                def _has_scope(scope: str) -> bool:
-                    if callable(getattr(principal, "has_scope", None)):
-                        return bool(principal.has_scope(scope))
-                    scopes = getattr(principal, "scopes", None)
-                    return isinstance(scopes, (set, frozenset, list, tuple)) and (
-                        scope in scopes or "*" in scopes
-                    )
-
-                tool_defs = {
-                    t["name"]: t
-                    for t in self.TOOLS + forum.TOOLS
-                    if isinstance(t, dict) and isinstance(t.get("name"), str)
-                }
-                existing_names = {
-                    t.get("name") for t in resp["result"]["tools"] if isinstance(t, dict)
-                }
-                added: list[dict[str, Any]] = []
-                for tool_name, required_scope in _BOARD_INBOX_TOOL_SCOPES:
-                    if (
-                        tool_name not in existing_names
-                        and _has_scope(required_scope)
-                        and tool_name in tool_defs
-                    ):
-                        added.append(dict(tool_defs[tool_name]))
-                        existing_names.add(tool_name)
-                if added:
-                    tools_list = list(resp["result"]["tools"]) + added
-                    new_result = dict(resp["result"])
-                    new_result["tools"] = tools_list
-                    if "count" in new_result:
-                        new_result["count"] = len(tools_list)
-                    resp = {**resp, "result": new_result}
-            return resp
+            result = resp.get("result") if isinstance(resp, dict) else None
+            if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+                return resp
+            modules = allowed_modules
+            if modules is None:
+                modules = getattr(self.contract_hook, "default_allowed_modules", None)
+            tools = {t["name"]: t for t in result["tools"] if isinstance(t, dict)
+                     and isinstance(t.get("name"), str) and self._visible_tool(t["name"], principal, hop_token)}
+            for tool in visible:
+                name = tool["name"]
+                if name in _BOARD_INBOX_TOOLS or name == "tasks_wait_any":
+                    module = "board" if name in _BOARD_INBOX_TOOLS else "tasks"
+                    if modules is None or (isinstance(modules, (list, tuple)) and module in modules):
+                        tools[name] = tool
+            updated = {**result, "tools": list(tools.values())}
+            if "count" in updated:
+                updated["count"] = len(tools)
+            return {**resp, "result": updated}
         if method == "tools/call":
             try:
                 arguments = params.get("arguments", {})

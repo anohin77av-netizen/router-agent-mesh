@@ -39,6 +39,7 @@ from agent_mesh.bus_clocks import MAX_EXECUTION_BUDGET_S, validate_budget
 from agent_mesh.a2a_versions import dispatch_a2a
 from agent_mesh.bus_config import ScopedTokenRegistry, write_private_file
 from agent_mesh.events import EventProvenance, redact_secrets
+from agent_mesh.worker_telemetry import WorkerRun, observe_acp
 from agent_mesh.verification import WorktreeLease, WorktreeLeaseBusyError, verify_tests
 from agent_mesh.bus_lifecycle import (
     authorize,
@@ -118,6 +119,7 @@ _ACP_BOARD_MCP_TOOLS: tuple[str, ...] = (
     "forum_read",
     "forum_write",
     "board_read",
+    "board_summary",
     "board_post",
     "board_claim_task",
     "inbox_send",
@@ -702,6 +704,8 @@ class MK4A2AGateway:
                 )
         affinity = _clean_opt_str(payload.get("session_affinity_key"), "session_affinity_key")
         context_pack_uri = _clean_opt_str(payload.get("context_pack_uri"), "context_pack_uri", max_len=2048)
+        if context_pack_uri != payload.get("context_pack_uri"):
+            raise ValueError("invalid context URI")
         raw_fallbacks = payload.get("fallback_profiles")
         fallbacks: list[str] = []
         if raw_fallbacks is not None:
@@ -937,6 +941,8 @@ class MK4A2AGateway:
         ``<state_dir>/artifacts/tasks/<task_id>/acp_output.md``; only a trimmed
         summary (<= 1536 UTF-8 bytes) travels inline.
         """
+        if payload.get("context_pack_uri") is not None:
+            raise ValueError("unresolved context URI")
         norm = self._normalize_acp_session_payload(payload)
         task_id = str(payload.get("_task_id") or f"acp-{secrets.token_hex(8)}")
         request: dict[str, Any] = {
@@ -988,6 +994,7 @@ class MK4A2AGateway:
         if not isinstance(raw, dict):
             raw = {"output": "" if raw is None else str(raw)}
 
+        observe_acp(raw)
         text: str | None = None
         for key in ("output", "text", "stdout", "response", "summary"):
             val = raw.get(key)
@@ -1100,10 +1107,12 @@ class MK4A2AGateway:
         payload: dict[str, Any],
         stop_lock: threading.Lock,
         dispatch_ctx: Any,
+        context_level: object = None,
     ) -> None:
         result_data: dict[str, Any] | None = None
         exec_error: Exception | None = None
         record: dict[str, Any] | None = None
+        run = WorkerRun(AGENT_ARGV_TEMPLATES)
         try:
             result_data = self.execute_acp_session_skill(payload)
             record = self._finish_acp_result(task_id, result_data, stop_lock)
@@ -1126,6 +1135,7 @@ class MK4A2AGateway:
             with stop_lock:
                 self._cancel_events.pop(task_id, None)
                 self._stop_locks.pop(task_id, None)
+            run.finish(self.state_dir, task_id, payload, context_level, record, result_data, exec_error)
         if self.contract_hook is not None and dispatch_ctx is not None:
             try:
                 self.contract_hook.after_dispatch(
@@ -1141,6 +1151,7 @@ class MK4A2AGateway:
         payload: dict[str, Any],
         stop_lock: threading.Lock,
         dispatch_ctx: Any,
+        context_level: object = None,
     ) -> dict[str, Any]:
         if not self._book.claim_execution(task_id):
             with stop_lock:
@@ -1151,7 +1162,7 @@ class MK4A2AGateway:
             return _rpc_error(req_id, -32002, "Task was canceled or already started")
         worker = threading.Thread(
             target=self._run_acp_session_async,
-            args=(task_id, {**payload, "_task_id": task_id}, stop_lock, dispatch_ctx),
+            args=(task_id, {**payload, "_task_id": task_id}, stop_lock, dispatch_ctx, context_level),
             name=f"acp-session-{task_id[:32]}",
             daemon=True,
         )
@@ -1470,11 +1481,25 @@ class MK4A2AGateway:
                     }
                 else:
                     payload = dict(self._extract_payload(params))
+                context_level = payload.get("context_level", "L1" if payload.get("context_pack_uri") else None)
                 payload.pop("_task_id", None)
                 payload.pop("current_depth", None)
                 if not modular_call and payload.get("skill") == _ACP_SESSION_SKILL:
                     payload = self._normalize_acp_session_payload(payload)
                 canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                if not modular_call and payload.get("skill") in (
+                    "delegate_cli_agent", "isolated_worktree_task", _ACP_SESSION_SKILL,
+                ) and any(k in payload for k in ("context_level", "context_tokens", "context_pack_uri")):
+                    from agent_mesh.delegation_context import pack_delegation
+
+                    if not decision.allowed:
+                        return _rpc_error(req_id, -32002, decision.reason)
+                    if payload.get("skill") != _ACP_SESSION_SKILL and str(payload.get("agent")).lower() == "cursor":
+                        raise ValueError("context options unsupported for this profile")
+                    payload = pack_delegation(
+                        payload, owner=caller, can_read="task:get" in (scopes or ()),
+                        lookup=self.task_service.get_task,
+                    )
             except (QwenTransportError, ValueError, TypeError) as exc:
                 err_msg = str(exc)
                 if err_msg.startswith("WORKTREE_SCOPE_INVALID"):
@@ -1625,7 +1650,8 @@ class MK4A2AGateway:
             self._cancel_events.setdefault(task_id, threading.Event())
             stop_lock = self._stop_locks.setdefault(task_id, threading.Lock())
             if is_acp_session and payload.get("mode") == "async":
-                return self._start_async_acp_session(req_id, task_id, payload, stop_lock, dispatch_ctx)
+                return self._start_async_acp_session(req_id, task_id, payload, stop_lock, dispatch_ctx, context_level)
+            run = WorkerRun(AGENT_ARGV_TEMPLATES)
             result_data: dict[str, Any] | None = None
             exec_error: Exception | None = None
             try:
@@ -1748,6 +1774,8 @@ class MK4A2AGateway:
                     self._verification_attempts.pop(task_id, None)
                     self._cancel_events.pop(task_id, None)
                     self._stop_locks.pop(task_id, None)
+                run.finish(self.state_dir, task_id, payload, context_level, record, result_data, exec_error,
+                           modular=modular_call)
             if self.contract_hook is not None and dispatch_ctx is not None:
                 post_res = self.contract_hook.after_dispatch(
                     dispatch_ctx,

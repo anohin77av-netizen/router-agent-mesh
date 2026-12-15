@@ -62,7 +62,10 @@ def server(op, dispatch=False, dispatch_state=None, port=0):
                 if not isinstance(a, dict):
                     raise ValueError("invalid input")
                 action = a.pop("action")
-                if action == "list":
+                if action == "status":
+                    result = op.read(project=op.project, view="status")
+                    result.update(project=op.project, dispatch=bool(state["active"]), dispatch_error=state["error"])
+                elif action == "list":
                     result = op.read(project=op.project)
                     result.update(
                         dispatch=bool(state["active"]),
@@ -98,6 +101,7 @@ def server(op, dispatch=False, dispatch_state=None, port=0):
                     "decision",
                     "reveal",
                     "assign",
+                    "reroute",
                     "verify",
                     "reject",
                     "close",
