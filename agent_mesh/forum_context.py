@@ -3,6 +3,7 @@
 import json
 import re
 from .events import redact_secrets
+from .token_budget import estimate_tokens as tokens
 
 
 def clean(text):
@@ -10,8 +11,6 @@ def clean(text):
 
 
 def build_turn_context(db, project, topic, event, *, context_tokens=1800, max_post_chars=360):
-    from .forum_operator import tokens
-
     if (
         type(context_tokens) is not int
         or not 256 <= context_tokens <= 8192
@@ -33,10 +32,18 @@ def build_turn_context(db, project, topic, event, *, context_tokens=1800, max_po
         return clean(row[0]) if row else None
 
     parent = event.get("parent")
-    history = db.execute(
-        """SELECT seq,kind,author,text FROM forum_posts WHERE project=? AND topic=? AND seq<? AND seq IS NOT ? AND (?=0 OR kind='open') ORDER BY seq DESC""",
-        (*loc, event["seq"], parent, blind),
-    ).fetchall()
+    where = "FROM forum_posts WHERE project=? AND topic=? AND seq<? AND seq IS NOT ? AND (?=0 OR kind='open')"
+    args = (*loc, event["seq"], parent, blind)
+    total = db.execute("SELECT COUNT(*) " + where, args).fetchone()[0]
+
+    def history():
+        cursor = db.execute("SELECT seq,kind,author,text " + where + " ORDER BY seq DESC", args)
+        try:
+            while rows := cursor.fetchmany(16):
+                yield from rows
+        finally:
+            cursor.close()
+
     c = dict(
         topic=dict(title=clean(title), state=state, budget=budget),
         question=dict(seq=event["seq"], kind=event["kind"], text=clean(event["text"])),
@@ -45,7 +52,7 @@ def build_turn_context(db, project, topic, event, *, context_tokens=1800, max_po
         open_objections=[],
         active_tasks=[],
         recent_posts=[],
-        omitted_posts=len(history),
+        omitted_posts=total,
     )
 
     def fits():
@@ -89,7 +96,7 @@ def build_turn_context(db, project, topic, event, *, context_tokens=1800, max_po
             )
             if not fits():
                 c["active_tasks"].pop()
-    for seq, kind, author, text in history:
+    for seq, kind, author, text in history():
         text = clean(text)
         if len(text) > max_post_chars:
             text = text[: max_post_chars - 1] + "…"

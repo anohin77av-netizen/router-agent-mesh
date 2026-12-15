@@ -4,14 +4,17 @@ import argparse
 import hashlib
 import json
 import sqlite3
-import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Literal
 from concurrent.futures import ThreadPoolExecutor
 
 from . import forum
+from .token_budget import (
+    _reset_encoder_cache as _reset_encoder_cache,
+    estimate_tokens as tokens,
+    tokenizer_mode as tokenizer_mode,
+)
 from .forum_context import build_turn_context
 from .forum_transport import SessionExpiredError
 from .bus_config import ScopedTokenRegistry
@@ -29,40 +32,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS forum_lane ON forum_runs(agent)
 CREATE TABLE IF NOT EXISTS forum_limits(project TEXT,topic TEXT,cap INTEGER,
  PRIMARY KEY(project,topic));
 """
-
-
-_ENCODER_LOCK = threading.Lock()
-_ENCODER_CACHE = []  # [] = not probed yet; [encoder or None] once probed
-
-
-def _reset_encoder_cache():
-    """Forget the probed tokenizer (for tests that patch tiktoken)."""
-    with _ENCODER_LOCK:
-        _ENCODER_CACHE.clear()
-
-
-def _encoder():
-    with _ENCODER_LOCK:
-        if not _ENCODER_CACHE:
-            try:
-                import tiktoken  # honours TIKTOKEN_CACHE_DIR for offline use
-
-                enc = tiktoken.get_encoding("cl100k_base")
-            except Exception:
-                enc = None
-            _ENCODER_CACHE.append(enc)
-        return _ENCODER_CACHE[0]
-
-
-def tokenizer_mode() -> Literal["tiktoken", "offline_approx"]:
-    return "tiktoken" if _encoder() is not None else "offline_approx"
-
-
-def tokens(text):
-    enc = _encoder()
-    if enc is not None:
-        return len(enc.encode_ordinary(text))
-    return (len(text.encode("utf-8")) + 2) // 3 if text else 0
 
 
 def sanitize_detail(text, limit=280):
@@ -95,7 +64,7 @@ DEFAULT_PROMPT_STYLE = {
     "context_tokens": 1800,
     "language": "English",
     "max_words": 40,
-    "instruction": "Give a concrete recommendation and a test.",
+    "instruction": "One new fact or test. No repetition or follow-up.",
     "max_reply_tokens": 1024,
     "max_reply_chars": 4096,
 }
@@ -186,11 +155,13 @@ class Operator:
             self.board, self.roles["moderator"], dict(project=self.project, action=action, **kw), True
         )
 
-    def open(self, topic, title, cap, skills, blind=False):
+    def open(self, topic, title, cap, skills, blind=False, budget=None):
         if type(cap) is not int or not 1 <= cap <= 1000000 or not forum.valid_id(topic):
             raise ValueError("bad topic or limit")
         if not isinstance(title, str) or not title.strip() or len(title) > 240:
             raise ValueError("title must be 1..240 characters")
+        if budget is not None and (type(budget) is not int or not 1 <= budget <= 500):
+            raise ValueError("budget must be 1..500")
         selected = rank(self.profiles, skills)
         if not selected:
             raise ValueError("no matching experts")
@@ -204,6 +175,8 @@ class Operator:
             ):
                 raise ValueError("existing cap differs")
         extra = {"blind": True} if blind else {}
+        if budget is not None:
+            extra["budget"] = budget
         return self.write(
             "open", topic=topic, text=title, key="o-" + self.id(topic), mentions=selected, **extra
         )
@@ -267,6 +240,7 @@ class Operator:
               FROM forum_posts p JOIN forum_topics t USING(project,topic)
               JOIN forum_limits l USING(project,topic), json_each(p.details,'$.mentions') j
               WHERE p.project=? AND p.author='moderator' AND (t.state='open' OR (t.state='blind' AND p.kind='open')) AND t.budget>0
+                AND coalesce(json_extract(p.details,'$.stop'),0)=0
                 AND p.kind IN ('open','help','question','reply') AND NOT EXISTS
                 (SELECT 1 FROM forum_runs r WHERE r.project=p.project AND r.topic=p.topic
                 AND r.agent=j.value AND r.seq=p.seq) ORDER BY p.seq,j.value""",

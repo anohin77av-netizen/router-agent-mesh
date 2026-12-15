@@ -8,7 +8,7 @@ import pathlib
 import secrets
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, Optional, Sequence, Set
+from typing import Iterable, Any, Dict, FrozenSet, Optional, Sequence, Set
 
 from .platform_paths import app_state_dir
 
@@ -59,7 +59,11 @@ class PrincipalIdentity:
     owner_id: str = ""
 
     def has_scope(self, scope: str) -> bool:
-        return scope in self.scopes or "*" in self.scopes
+        return _has_scope(self.scopes, scope)
+
+
+def _has_scope(scopes: Iterable[str] | None, required: str) -> bool:
+    return any(s in ("*", required) for s in scopes or ())
 
 
 def _token_owner_key(token: str) -> str:
@@ -101,6 +105,7 @@ class ScopedTokenRegistry:
             "inbox:lease",
             "inbox:ack",
         },
+        "reviewer": {"task:get", "board:read", "forum:review", "health:read"},
         "observer": {
             "task:get",
             "task:list",
@@ -215,6 +220,22 @@ class ScopedTokenRegistry:
             max_depth=max_depth,
             owner_id=owner_id,
         )
+
+    def non_worker_owner_ids(self) -> set[str]:
+        pairs = list(self.tokens_by_role.items()) + list(getattr(self, "_extra", []))
+        return {self._owners_by_token_key.get(key, key) for role, token in pairs
+                if role != "worker" and token for key in [_token_owner_key(token)]}
+
+    def forum_roles(self) -> dict[str, str]:
+        """Resolve local assignment candidates without returning credentials."""
+        roles = {}
+        for role, token in list(self.tokens_by_role.items()) + list(getattr(self, "_extra", [])):
+            scopes = self.scopes_by_role.get(role, set())
+            if _has_scope(scopes, "board:read") and (_has_scope(scopes, "forum:review") or
+                    all(_has_scope(scopes, s) for s in ("board:write", "inbox:send"))):
+                key = _token_owner_key(token)
+                roles[self._owners_by_token_key.get(key, key)] = role
+        return roles
 
     def get_token_for_role(self, role: str) -> str:
         """Return bearer token for a role (operator/worker/observer/chatgpt_web)."""

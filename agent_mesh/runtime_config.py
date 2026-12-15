@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from .bus_config import ScopedTokenRegistry, write_private_file
 from .workspace_runtime import bind_runtime, check_binding, resolve_runtime_paths, RuntimePaths
 
-ROLES = frozenset({"operator", "worker", "observer", "chatgpt_web"})
+ROLES = frozenset({"operator", "worker", "reviewer", "observer", "chatgpt_web"})
 _INIT_LOCK = threading.Lock()
 
 
@@ -30,7 +30,7 @@ def is_leaf_context(environ: Mapping[str, str] | None = None) -> bool:
         return True
     if env.get("MESH_LEAF", "").lower() not in {"", "0", "false", "no"}:
         return True
-    if env.get("MESH_ROLE", "").lower() in {"worker", "observer"}:
+    if env.get("MESH_ROLE", "").lower() in {"worker", "reviewer", "observer"}:
         return True
     try:
         return int(env.get("ROUTER_V6_DELEGATION_DEPTH", "0")) > 0
@@ -119,7 +119,7 @@ class RuntimeConfig:
         if not workspace.is_dir():
             raise ValueError("workspace must be an existing directory")
         if self.role not in ROLES:
-            raise ValueError("role must be operator, worker, observer or chatgpt_web")
+            raise ValueError("role must be operator, worker, reviewer, observer or chatgpt_web")
         if state == workspace or state.is_relative_to(workspace):
             raise ValueError("runtime state must be outside the execution workspace")
         check_binding(workspace, state)

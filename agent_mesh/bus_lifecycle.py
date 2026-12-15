@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 from dataclasses import dataclass
+from .bus_config import _has_scope
 from .task_store import TaskBook as TaskBook
 
 
@@ -56,13 +57,13 @@ def authorize(
     if role is None or not scopes or caller_owner is None:
         return AccessDecision(False, "authentication required")
     if method in {"message/send", "tasks/send"}:
-        if "task:send" not in scopes or max_depth < 1:
+        if not _has_scope(scopes, "task:send") or max_depth < 1:
             return AccessDecision(False, "delegation is not allowed for this credential")
         if hop_depth is not None and hop_depth >= 1:
             return AccessDecision(False, "delegation depth is exhausted")
         return AccessDecision(True)
     if method == "tasks/get":
-        if "task:get" not in scopes:
+        if not _has_scope(scopes, "task:get"):
             return AccessDecision(False, "task:get is not allowed for this credential")
         if task_owner is None:
             return AccessDecision(True)
@@ -70,7 +71,7 @@ def authorize(
             return AccessDecision(False, "task owner mismatch")
         return AccessDecision(True)
     if method == "tasks/cancel":
-        if "task:cancel" not in scopes:
+        if not _has_scope(scopes, "task:cancel"):
             return AccessDecision(False, "task:cancel is not allowed for this credential")
         if task_owner is None:
             return AccessDecision(True)

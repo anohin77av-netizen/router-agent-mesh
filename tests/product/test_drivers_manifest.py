@@ -51,31 +51,32 @@ def test_bundled_manifest_loads_and_validates(tmp_path: Path) -> None:
         assert profile["id"] == cli_key
         assert profile["executable"] == cli_key
 
-    assert profiles["agy"]["tested_version"] == "1.5.30"
+    assert profiles["agy"]["tested_version"] == "1.5.31"
     assert profiles["agy"]["default_model"] == "gemini-4-hydrogen-high"
     assert profiles["agy"]["acp_args"] == ["acp", "--sandbox", "--stdio"]
     assert profiles["agy"]["trace_format"] == "agy_stream_json"
 
-    assert profiles["codex"]["tested_version"] == "0.177.3"
+    assert profiles["codex"]["tested_version"] == "0.177.4"
     assert profiles["codex"]["subcommand_help_args"] == [["exec", "--help"]]
     assert profiles["codex"]["read_only_flags"] == ["-s", "read-only"]
     assert profiles["codex"]["write_flags"] == ["-s", "workspace-write"]
     assert profiles["codex"]["default_model"] is None
 
-    assert profiles["grok"]["tested_version"] == "1.0.112"
+    assert profiles["grok"]["tested_version"] == "1.0.113"
+    assert "--fork" in profiles["grok"]["optional_flags"]
     assert profiles["grok"]["default_model"] == "grok-4.7"
     assert profiles["grok"]["acp_args"] == ["agent", "--no-leader", "stdio"]
 
-    assert profiles["qwen"]["tested_version"] == "0.29.9"
+    assert profiles["qwen"]["tested_version"] == "0.30.1"
     assert profiles["qwen"]["acp_args"] == ["--acp"]
     assert profiles["qwen"]["trace_format"] == "qwen_acp"
 
-    assert profiles["dsh"]["tested_version"] == "0.2.2-rc.5"
+    assert profiles["dsh"]["tested_version"] == "0.3.0-rc.1"
     assert profiles["dsh"]["read_only_flags"] == ["headless"]
     assert profiles["dsh"]["write_flags"] == ["headless"]
     assert profiles["dsh"]["trace_format"] == "dsh_text"
 
-    assert profiles["claude"]["tested_version"] == "2.0.0"
+    assert profiles["claude"]["tested_version"] == "2.1.347"
     assert profiles["claude"]["read_only_flags"] == ["--permission-mode", "plan"]
     assert profiles["claude"]["write_flags"] == ["--permission-mode", "acceptEdits"]
     assert profiles["claude"]["trace_format"] == "claude_stream_json"
@@ -214,7 +215,7 @@ def test_apply_staged_and_rollback_atomic_lifecycle_and_status_snapshot(tmp_path
     assert initial_status["supported_a2a_versions"] == ["0.3", "1.0"]
     assert initial_status["supported_acp_versions"] == [1]
     assert initial_status["last_scan"] is None
-    assert initial_status["effective_cli_versions"]["qwen"] == "0.29.9"
+    assert initial_status["effective_cli_versions"]["qwen"] == "0.30.1"
 
     with pytest.raises(FileNotFoundError):
         registry.apply_staged_atomic()
@@ -227,7 +228,7 @@ def test_apply_staged_and_rollback_atomic_lifecycle_and_status_snapshot(tmp_path
     assert registry.load_staged() == v1_override
     assert registry.status_snapshot()["has_staged"] is True
     assert registry.status_snapshot()["has_override"] is False
-    assert registry.status_snapshot()["effective_cli_versions"]["qwen"] == "0.29.9"
+    assert registry.status_snapshot()["effective_cli_versions"]["qwen"] == "0.30.1"
 
     applied_v1 = registry.apply_staged_atomic()
     assert applied_v1["cli_profiles"]["qwen"]["tested_version"] == "0.30.0"
@@ -242,7 +243,7 @@ def test_apply_staged_and_rollback_atomic_lifecycle_and_status_snapshot(tmp_path
 
     # Rollback to clean state (no override file)
     rolled_back_clean = registry.rollback_atomic()
-    assert rolled_back_clean["cli_profiles"]["qwen"]["tested_version"] == "0.29.9"
+    assert rolled_back_clean["cli_profiles"]["qwen"]["tested_version"] == "0.30.1"
     assert not registry.override_path.exists()
     assert not registry.rollback_path.exists()
     assert registry.status_snapshot()["has_override"] is False
@@ -313,4 +314,4 @@ def test_sequential_incremental_overrides_preserve_prior_cli_entries(tmp_path: P
 
     rolled = registry.rollback_atomic()
     assert rolled["cli_profiles"]["qwen"]["tested_version"] == "0.30.0"
-    assert rolled["cli_profiles"]["codex"]["tested_version"] == "0.177.3"
+    assert rolled["cli_profiles"]["codex"]["tested_version"] == "0.177.4"

@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -27,18 +28,26 @@ from agent_mesh.windows_job import WindowsJob  # noqa: E402
 _NONCE = re.compile(r"\A[a-zA-Z0-9_-]{8,128}\Z")
 
 
-def _create_containment_job(job_name):
+def _create_containment_job(job_name: str, raw_limits: dict[str, Any] | None = None) -> Any:
+    if raw_limits is not None:
+        from agent_mesh.windows_sandbox_boundary import WindowsJobResourceLimits
+
+        if os.name != "nt" or not isinstance(raw_limits, dict):
+            raise ValueError("Invalid Windows job configuration")
+        limits = WindowsJobResourceLimits(**raw_limits)
+        return WindowsJob(job_name, limits=limits)
     if os.name == "nt":
         return WindowsJob(job_name)
     from agent_mesh.posix_containment import PosixContainmentJob
-    return PosixContainmentJob(job_name)
+    factory: Any = PosixContainmentJob
+    return factory(job_name)
 
 
-def containment_mode():
+def containment_mode() -> str:
     return "windows_job_atomic_v1" if os.name == "nt" else "posix_pgid"
 
 
-def atomic_json(path: Path, value: dict) -> None:
+def atomic_json(path: Path, value: dict[str, Any]) -> None:
     token = secrets.token_hex(4)
     temporary = path.with_name(f"{path.name}.{os.getpid()}_{threading.get_ident()}_{time.monotonic_ns()}_{token}.tmp")
     try:
@@ -62,7 +71,7 @@ def atomic_json(path: Path, value: dict) -> None:
                 pass
 
 
-def read_json(path: Path) -> dict | None:
+def read_json(path: Path) -> dict[str, Any] | None:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -120,7 +129,7 @@ def finish_active_launch(
         return
 
 
-def validate_config(cfg: dict) -> tuple[list[str], float, str, str]:
+def validate_config(cfg: dict[str, Any]) -> tuple[list[str], float, str, str]:
     argv = cfg.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and "\0" not in x for x in argv):
         raise ValueError("argv must be a nonempty list of strings without NUL")
@@ -153,7 +162,7 @@ def run_guardian(root: Path) -> int:
         claim.flush()
         os.fsync(claim.fileno())
     identity = current_process_identity()
-    result = {"version": 1, "containment_mode": containment_mode(), "nonce": nonce, "job_name": job_name, "outcome": "failed",
+    result: dict[str, Any] = {"version": 1, "containment_mode": containment_mode(), "nonce": nonce, "job_name": job_name, "outcome": "failed",
               "cleanup_state": "unknown", "complete_tree": False, "cli_exit": None,
               "reason": None, "pid": identity.pid, "create_time": identity.creation_time}
     job = None
@@ -161,7 +170,13 @@ def run_guardian(root: Path) -> int:
     registry_job_id: str | None = None
     started = time.monotonic()
     try:
-        job = _create_containment_job(job_name)
+        if "boundary_policy_digest" in cfg:
+            if not cfg.get("job_limits"):
+                raise ValueError("Missing Windows job limits")
+            job = _create_containment_job(job_name, cfg["job_limits"])
+            result["boundary_policy_digest"] = cfg["boundary_policy_digest"]
+        else:
+            job = _create_containment_job(job_name)
         meta = {"version": 1, "nonce": nonce, "job_name": job_name, "pid": identity.pid,
                 "create_time": identity.creation_time, "child_pid": None, "child_create_time": None,
                 "phase": "ready", "containment": containment_mode(),

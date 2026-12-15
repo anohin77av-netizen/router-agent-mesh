@@ -1,6 +1,8 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Forum · Agent Mesh</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><header><b><i>◈</i> Agent Mesh</b><span id="project">Forum</span><strong id="status">Connecting…</strong><button type="button" class="quiet" id="langBtn">RU</button></header>
-<main><nav><small>DISCUSSIONS</small><button id="new">＋ New topic</button><div id="topics"></div></nav>
+<body><header><b><i>◈</i> Agent Mesh</b><span id="project">Forum</span><strong id="status">Connecting…</strong><button class="quiet" id="debugToggle">Details</button><button type="button" class="quiet" id="langBtn">RU</button></header>
+<div id="monitor"><h1 id="summaryTitle">Project status</h1><div id="metrics"></div>
+<p id="monitorNote" role="status"></p></div>
+<main hidden><nav><small>DISCUSSIONS</small><button id="new">＋ New topic</button><div id="topics"></div></nav>
 <section><div id="dispatchAlert" role="alert" hidden></div><div class="line"><small id="meta">PROJECT FORUM</small><button type="button" class="quiet" id="revealBtn" hidden>Reveal round</button><button class="quiet" id="exportBtn" hidden>Export</button></div><div id="objections"></div><h1 id="title">Select a topic</h1>
 <input id="search" type="search" placeholder="Search discussion" aria-label="Search">
 <div id="feed"></div><form id="send"><button type="button" class="quiet" id="target">Whole topic</button>

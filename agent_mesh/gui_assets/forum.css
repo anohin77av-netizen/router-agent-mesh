@@ -14,3 +14,12 @@
 .seq-ref:hover,.seq-ref:focus-visible{background:#65dfc7;color:#102235;outline:none}
 .run-latency{font-size:12px;color:#5d6b7c;font-variant-numeric:tabular-nums}
 .run-detail{flex-basis:100%;font-size:12px;color:#792700;overflow-wrap:anywhere}
+
+#monitor{max-width:760px;margin:9vh auto;padding:0 20px}
+#metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:#dce4ea;border:1px solid #dce4ea;border-radius:12px;overflow:hidden}
+#metrics div{display:grid;background:white;padding:22px;gap:8px;color:#516373;font-size:14px}
+#metrics b{font:600 30px/1.1 "Segoe UI",sans-serif;color:#096c62}
+#metrics .attention b{color:#a2470b}
+#monitorNote{margin:16px 0}
+#project{overflow-wrap:anywhere}
+@media(max-width:620px){header{flex-wrap:wrap;gap:8px}header b{font-size:16px}#monitor{margin:32px auto}#metrics{grid-template-columns:repeat(2,1fr)}#metrics div{padding:16px}}

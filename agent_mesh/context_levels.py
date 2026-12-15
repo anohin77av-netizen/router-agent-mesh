@@ -15,7 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
-ContextLevel = Literal["L0", "L1", "L2"]
+from .token_budget import estimate_tokens
+
+ContextLevel = Literal["L0", "L1", "L2", "L0_compact"]
 
 L0_MAX_TOKENS = 2500
 L1_MAX_TOKENS = 8000
@@ -25,7 +27,7 @@ L1_SKILL_MAX_BYTES = 3072
 
 RECOMMENDED_L2_CHANNELS: tuple[str, ...] = ("kompas-v6:8766", "router-bus:4940")
 
-_VALID_LEVELS: tuple[ContextLevel, ...] = ("L0", "L1", "L2")
+_VALID_LEVELS: tuple[ContextLevel, ...] = ("L0", "L1", "L2", "L0_compact")
 
 _LEAF_INVARIANT_HEADER = (
     "Leaf execution invariants:\n"
@@ -87,22 +89,16 @@ class ContextPack:
 
 
 def normalize_context_level(level: str | None, default: ContextLevel = "L1") -> ContextLevel:
-    """Normalize a raw context level string to 'L0', 'L1', or 'L2'."""
+    """Normalize a context level, retaining the legacy default for unknown names."""
     if default not in _VALID_LEVELS:
         raise ValueError(f"Unsupported default context level: {default!r}")
     if level is None:
         return default
     cleaned = str(level).strip().upper()
-    if cleaned in _VALID_LEVELS:
-        return cleaned  # type: ignore[return-value]
+    for name in _VALID_LEVELS:
+        if cleaned == name.upper():
+            return name
     return default
-
-
-def estimate_tokens(text: str) -> int:
-    """Estimate token count (~4 chars/token) for budget enforcement."""
-    if not text:
-        return 0
-    return max(1, (len(text) + 3) // 4)
 
 
 def strip_skill_history(markdown_text: str) -> str:
@@ -318,6 +314,7 @@ def build_context_pack(
     task: str,
     *,
     level: str = "L1",
+    context_tokens: int | None = None,
     files: Sequence[str] = (),
     cwd: str | Path | None = None,
     skill_excerpt: str = "",
@@ -326,6 +323,10 @@ def build_context_pack(
 ) -> ContextPack:
     """Build a level-appropriate ContextPack for delegated execution."""
     norm_level = normalize_context_level(level)
+    if context_tokens is not None and (
+        norm_level != "L0_compact" or type(context_tokens) is not int or not 300 <= context_tokens <= 800
+    ):
+        raise ValueError("context_tokens requires L0_compact and an integer in 300..800")
     staged_dir: str | None = None
     if stage_clean_dir and files and cwd is not None:
         staged_dir = str(prepare_clean_staging(files, cwd))
@@ -333,11 +334,11 @@ def build_context_pack(
     task_text = (task or "").strip()
     truncated = False
 
-    if norm_level == "L0":
+    if norm_level in ("L0", "L0_compact"):
         system_instructions = _LEAF_INVARIANT_HEADER
         file_block, files_truncated = _format_file_hints(files, L0_FILE_HINTS_MAX_BYTES)
         truncated = truncated or files_truncated
-        budget_tokens: int | None = L0_MAX_TOKENS
+        budget_tokens: int | None = (context_tokens or 600) if norm_level == "L0_compact" else L0_MAX_TOKENS
     elif norm_level == "L1":
         sys_parts = [_LEAF_INVARIANT_HEADER]
         snap_clean = (snapshot_text or "").strip()
@@ -369,25 +370,30 @@ def build_context_pack(
     task_parts = [p for p in (task_text, file_block) if p]
     task_prompt = "\n\n".join(task_parts)
 
-    if budget_tokens is not None:
-        max_total_chars = budget_tokens * 4
-        sep_chars = 2 if system_instructions and task_prompt else 0
-        allowed_task_chars = max(0, max_total_chars - len(system_instructions) - sep_chars)
-        if len(task_prompt) > allowed_task_chars:
-            truncated = True
-            # Try keeping full task_text and shrinking file_block first.
-            if task_text and file_block:
-                sep_inner = 2
-                if len(task_text) + sep_inner + 32 <= allowed_task_chars:
-                    allowed_files = allowed_task_chars - len(task_text) - sep_inner
-                    shrunk_files, _ = _truncate_chars(file_block, allowed_files)
-                    task_prompt = f"{task_text}\n\n{shrunk_files}"
-                else:
-                    task_prompt, _ = _truncate_chars(task_text, allowed_task_chars)
-            else:
-                task_prompt, _ = _truncate_chars(task_prompt, allowed_task_chars)
-
     estimated = estimate_tokens(_combine_prompt(system_instructions, task_prompt))
+    if budget_tokens is not None and estimated > budget_tokens:
+        truncated = True
+        # The task precedes file hints. Keep only a prefix proven to fit.
+        low, high = 0, len(task_prompt)
+        best = ""
+        estimated = estimate_tokens(system_instructions)
+        if estimated > budget_tokens:
+            raise ValueError("system instructions exceed context budget")
+        if task_text and file_block:
+            task_cost = estimate_tokens(_combine_prompt(system_instructions, task_text))
+            if task_cost <= budget_tokens:
+                low, best, estimated = len(task_text) + len("\n...[truncated]"), task_text, task_cost
+            else:
+                high = len(task_text)
+        while low + 1 < high:
+            mid = (low + high) // 2
+            candidate, _ = _truncate_chars(task_prompt, mid)
+            cost = estimate_tokens(_combine_prompt(system_instructions, candidate))
+            if cost <= budget_tokens:
+                low, best, estimated = mid, candidate, cost
+            else:
+                high = mid
+        task_prompt = best
     metadata: dict[str, Any] = {
         "level": norm_level,
         "budget_tokens": budget_tokens,

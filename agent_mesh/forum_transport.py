@@ -26,6 +26,10 @@ def uses_acp(name):
     )
 
 
+class TaskNotFoundError(RuntimeError):
+    """The gateway explicitly reported this task missing."""
+
+
 class SessionExpiredError(RuntimeError):
     pass
 
@@ -168,6 +172,9 @@ class Transport:
         self.save(label, dict(response=r, error=err))
         if not ok or not r or "error" in r:
             error = (r or {}).get("error") or err
+            if (method == "tasks/get" and isinstance(error, dict) and error.get("code") == -32001
+                    and error.get("message") == f"Task not found: {task}"):
+                raise TaskNotFoundError("mesh task not found")
             if expired(error):
                 raise SessionExpiredError("session expired")
             raise RuntimeError("mesh rpc rejected: provider error")
@@ -420,6 +427,18 @@ if(!$placeholder){exit 2}"""
                 raise TimeoutError("task unresolved")
             time.sleep(2)
             r = self.rpc("tasks/get", dict(id=task), task)
+        return self._acp_result(name, task, r, session)
+
+    def recover_acp(self, name, task):
+        """Read an existing run without sending or resuming a task."""
+        if is_leaf_context() or not uses_acp(name) or not re.fullmatch(r"forum-[a-f0-9]{32}", task):
+            raise PermissionError("top-level ACP recovery only")
+        r = self.rpc("tasks/get", {"id": task}, task)
+        if r.get("id") != task:
+            raise ValueError("unexpected task")
+        return self._acp_result(name, task, r, None)
+
+    def _acp_result(self, name, task, r, session):
         if r["status"]["state"] != "completed":
             if session and expired([r["status"], r.get("error_cause"), r.get("error")]):
                 raise SessionExpiredError("session expired")

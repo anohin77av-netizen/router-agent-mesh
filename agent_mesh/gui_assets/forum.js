@@ -171,6 +171,7 @@ const I18N = {
   ]
  }
 };
+let details=false;
 let lang=localStorage.getItem('forumLang') || 'en';
 if(!Object.hasOwn(I18N,lang))lang='en';
 let L,types,states;
@@ -186,6 +187,8 @@ function translate(){
  document.documentElement.lang=lang;
  for(const bind of bindings) bind();
  document.title=L.labels[0];
+ $('debugToggle').textContent=lang==='ru'?(details?'Сводка':'Отладка'):(details?'Summary':'Details');
+ $('summaryTitle').textContent=lang==='ru'?'Задачи проекта':'Project tasks';
  $('langBtn').textContent=lang==='en'?'RU':'EN';
  const kind=$('kind'), prev=kind.value;
  kind.replaceChildren();
@@ -256,11 +259,32 @@ function show(){
  }
  for(const p of tree.get(null)||[])draw(p,0)
 }
+$('debugToggle').onclick=()=>{
+ if(busy)return;
+ details=!details;
+ document.querySelector('main').hidden=!details;
+ $('monitor').hidden=details;
+ translate();refresh();
+};
+function monitor(d){
+ const ru=lang==='ru';
+ const counts=[d.assigned,d.rework,d.review,d.accepted,d.escalated,d.objections];
+ const labels=ru?['Назначено','Доработка','На проверке','Принято','Нужен ведущий','Возражения']:
+ ['Assigned','Rework','In review','Accepted','Escalated','Objections'];
+ $('metrics').replaceChildren(...counts.map((v,i)=>{
+  const box=el('div','',i>3&&v?'attention':'');
+  box.append(el('span',labels[i]),el('b',v));
+  return box;
+ }));
+ $('monitorNote').textContent=d.dispatch_error||(ru?'Принято рецензентом. Доказательства запрашивайте у оркестратора.':
+ 'Acceptance is a review decision. Ask the orchestrator for evidence.');
+}
 async function refresh(){
  if(busy)return;busy=true;
  try{
- const d=await api('list');$('project').textContent=d.project;$('status').textContent=d.dispatch?L.delivery:L.local;
+ const d=await api(details?'list':'status');$('project').textContent=d.project;$('status').textContent=d.dispatch?L.delivery:L.local;
  $('dispatchAlert').hidden=!d.dispatch_error;$('dispatchAlert').textContent=d.dispatch_error||'';
+ if(!details){monitor(d);return}
  if(!$('people').children.length){
  for(const [a,s] of Object.entries(d.profiles))check('people',a,s.join(' · '));
  for(const s of new Set(Object.values(d.profiles).flat()))check('skills',s)
@@ -284,8 +308,8 @@ async function refresh(){
   $('objections').append(chip);
  }
  for(const t of x.tasks){
-  const card=el('div',[t.task,t.assignee,t.resource,L.taskStates[t.state],t.sha256?.slice(0,12)].filter(Boolean).join(' · '),'task');
-  if(t.state==='result')for(const kind of ['verify','reject']){
+  const card=el('div',[t.task,t.assignee,t.reviewer?'→ '+t.reviewer:'',t.resource,L.taskStates[t.state],t.sha256?.slice(0,12)].filter(Boolean).join(' · '),'task');
+  if(t.state==='result'&&(!t.reviewer||t.reviewer===d.me))for(const kind of ['verify','reject']){
    const b=el('button',types[kind],'quiet');
    b.onclick=()=>{choose(t.latest);$('kind').value=kind;syncExtra();document.querySelector('input[name="sha256"]').value=t.sha256;$('text').focus()};
    card.append(b);
@@ -337,4 +361,4 @@ $('exportBtn').onclick=async()=>{
   }
  }catch(e){fail(e)}
 };
-translate();refresh();setInterval(refresh,4500);
+translate();refresh();setInterval(()=>{if(!document.hidden)refresh()},10000);
