@@ -11,7 +11,7 @@ def make(tmp_path):
 @pytest.mark.needs_tiktoken_encoding
 def test_context_digest_respects_token_budget_priority_and_omitted_count(tmp_path):
     op = make(tmp_path)
-    op.open("one", "Review", 5000, ["api"])
+    op.open("one", "Review", 5000, ["api"], budget=30)
 
     def write(kind, key, **kw):
         return op.write(kind, topic="one", text=key, key=key, **kw)["seq"]
