@@ -11,7 +11,10 @@ import threading
 import time
 from pathlib import Path
 from subprocess import TimeoutExpired
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from .windows_sandbox_boundary import WindowsSandboxPolicy
 
 from .guardian import atomic_json, containment_mode, finish_active_launch, read_json, register_active_launch
 from .process_control import (
@@ -42,7 +45,7 @@ def _read_bytes(path: Path) -> bytes:
 class ExecutionManager:
     """One explicit provider. Provider failure never retries a different launch."""
 
-    def __init__(self, state_dir: Path, *, workspace: Path, provider: str = "direct", supervisor=None):
+    def __init__(self, state_dir: Path, *, workspace: Path, provider: str = "direct", supervisor: Any = None) -> None:
         if provider not in {"direct", "qwen"}:
             raise ValueError("provider must be direct or qwen")
         if provider == "qwen" and supervisor is None:
@@ -54,15 +57,15 @@ class ExecutionManager:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.last_run_report: dict[str, Any] = {}
 
-    def start(self):
+    def start(self) -> None:
         if self.supervisor is not None:
             self.supervisor.start()
 
-    def stop(self, grace_s=1.0):
+    def stop(self, grace_s: float = 1.0) -> None:
         if self.supervisor is not None:
             self.supervisor.stop(grace_s=grace_s)
 
-    def health_snapshot(self):
+    def health_snapshot(self) -> dict[str, Any]:
         return {"state": "READY", "provider": self.provider, "workspace": str(self.workspace),
                 "containment_mode": containment_mode(), "qwen_model_used": False}
 
@@ -74,7 +77,7 @@ class ExecutionManager:
         return {"run_dir": str(root), "nonce": nonce, "job_name": "Local\\RouterAgentMesh_" + nonce,
                 "task_id": task_id, "containment_mode": containment_mode()}
 
-    def _validate_attempt(self, attempt: dict) -> Path:
+    def _validate_attempt(self, attempt: dict[str, Any]) -> Path:
         nonce = attempt.get("nonce", "")
         if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
             raise ValueError("invalid attempt nonce")
@@ -93,13 +96,16 @@ class ExecutionManager:
             raise ValueError("attempt identity mismatch")
         return root
 
-    def execute(self, argv, *, cwd, deadline_s, cancel_event=None, on_started=None,
-                extra_env=None, drop_env=None, attempt=None, stdin_bytes: bytes | None = None,
-                sandbox_policy=None) -> QwenTransportResult:
+    def execute(self, argv: list[str], *, cwd: str | Path, deadline_s: float, cancel_event: threading.Event | None = None,
+                on_started: Callable[..., None] | None = None,
+                extra_env: Mapping[str, str] | None = None, drop_env: Sequence[str] | None = None,
+                attempt: dict[str, Any] | None = None, stdin_bytes: bytes | None = None,
+                sandbox_policy: WindowsSandboxPolicy | None = None) -> QwenTransportResult:
         if os.name == "posix":
             from . import posix_containment
 
-            if not posix_containment._has_proc():
+            has_proc: Callable[[], bool] = posix_containment._has_proc
+            if not has_proc():
                 raise UnsupportedPlatformError("POSIX managed execution requires /proc")
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and "\0" not in x for x in argv):
             raise ValueError("argv must be a nonempty string list")
@@ -201,7 +207,7 @@ class ExecutionManager:
                 except TimeoutExpired:
                     threading.Thread(target=proc.wait, daemon=True).start()
 
-    def _bound_record(self, root: Path, name: str, attempt: dict) -> dict | None:
+    def _bound_record(self, root: Path, name: str, attempt: dict[str, Any]) -> dict[str, Any] | None:
         record = read_json(root / name)
         if record is None:
             return None
@@ -209,8 +215,8 @@ class ExecutionManager:
             raise RuntimeError("stale or invalid guardian record")
         return record
 
-    def collect(self, attempt: dict, *, cancel_event: threading.Event | None = None,
-                on_started: Callable | None = None, wait_s: float = 0,
+    def collect(self, attempt: dict[str, Any], *, cancel_event: threading.Event | None = None,
+                on_started: Callable[..., None] | None = None, wait_s: float = 0,
                 transport_error: str | None = None,
                 cancel_on_timeout: bool = False) -> QwenTransportResult:
         root = self._validate_attempt(attempt)
@@ -359,6 +365,6 @@ class ExecutionManager:
         return QwenTransportResult(code, _read_bytes(root / "child_stdout.bin"),
                                    _read_bytes(root / "child_stderr.bin"), execution)
 
-    def request_cancel(self, attempt: dict) -> None:
+    def request_cancel(self, attempt: dict[str, Any]) -> None:
         root = self._validate_attempt(attempt)
         atomic_json(root / "cancel.req", {"version": 1, "nonce": attempt["nonce"], "requested_at": time.time()})

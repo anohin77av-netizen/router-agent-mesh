@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import math
+import re
 import sqlite3
 import time
 import uuid
@@ -10,7 +12,7 @@ from pathlib import Path
 
 from . import forum
 from .forum_operator import Operator, tokens
-from .forum_transport import PreSendError, parse_reply
+from .forum_transport import PreSendError, TaskNotFoundError, parse_reply, uses_acp
 from .redaction import redact_secrets
 from .runtime_config import is_leaf_context
 
@@ -38,7 +40,10 @@ def digest(text):
 
 
 class Dispatcher:
-    def __init__(self, operator, topic):
+    def __init__(self, operator, topic, *, stale_after_s: float = 900.0):
+        if not math.isfinite(stale_after_s) or stale_after_s <= 0:
+            raise ValueError("invalid stale timeout")
+        self.stale_after_s = stale_after_s
         if not forum.valid_id(topic) or is_leaf_context():
             raise PermissionError("valid topic and top-level operator required")
         self.op = operator
@@ -52,6 +57,40 @@ class Dispatcher:
             db.execute("""CREATE TABLE IF NOT EXISTS forum_dispatch_outbox(
                 run TEXT PRIMARY KEY,project TEXT,topic TEXT,agent TEXT,seq INTEGER,
                 task TEXT,actual INTEGER,request TEXT)""")
+
+    def abort_run(self, run_id: str, reason: str = "operator_abort") -> bool:
+        if not re.fullmatch(r"forum-[0-9a-f]{32}", run_id):
+            return False
+        with self.op.db() as db:
+            changed = db.execute("""UPDATE forum_runs SET state='abandoned', error=?, finished=?
+                WHERE project=? AND topic=? AND detail=? AND state IN ('running','uncertain')
+                AND NOT EXISTS (SELECT 1 FROM forum_dispatch_outbox WHERE run=?)""",
+                (redact_secrets(reason)[:240], time.time(), *self.loc, run_id, run_id))
+            return changed.rowcount == 1
+
+    def expire_stale(self):
+        # Never hold the write lock during a Gateway lookup.
+        with self.op.db() as db:
+            rows = db.execute("""SELECT topic,agent,detail FROM forum_runs
+                WHERE project=? AND state IN ('running','uncertain') AND detail LIKE 'forum-%'
+                AND coalesce(finished,created) <= ? AND NOT EXISTS
+                (SELECT 1 FROM forum_dispatch_outbox WHERE run=forum_runs.detail)""",
+                (self.loc[0], time.time() - self.stale_after_s)).fetchall()
+        for topic, agent, run in rows:
+            if not re.fullmatch(r"forum-[0-9a-f]{32}", run):
+                continue
+            if uses_acp(agent) and hasattr(self.op.transport, "rpc"):
+                try:
+                    record = self.op.transport.rpc("tasks/get", {"id": run}, run, timeout=5)
+                    if record.get("id") != run or record["status"]["state"] not in (
+                            "completed", "failed", "canceled", "expired", "rejected"):
+                        continue
+                except TaskNotFoundError:
+                    pass
+                except Exception:
+                    continue
+            target = self if topic == self.loc[1] else Dispatcher(self.op, topic)
+            target.abort_run(run, "stale_timeout")
 
     def jobs(self, db):
         for row in db.execute(QUEUE, self.loc):
@@ -74,8 +113,8 @@ class Dispatcher:
                     job["run"] = prior[1]
                 elif db.execute("""SELECT 1 FROM forum_runs x JOIN forum_posts p ON p.seq=x.seq
                     WHERE x.state IN ('running','uncertain') AND (x.agent=? OR
-                    (x.project=? AND x.topic=? AND json_extract(p.details,'$.task')=?))""",
-                    (agent, *self.loc, job["task"])).fetchone():
+                    (x.project=? AND x.topic=? AND x.seq=? AND json_extract(p.details,'$.task')=?))""",
+                    (agent, *self.loc, job["seq"], job["task"])).fetchone():
                     job["block"] = "busy"
             yield job
 
@@ -104,6 +143,7 @@ class Dispatcher:
         )
 
     def claim(self):
+        self.expire_stale()
         with self.op.db() as db:
             db.execute("BEGIN IMMEDIATE")
             remaining = db.execute("""SELECT cap-COALESCE((SELECT sum(coalesce(actual,reserve))
@@ -129,8 +169,9 @@ class Dispatcher:
         change = db.execute("""UPDATE forum_runs SET state=?,actual=?,finished=?,latency_s=max(0,?-created)
             WHERE project=? AND topic=? AND agent=? AND seq=? AND detail=? AND state IN ('running','uncertain')""",
             (state, actual, now, now, *self.loc, j["agent"], j["seq"], run))
-        if change.rowcount != 1:
+        if change.rowcount != 1 and state == "delivered":
             raise ValueError("lost reservation")
+        return change.rowcount == 1
 
     def flush(self):
         with self.op.db() as db:
@@ -229,7 +270,8 @@ class Dispatcher:
                            (run, *self.loc, name, j["seq"], j["task"], actual, json.dumps(request)))
             return self.flush() or dict(info, state="queued")
         with self.op.db() as db:
-            self.finish(db, j, run, state, actual)
+            if not self.finish(db, j, run, state, actual):
+                state = "obsolete"
         return dict(info, state=state)
 
 
@@ -238,6 +280,8 @@ def main():
     parser.add_argument("config", type=Path)
     parser.add_argument("topic")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--abort-run", metavar="RUN_ID")
+    parser.add_argument("--stale-after-s", type=float, default=900.0)
     mode.add_argument("--recover", metavar="RUN_ID")
     mode.add_argument("--once", action="store_true")
     mode.add_argument("--watch", action="store_true")
@@ -251,7 +295,10 @@ def main():
         if not db.execute("SELECT 1 FROM forum_projects WHERE project=? AND leader='moderator'",
                           (cfg["project"],)).fetchone():
             parser.error("unknown moderator project")
-    dispatcher = Dispatcher(Operator(**cfg), args.topic)
+    dispatcher = Dispatcher(Operator(**cfg), args.topic, stale_after_s=args.stale_after_s)
+    if args.abort_run:
+        print(json.dumps({"aborted": dispatcher.abort_run(args.abort_run)}))
+        return
     if args.recover:
         print(json.dumps(dispatcher.recover(args.recover)))
         return

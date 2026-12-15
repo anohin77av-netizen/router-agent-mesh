@@ -32,7 +32,8 @@ def status(f):
                                (f.project,)))
     issues = f.db.execute("""SELECT count(*) FROM forum_posts WHERE project=? AND kind='objection'
                              AND resolution IS NULL""", (f.project,)).fetchone()[0]
-    paused = f.db.execute("SELECT count(*) FROM forum_routes WHERE project=? AND rejects>=2",
+    paused = f.db.execute("SELECT count(*) FROM forum_routes JOIN forum_tasks USING(project,task) "
+                          "WHERE project=? AND rejects>=2 AND state='reject' ",
                           (f.project,)).fetchone()[0]
     return dict(assigned=counts.get("assign", 0), review=counts.get("result", 0),
                 rework=counts.get("reject", 0) - paused, escalated=paused,

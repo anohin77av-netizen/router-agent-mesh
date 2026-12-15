@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from agent_mesh.bus_clocks import MAX_EXECUTION_BUDGET_S, validate_budget
 from agent_mesh.a2a_versions import dispatch_a2a
-from agent_mesh.bus_config import ScopedTokenRegistry, write_private_file
+from agent_mesh.bus_config import ScopedTokenRegistry, _has_scope, write_private_file
 from agent_mesh.events import EventProvenance, redact_secrets
 from agent_mesh.worker_telemetry import WorkerRun, observe_acp
 from agent_mesh.verification import WorktreeLease, WorktreeLeaseBusyError, verify_tests
@@ -788,14 +788,7 @@ class MK4A2AGateway:
         return normalized
 
     def _collides_with_non_worker_owner(self, candidate: str) -> bool:
-        for role_name in ("operator", "observer", "chatgpt_web"):
-            tok = self.token_registry.tokens_by_role.get(role_name)
-            if not tok:
-                continue
-            ident = self.token_registry.authenticate(tok)
-            if ident is not None and ident.owner_id == candidate:
-                return True
-        return False
+        return candidate in self.token_registry.non_worker_owner_ids()
 
     def _ensure_acp_worker_mcp_server(self, *, worker_owner_id: str) -> dict[str, Any]:
         if not self.gateway_url:
@@ -1422,6 +1415,7 @@ class MK4A2AGateway:
             )
             if modular_enabled is None:
                 modular_enabled = getattr(self.contract_hook, "modular_adapters_enabled", False)
+            context_level: object = None
             if modular_call and not modular_enabled:
                 return _rpc_error(req_id, -32601, f"Method not found: {method}")
             if caller is None:
@@ -1481,6 +1475,9 @@ class MK4A2AGateway:
                     }
                 else:
                     payload = dict(self._extract_payload(params))
+                    for field in ("context_pack_uri", "context_tokens"):
+                        if payload.get(field) is None:
+                            payload.pop(field, None)
                 context_level = payload.get("context_level", "L1" if payload.get("context_pack_uri") else None)
                 payload.pop("_task_id", None)
                 payload.pop("current_depth", None)
@@ -1497,7 +1494,7 @@ class MK4A2AGateway:
                     if payload.get("skill") != _ACP_SESSION_SKILL and str(payload.get("agent")).lower() == "cursor":
                         raise ValueError("context options unsupported for this profile")
                     payload = pack_delegation(
-                        payload, owner=caller, can_read="task:get" in (scopes or ()),
+                        payload, owner=caller, can_read=_has_scope(scopes, "task:get"),
                         lookup=self.task_service.get_task,
                     )
             except (QwenTransportError, ValueError, TypeError) as exc:

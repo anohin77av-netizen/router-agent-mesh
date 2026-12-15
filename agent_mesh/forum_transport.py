@@ -26,6 +26,10 @@ def uses_acp(name):
     )
 
 
+class TaskNotFoundError(RuntimeError):
+    """The gateway explicitly reported this task missing."""
+
+
 class SessionExpiredError(RuntimeError):
     pass
 
@@ -168,6 +172,9 @@ class Transport:
         self.save(label, dict(response=r, error=err))
         if not ok or not r or "error" in r:
             error = (r or {}).get("error") or err
+            if (method == "tasks/get" and isinstance(error, dict) and error.get("code") == -32001
+                    and error.get("message") == f"Task not found: {task}"):
+                raise TaskNotFoundError("mesh task not found")
             if expired(error):
                 raise SessionExpiredError("session expired")
             raise RuntimeError("mesh rpc rejected: provider error")

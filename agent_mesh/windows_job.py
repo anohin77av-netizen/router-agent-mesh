@@ -15,7 +15,10 @@ import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from agent_mesh.windows_sandbox_boundary import WindowsJobResourceLimits
 
 try:
     from .process_control import (
@@ -186,13 +189,13 @@ class SECURITY_ATTRIBUTES(ctypes.Structure):
 class WindowsJobApi:
     """Typed Win32 binding for Job Objects, extended attributes, and processes."""
 
-    def __init__(self, *, _kernel: Any = None, _get_error=None, _set_error=None):
+    def __init__(self, *, _kernel: Any = None, _get_error: Callable[[], int] | None = None, _set_error: Callable[[int], None] | None = None) -> None:
         if _kernel is None:
             if os.name != "nt":
                 raise UnsupportedPlatformError("Windows Job objects require Windows")
-            _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            _kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
         self.kernel = _kernel
-        self._get_error = _get_error or getattr(ctypes, "get_last_error", lambda: 0)
+        self._get_error: Callable[[], int] = _get_error or getattr(ctypes, "get_last_error", None) or (lambda: 0)
         self._set_error = _set_error or getattr(ctypes, "set_last_error", lambda _code: None)
 
         self._bind("CreateJobObjectW", HANDLE, [ctypes.c_void_p, ctypes.c_wchar_p])
@@ -212,7 +215,7 @@ class WindowsJobApi:
         self._bind("GetStdHandle", HANDLE, [DWORD])
         self._bind("GetProcessTimes", BOOL, [HANDLE, *([ctypes.POINTER(FILETIME)] * 4)])
 
-    def _bind(self, name: str, restype: Any, argtypes: list[Any]):
+    def _bind(self, name: str, restype: Any, argtypes: list[Any]) -> Any:
         function = getattr(self.kernel, name)
         function.restype = restype
         function.argtypes = argtypes
@@ -226,7 +229,7 @@ class WindowsJobApi:
 
     def create_job_object(self, name: str | None = None) -> int:
         try:
-            ctypes.windll.kernel32.SetLastError(0)
+            getattr(ctypes, "windll").kernel32.SetLastError(0)
         except Exception:
             pass
         handle = self.kernel.CreateJobObjectW(None, name)
@@ -242,7 +245,7 @@ class WindowsJobApi:
     def set_kill_on_job_close(self, handle: int) -> None:
         self.set_job_limits(handle, None)
 
-    def set_job_limits(self, handle: int, limits) -> None:
+    def set_job_limits(self, handle: int, limits: WindowsJobResourceLimits | None = None) -> None:
         info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if limits is not None:
@@ -372,7 +375,7 @@ class WindowsJobApi:
 
     def create_job_attribute_list(
         self, job_handle: int, inherited: tuple[int, ...] = ()
-    ) -> ctypes.Array:
+    ) -> ctypes.Array[ctypes.c_char]:
         unique_handles = tuple(dict.fromkeys(h for h in inherited if not _is_invalid_handle(h)))
         count = 2 if unique_handles else 1
         size = SIZE_T(0)
@@ -390,7 +393,7 @@ class WindowsJobApi:
             attributes.append(
                 (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, (HANDLE * len(unique_handles))(*unique_handles))
             )
-        attr_buf._values = attributes
+        setattr(attr_buf, "_values", attributes)
         try:
             for attribute, value in attributes:
                 if not self.kernel.UpdateProcThreadAttribute(
@@ -523,7 +526,7 @@ class WindowsJob:
         self,
         name: str | None = None,
         *,
-        limits=None,
+        limits: WindowsJobResourceLimits | None = None,
         _api: WindowsJobApi | None = None,
         _process_api: WindowsProcessApi | None = None,
     ):

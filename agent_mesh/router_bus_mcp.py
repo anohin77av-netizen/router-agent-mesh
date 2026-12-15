@@ -1137,7 +1137,7 @@ class RouterBusMcpServer:
             try:
                 resp = self._post_gateway(
                     {"jsonrpc": "2.0", "id": req_id, "method": "mesh.exposed_tools",
-                     "params": {"allowed_modules": allowed_modules}},
+                     "params": {"allowed_modules": list(allowed_modules) if isinstance(allowed_modules, (set, frozenset)) else allowed_modules}},
                     authorization_header=effective_auth, hop_header=hop_token,
                 )
             except Exception as exc:
@@ -1156,7 +1156,7 @@ class RouterBusMcpServer:
                 name = tool["name"]
                 if name in _BOARD_INBOX_TOOLS or name == "tasks_wait_any":
                     module = "board" if name in _BOARD_INBOX_TOOLS else "tasks"
-                    if modules is None or (isinstance(modules, (list, tuple)) and module in modules):
+                    if modules is None or (isinstance(modules, (list, tuple, set, frozenset)) and module in modules):
                         tools[name] = tool
             updated = {**result, "tools": list(tools.values())}
             if "count" in updated:

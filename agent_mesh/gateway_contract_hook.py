@@ -752,11 +752,12 @@ class GatewayContractHook:
         )
 
         if include_meta_tools and scopes and allowed_modules is None and self.default_allowed_modules is None:
+            from .bus_config import _has_scope
             from .router_bus_mcp import _CONTROL_PLANE_TOOL_DEFS, _TOOL_SCOPES
 
             names = {t["name"] for t in tools}
             tools.extend(t for t in _CONTROL_PLANE_TOOL_DEFS
-                         if t["name"] not in names and _TOOL_SCOPES[t["name"]] in scopes)
+                         if t["name"] not in names and _has_scope(scopes, _TOOL_SCOPES[t["name"]]))
         return tools
 
     def catalog_index(

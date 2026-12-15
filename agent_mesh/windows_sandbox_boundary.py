@@ -121,12 +121,17 @@ READONLY_FORBIDDEN_FLAGS: frozenset[str] = frozenset(
         "--edit",
         "--auto-approve",
         "--allow-write",
+        "--accept-edits",
     }
 )
 
 READONLY_FORBIDDEN_FLAG_VALUES: frozenset[tuple[str, str]] = frozenset(
     {
         ("-s", "workspace-write"),
+        ("-s", "danger-full-access"),
+        ("--permission-mode", "bypasspermissions"),
+        ("--permission-mode", "acceptedits"),
+        ("--permission-mode", "dontask"),
         ("--sandbox", "workspace-write"),
         ("--sandbox", "danger-full-access"),
         ("--mode", "accept-edits"),
@@ -443,6 +448,8 @@ def validate_windows_argv(argv: Sequence[str], policy: WindowsSandboxPolicy) -> 
 
     if policy.read_only:
         low_args = [t.lower() for t in cleaned[1:]]
+        if cli_profile == "agy" and "--sandbox" not in cleaned[1:][:low_args.index("--") if "--" in low_args else None]:
+            raise BoundaryViolationError("WIN_SBX_AGY_SANDBOX_REQUIRED", "agy requires explicit --sandbox")
         for tok in low_args:
             flag_name, sep, flag_val = tok.partition("=")
             if flag_name in READONLY_FORBIDDEN_FLAGS:
@@ -497,7 +504,7 @@ def build_sanitized_windows_env(
     if policy.scrub_provider_keys:
         dropped |= set(PROVIDER_SECRET_ENV_KEYS)
     if mode != NetworkPolicyMode.CONTROLLED:
-        dropped.update(k.upper() for k in PROXY_ENV_KEYS)
+        dropped.update(PROXY_ENV_KEYS)
 
     overrides: dict[str, str] = {
         "PYTHONUTF8": "1",
@@ -513,12 +520,15 @@ def build_sanitized_windows_env(
         overrides["PIP_NO_INDEX"] = "1"
         overrides["NO_PROXY"] = "*" if mode == NetworkPolicyMode.OFFLINE else "127.0.0.1,localhost,::1"
 
+    defaults = overrides.copy()
     if extra_env:
         for raw_k, raw_v in extra_env.items():
             k = str(raw_k).upper()
             v = str(raw_v)
             if not k or "=" in k or "\x00" in k or "\x00" in v:
                 raise BoundaryViolationError("WIN_SBX_ENV_NUL", f"NUL byte in env variable {k!r}")
+            if k not in dropped and defaults.get(k) == v:
+                continue
             if k in dropped or k in overrides or k == "MESH_LEAF":
                 raise BoundaryViolationError(
                     "WIN_SBX_ENV_FORBIDDEN_KEY",
@@ -600,7 +610,7 @@ def classify_windows_outcome(
 ) -> OutcomeClassification:
     """Classify post-run outcome into POLICY_DENIED / CLI_SANDBOX_DENIED / OS_PERMISSION_DENIED / TIMEOUT / OK."""
     meta = execution_meta or {}
-    combined = f"{stderr}\n{stdout}"
+    combined = stderr if exit_code == 0 else f"{stderr}\n{stdout}"
 
     # 1. Positive stop / cleanup evidence check (fail-closed; never false PASS)
     cleanup_state = str(meta.get("cleanup_state") or "unknown").lower()
@@ -625,6 +635,9 @@ def classify_windows_outcome(
         )
 
     # 3. Leaf CLI internal sandbox/approval denial (checked even if exit_code == 0)
+    if meta.get("denial_code") == BoundaryDenialCode.CLI_SANDBOX_DENIED.value:
+        return OutcomeClassification(code=BoundaryDenialCode.CLI_SANDBOX_DENIED, ok=False,
+                                     signal="cli_sandbox_denied", detail=_redact_text(str(meta.get("reason", "")))[:240])
     for sig_name, pat in _CLI_SANDBOX_DENIAL_PATTERNS:
         m = pat.search(combined)
         if m:
