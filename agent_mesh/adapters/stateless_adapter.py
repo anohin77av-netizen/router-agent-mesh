@@ -399,8 +399,13 @@ def dispatch_metadata(
 ) -> dict[str, Any]:
     raw_caller = getattr(plan, "stage_agent_id", "") or plan.caller
     caller_id = raw_caller.strip() if isinstance(raw_caller, str) else ""
+    clean_meta = (
+        {k: v for k, v in metadata.items() if k not in {"agent_id", "owner_id", "caller"}}
+        if caller_id
+        else dict(metadata)
+    )
     return {
-        **metadata,
+        **clean_meta,
         **({"agent_id": caller_id} if caller_id else {}),
         "antigravity.google/root_conversation_id": plan.root_conversation_id,
         "correlation_id": plan.correlation_id,

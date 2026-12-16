@@ -1330,11 +1330,11 @@ class MK4A2AGateway:
         scopes = None if principal is None else principal.scopes
         max_depth = 0 if principal is None else principal.max_depth
         caller = None if principal is None else owner_key_for_token(principal.token)
-        stage_actor = (
-            None
-            if principal is None
-            else (getattr(principal, "owner_id", "") or "").strip() or caller
-        )
+        stage_actor = None
+        if principal is not None:
+            raw_owner = (getattr(principal, "owner_id", "") or "").strip()
+            default_owner_hash = hashlib.sha256(principal.token.encode("utf-8")).hexdigest()[:32]
+            stage_actor = raw_owner if (raw_owner and raw_owner != default_owner_hash) else caller
         task_id = str(params.get("id") or "")
         task_owner = self._book.owner_of(task_id) if task_id else None
         decision = authorize(
@@ -1398,7 +1398,7 @@ class MK4A2AGateway:
                 return _rpc_error(req_id, -32002, "STAGE_KIT_OPERATOR_ONLY")
             kwargs = {**params, "principal_role": role, "hop_depth": depth}
             if name == "assign_stage_kit":
-                kwargs.setdefault("actor", stage_actor or caller)
+                kwargs["actor"] = stage_actor or caller
             try:
                 result = handler(**kwargs)
             except (ValueError, TypeError) as exc:

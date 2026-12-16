@@ -41,7 +41,7 @@ def gateway(tmp_path, monkeypatch):
 def test_dispatch_metadata():
     plan = SimpleNamespace(caller=" worker ", root_conversation_id="root", correlation_id="corr",
                            attempt_id="attempt", gateway_task_id="task", canonical_id=TARGET)
-    assert dispatch_metadata(plan, {"agent_id": "fake", "extra": 1}) == {
+    assert dispatch_metadata(plan, {"agent_id": "fake", "owner_id": "spoof", "caller": "spoof", "extra": 1}) == {
         "agent_id": "worker", "extra": 1, "antigravity.google/root_conversation_id": "root",
         "correlation_id": "corr", "attempt_id": "attempt", "task_id": "task", "canonical_id": TARGET,
     }
@@ -69,7 +69,7 @@ def test_controls(gateway, separator):
             denied = rpc(gateway, method, {**params, "principal_role": "operator", "hop_depth": 0},
                          role, hop_token=hop)
             assert denied["error"]["code"] == -32002
-        result = rpc(gateway, method, params)["result"]
+        result = rpc(gateway, method, {**params, **({"actor": "spoofed"} if action == "assign" else {})})["result"]
         if action == "assign":
             assert result["assignment"]["kit"] == "read"
         elif action == "get":
