@@ -397,7 +397,8 @@ def broker_tool(capability: CapabilityRecord) -> str:
 def dispatch_metadata(
     plan: ContractDispatchContext, metadata: Mapping[str, Any]
 ) -> dict[str, Any]:
-    caller_id = plan.caller.strip() if isinstance(plan.caller, str) else ""
+    raw_caller = getattr(plan, "stage_agent_id", "") or plan.caller
+    caller_id = raw_caller.strip() if isinstance(raw_caller, str) else ""
     return {
         **metadata,
         **({"agent_id": caller_id} if caller_id else {}),

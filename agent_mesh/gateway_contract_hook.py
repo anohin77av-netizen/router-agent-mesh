@@ -1217,6 +1217,7 @@ class GatewayContractHook:
         internal_pipeline: bool = False,
         modular_call: bool = False,
         root_conversation_id: str = "",
+        stage_agent_id: str | None = None,
         _snapshot: _PolicyRuntimeSnapshot | None = None,
     ) -> ContractDispatchContext:
         """Resolve capability, enforce exposure/modules, pre-check idempotency, authorize, and reserve attempt."""
@@ -1254,9 +1255,14 @@ class GatewayContractHook:
                 cap = None
 
         stage_key = None
+        eff_stage_caller = (
+            stage_agent_id.strip()
+            if isinstance(stage_agent_id, str) and stage_agent_id.strip()
+            else caller
+        )
         stage_policy = getattr(self, "stage_kit_policy", None)
         if stage_policy is not None:
-            stage_key = self.stage_key_for_call(metadata, caller, root_conversation_id)
+            stage_key = self.stage_key_for_call(metadata, eff_stage_caller, root_conversation_id)
             stage_task = str(metadata.get("stage_task_id") or metadata.get("board_task_id") or "").strip() or None
             if cap is not None and not stage_allows(
                 stage_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
@@ -1817,6 +1823,7 @@ class GatewayContractHook:
                     worktree_path=worktree_path,
                     root_conversation_id=root_conversation_id,
                     caller=caller,
+                    stage_agent_id=eff_stage_caller,
                 )
 
     def authorize_cancel(

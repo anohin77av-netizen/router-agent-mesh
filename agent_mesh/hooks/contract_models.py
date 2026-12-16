@@ -218,6 +218,7 @@ class ContractDispatchContext:
     worktree_path: str | None = None
     root_conversation_id: str = ""
     caller: str = ""
+    stage_agent_id: str = ""
     modular_adapters_enabled: bool = False
 
 

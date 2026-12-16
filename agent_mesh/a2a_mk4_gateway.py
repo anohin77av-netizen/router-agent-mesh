@@ -1330,6 +1330,11 @@ class MK4A2AGateway:
         scopes = None if principal is None else principal.scopes
         max_depth = 0 if principal is None else principal.max_depth
         caller = None if principal is None else owner_key_for_token(principal.token)
+        stage_actor = (
+            None
+            if principal is None
+            else (getattr(principal, "owner_id", "") or "").strip() or caller
+        )
         task_id = str(params.get("id") or "")
         task_owner = self._book.owner_of(task_id) if task_id else None
         decision = authorize(
@@ -1393,7 +1398,7 @@ class MK4A2AGateway:
                 return _rpc_error(req_id, -32002, "STAGE_KIT_OPERATOR_ONLY")
             kwargs = {**params, "principal_role": role, "hop_depth": depth}
             if name == "assign_stage_kit":
-                kwargs.setdefault("actor", caller)
+                kwargs.setdefault("actor", stage_actor or caller)
             try:
                 result = handler(**kwargs)
             except (ValueError, TypeError) as exc:
@@ -1411,7 +1416,7 @@ class MK4A2AGateway:
                 params=params,
                 role=role,
                 scopes=scopes,
-                caller=caller,
+                caller=stage_actor,
                 hop_depth=hop_depth,
                 root_conversation_id=root_conversation_id,
             )
@@ -1422,7 +1427,7 @@ class MK4A2AGateway:
                 params=params,
                 role=role,
                 scopes=scopes,
-                caller=caller,
+                caller=stage_actor,
                 hop_depth=hop_depth,
                 root_conversation_id=root_conversation_id,
             )
@@ -1433,7 +1438,7 @@ class MK4A2AGateway:
                 params=params,
                 role=role,
                 scopes=scopes,
-                caller=caller,
+                caller=stage_actor,
                 hop_depth=hop_depth,
                 root_conversation_id=root_conversation_id,
             )
@@ -1576,8 +1581,11 @@ class MK4A2AGateway:
                     if modular_call:
                         before_kwargs["modular_call"] = True
                         before_kwargs["root_conversation_id"] = str(effective_root_convo)
-                    if hook_snap is not None and "_snapshot" in inspect.signature(self.contract_hook.before_dispatch).parameters:
+                    before_params = inspect.signature(self.contract_hook.before_dispatch).parameters
+                    if hook_snap is not None and "_snapshot" in before_params:
                         before_kwargs["_snapshot"] = hook_snap
+                    if stage_actor is not None and "stage_agent_id" in before_params:
+                        before_kwargs["stage_agent_id"] = stage_actor
                     dispatch_ctx = self.contract_hook.before_dispatch(
                         task_id=task_id,
                         payload=payload,
