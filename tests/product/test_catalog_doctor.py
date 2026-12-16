@@ -47,12 +47,12 @@ def test_check_catalog_rejects_pre_w2_counts():
 def test_check_catalog_rejects_duplicate_canonical_id():
     assert cli._check_catalog(_catalog(43, 37, duplicate=True)) == (
         "fail",
-        "43/37 total/exposed (expected 43/37)",
+        "43/37 total/exposed (expected 43/37; duplicate/empty canonical_id)",
     )
 
 
 def test_check_catalog_rejects_empty_canonical_id():
     assert cli._check_catalog(_catalog(43, 37, empty_id=True)) == (
         "fail",
-        "43/37 total/exposed (expected 43/37)",
+        "43/37 total/exposed (expected 43/37; duplicate/empty canonical_id)",
     )

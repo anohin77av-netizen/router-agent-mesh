@@ -204,7 +204,8 @@ def _check_catalog(config: dict[str, Any]) -> tuple[str, str]:
     expected = f"{_CATALOG_TOTAL}/{_CATALOG_EXPOSED}"
     if observed == (_CATALOG_TOTAL, _CATALOG_EXPOSED) and identity_ok:
         return "ok", f"{expected} total/exposed"
-    return "fail", f"{observed[0]}/{observed[1]} total/exposed (expected {expected})"
+    suffix = "; duplicate/empty canonical_id" if not identity_ok else ""
+    return "fail", f"{observed[0]}/{observed[1]} total/exposed (expected {expected}{suffix})"
 
 
 def _check_grok_settings(config: dict[str, Any]) -> tuple[str, str]:
