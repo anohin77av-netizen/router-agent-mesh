@@ -751,7 +751,7 @@ class GatewayContractHook:
         scopes = None if principal_scopes is None else tuple(principal_scopes)
         tools = _get_exposed_tools_for_context_impl(
             catalog=snap.catalog,
-            stage_kit_policy=self.stage_kit_policy,
+            stage_kit_policy=getattr(self, "stage_kit_policy", None),
             agent_id=agent_id,
             task_id=task_id,
             session_id=session_id,
@@ -793,7 +793,7 @@ class GatewayContractHook:
         snap = self._policy_snapshot
         return _catalog_index_impl(
             catalog=snap.catalog,
-            stage_kit_policy=self.stage_kit_policy,
+            stage_kit_policy=getattr(self, "stage_kit_policy", None),
             agent_id=agent_id,
             task_id=task_id,
             session_id=session_id,
@@ -828,7 +828,7 @@ class GatewayContractHook:
         return _capability_schema_impl(
             canonical_id,
             catalog=snap.catalog,
-            stage_kit_policy=self.stage_kit_policy,
+            stage_kit_policy=getattr(self, "stage_kit_policy", None),
             agent_id=agent_id,
             task_id=task_id,
             session_id=session_id,
@@ -1149,7 +1149,7 @@ class GatewayContractHook:
 
     def get_stage_kit(
         self, *, agent_id: str, task_id: str | None = None, session_id: str | None = None,
-        principal_role: str = "operator", hop_depth: int = 0,
+        principal_role: str = "anonymous", hop_depth: int = 0,
     ) -> dict[str, Any] | None:
         self._require_stage_operator(principal_role, hop_depth)
         current = self._stage_policy().board.current(agent_id, task_id=task_id, session_id=session_id)
@@ -1158,7 +1158,7 @@ class GatewayContractHook:
     def stage_kit_history(
         self, *, task_id: str | None = None, agent_id: str | None = None,
         since_event_id: int = 0, limit: int = 50,
-        principal_role: str = "operator", hop_depth: int = 0,
+        principal_role: str = "anonymous", hop_depth: int = 0,
     ) -> dict[str, Any]:
         self._require_stage_operator(principal_role, hop_depth)
         return self._stage_policy().board.history(
@@ -1179,8 +1179,8 @@ class GatewayContractHook:
         metadata: Mapping[str, Any], caller: str, root_conversation_id: str,
     ) -> tuple[str, str]:
         return (
-            str(metadata.get("agent_id") or metadata.get("owner_id") or caller or "").strip(),
-            str(metadata.get("session_id") or root_conversation_id or "").strip(),
+            str(caller or "").strip(),
+            str(root_conversation_id or metadata.get("session_id") or "").strip(),
         )
 
     def _release_stage_call(self, ledger_task_id: str) -> None:
@@ -1246,11 +1246,12 @@ class GatewayContractHook:
                 cap = None
 
         stage_key = None
-        if self.stage_kit_policy is not None:
+        stage_policy = getattr(self, "stage_kit_policy", None)
+        if stage_policy is not None:
             stage_key = self.stage_key_for_call(metadata, caller, root_conversation_id)
             stage_task = str(metadata.get("stage_task_id") or metadata.get("board_task_id") or "").strip() or None
             if cap is not None and not stage_allows(
-                self.stage_kit_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
+                stage_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
             ):
                 raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
 

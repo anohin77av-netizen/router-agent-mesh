@@ -130,11 +130,12 @@ def hook(policy, tmp_path):
     return hook
 
 
-def dispatch(hook, task="call-1"):
+def dispatch(hook, task="call-1", *, caller="a", metadata=None):
     return hook.before_dispatch(
         task_id=task, payload={"capability": "code.ast.search", "arguments": {"query": "overview"}},
-        metadata={"owner_id": "a", "stage_task_id": "t"}, root_conversation_id="s",
-        role="worker", caller="fallback", hop_depth=0, scopes=(),
+        metadata=metadata if metadata is not None else {"stage_task_id": "t"},
+        root_conversation_id="s",
+        role="worker", caller=caller, hop_depth=0, scopes=(),
         request_sha256="a"*64, canonical_payload_bytes=64,
     )
 
@@ -166,15 +167,21 @@ def test_access(hook):
     hook.assign_stage_kit(principal_role="orchestrator", **args)
     check("a", "s", True)
     check("a", "wrong", False)
-    assert hook.get_stage_kit(agent_id="a")["kit"] == "read"
-    assert hook.stage_kit_history(agent_id="a")["next_cursor"] == 1
-    for role, depth in [("worker", 0), ("operator", 1)]:
-        for fn in (
-            lambda: hook.get_stage_kit(agent_id="a", principal_role=role, hop_depth=depth),
-            lambda: hook.stage_kit_history(agent_id="a", principal_role=role, hop_depth=depth),
-        ):
+    assert hook.get_stage_kit(agent_id="a", principal_role="operator")["kit"] == "read"
+    assert hook.stage_kit_history(agent_id="a", principal_role="operator")["next_cursor"] == 1
+    with pytest.raises(ContractHookRejection) as err:
+        dispatch(
+            hook,
+            "call-spoof",
+            caller="b",
+            metadata={"agent_id": "admin", "owner_id": "admin", "stage_task_id": "t"},
+        )
+    assert err.value.code == "STAGE_KIT_DENIED"
+    for role, depth in [(None, 0), ("worker", 0), ("operator", 1)]:
+        kw = {} if role is None else {"principal_role": role}
+        for getter in (hook.get_stage_kit, hook.stage_kit_history):
             with pytest.raises(ContractHookRejection) as err:
-                fn()
+                getter(agent_id="a", hop_depth=depth, **kw)
             assert err.value.code == "STAGE_KIT_OPERATOR_ONLY"
 
 
