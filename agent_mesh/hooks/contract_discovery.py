@@ -147,6 +147,17 @@ def _get_cached_example(cap: CapabilityRecord) -> str:
     return rendered
 
 
+def stage_allows(
+    policy: Any, rec: CapabilityRecord, agent_id: str | None,
+    task_id: str | None, session_id: str | None,
+) -> bool:
+    names = rec.name_mapping
+    return policy.is_allowed(
+        agent_id, names.v6_mcp_name or names.canonical_id, module=rec.module,
+        canonical_id=names.canonical_id, task_id=task_id, session_id=session_id,
+    )
+
+
 def get_exposed_tools_for_context(
     *,
     catalog: CapabilityCatalog,
@@ -158,6 +169,10 @@ def get_exposed_tools_for_context(
     modular_adapters_enabled: bool = False,
     default_allowed_modules: tuple[str, ...] | None = None,
     role_default_scopes: Mapping[str, tuple[str, ...]] | None = None,
+    stage_kit_policy: Any = None,
+    agent_id: str | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build filtered tools/list for a session context (eager + operator_only + 2 meta-tools)."""
     eff_role = str(principal_role or "anonymous")
@@ -202,6 +217,9 @@ def get_exposed_tools_for_context(
             eff_scopes
         ):
             continue
+        if stage_kit_policy is not None and agent_id is not None:
+            if not stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id):
+                continue
         tools.append(
             {
                 "name": rec.name_mapping.v6_mcp_name or rec.name_mapping.canonical_id,
@@ -237,6 +255,10 @@ def catalog_index(
     modular_adapters_enabled: bool = False,
     default_allowed_modules: tuple[str, ...] | None = None,
     role_default_scopes: Mapping[str, tuple[str, ...]] | None = None,
+    stage_kit_policy: Any = None,
+    agent_id: str | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Level-2 meta-method: 1-line index of allowed capabilities (optional inline schemas when <= max_inline_schemas)."""
     if not isinstance(include_schemas, bool):
@@ -339,6 +361,9 @@ def catalog_index(
             if query_norm not in haystack:
                 continue
 
+        if stage_kit_policy is not None and agent_id is not None:
+            if not stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id):
+                continue
         matched_records.append(rec)
         items.append(
             {
@@ -388,6 +413,10 @@ def capability_schema(
     modular_adapters_enabled: bool = False,
     default_allowed_modules: tuple[str, ...] | None = None,
     role_default_scopes: Mapping[str, tuple[str, ...]] | None = None,
+    stage_kit_policy: Any = None,
+    agent_id: str | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Level-2 meta-method: load full schema for exactly one authorized capability."""
     if not isinstance(canonical_id, str) or not canonical_id.strip():
@@ -449,6 +478,10 @@ def capability_schema(
                 "MISSING_SCOPES",
                 f"MISSING_SCOPES:{','.join(missing)}",
             )
+
+    if stage_kit_policy is not None and agent_id is not None:
+        if not stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id):
+            raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
 
     return {
         "canonical_id": rec.name_mapping.canonical_id,

@@ -20,6 +20,7 @@ import secrets
 import sqlite3
 import threading
 from collections.abc import Iterable, Mapping
+from dataclasses import asdict
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -62,7 +63,9 @@ from agent_mesh.hooks.contract_models import (
     _resolve_trusted_file as _resolve_trusted_file,
 )
 
+from .stage_kit_board import StageBudgetAdvisor, StageKitTransitionError
 from .hooks.contract_discovery import (
+    stage_allows,
     capability_schema as _capability_schema_impl,
     catalog_index as _catalog_index_impl,
     dispatch_capability_handler as _dispatch_capability_handler_impl,
@@ -160,6 +163,7 @@ class GatewayContractHook:
         auto_issue_two_step_permits: bool = False,
         async_r1_runner: Any = None,
         worktree_verifier: Any = None,
+        stage_kit_policy: Any = None,
         _catalog_path: Path | None = None,
         _schema_path: Path | None = None,
         _repo_root: Path | None = None,
@@ -169,6 +173,9 @@ class GatewayContractHook:
         _explicit_enforce_capabilities: frozenset[str] | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self.stage_kit_policy = stage_kit_policy
+        self._active_stage_calls: dict[tuple[str, str], int] = {}
+        self._attempt_stage_keys: dict[str, tuple[str, str]] = {}
         self._reload_lock = threading.RLock()
         self._idem_stripes: tuple[threading.Lock, ...] = tuple(
             threading.Lock() for _ in range(_IDEM_LOCK_STRIPES)
@@ -734,6 +741,9 @@ class GatewayContractHook:
         *,
         principal_scopes: Iterable[str] | None = None,
         hop_depth: int = 0,
+        agent_id: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
         include_meta_tools: bool = True,
     ) -> list[dict[str, Any]]:
         """Build filtered tools/list for a session context (eager + operator_only + 2 meta-tools)."""
@@ -741,6 +751,10 @@ class GatewayContractHook:
         scopes = None if principal_scopes is None else tuple(principal_scopes)
         tools = _get_exposed_tools_for_context_impl(
             catalog=snap.catalog,
+            stage_kit_policy=self.stage_kit_policy,
+            agent_id=agent_id,
+            task_id=task_id,
+            session_id=session_id,
             allowed_modules=allowed_modules,
             principal_role=principal_role,
             principal_scopes=scopes,
@@ -767,6 +781,9 @@ class GatewayContractHook:
         principal_role: str = "anonymous",
         principal_scopes: Iterable[str] | None = None,
         hop_depth: int = 0,
+        agent_id: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
         module: str | None = None,
         query: str | None = None,
         effect: str | None = None,
@@ -776,6 +793,10 @@ class GatewayContractHook:
         snap = self._policy_snapshot
         return _catalog_index_impl(
             catalog=snap.catalog,
+            stage_kit_policy=self.stage_kit_policy,
+            agent_id=agent_id,
+            task_id=task_id,
+            session_id=session_id,
             catalog_digest=snap.catalog_digest,
             allowed_modules=allowed_modules,
             principal_role=principal_role,
@@ -798,12 +819,19 @@ class GatewayContractHook:
         principal_role: str = "anonymous",
         principal_scopes: Iterable[str] | None = None,
         hop_depth: int = 0,
+        agent_id: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Level-2 meta-method: load full schema for exactly one authorized capability."""
         snap = self._policy_snapshot
         return _capability_schema_impl(
             canonical_id,
             catalog=snap.catalog,
+            stage_kit_policy=self.stage_kit_policy,
+            agent_id=agent_id,
+            task_id=task_id,
+            session_id=session_id,
             allowed_modules=allowed_modules,
             principal_role=principal_role,
             principal_scopes=principal_scopes,
@@ -1091,6 +1119,74 @@ class GatewayContractHook:
             allowed_modules=allowed_modules,
         )
 
+    @staticmethod
+    def _require_stage_operator(principal_role: str, hop_depth: int) -> None:
+        if principal_role not in {"operator", "orchestrator"} or int(hop_depth or 0) != 0:
+            raise ContractHookRejection(-32002, "STAGE_KIT_OPERATOR_ONLY", "Root operator required")
+
+    def _stage_policy(self) -> Any:
+        if self.stage_kit_policy is None:
+            raise ContractHookRejection(-32002, "STAGE_KIT_DISABLED", "Stage policy is disabled")
+        return self.stage_kit_policy
+
+    def assign_stage_kit(
+        self, *, principal_role: str, hop_depth: int = 0, agent_id: str, task_id: str,
+        kit: str, session_id: str = "", authority_epoch: int = 1, ttl_s: float | None = None,
+        expected_rev: int | None = None, previous_result: str = "",
+        artifact_ref: str | None = None, verify_artifact_exists: bool = False, actor: str = "",
+    ) -> dict[str, Any]:
+        self._require_stage_operator(principal_role, hop_depth)
+        with self._lock:
+            try:
+                return self._stage_policy().assign(
+                    agent_id, task_id, kit, session_id=session_id, authority_epoch=authority_epoch,
+                    ttl_s=ttl_s, expected_rev=expected_rev, previous_result=previous_result,
+                    artifact_ref=artifact_ref, verify_artifact_exists=verify_artifact_exists,
+                    actor=actor, in_flight_check=self.has_active_calls,
+                )
+            except StageKitTransitionError as exc:
+                raise ContractHookRejection(-32002, exc.code, exc.message) from exc
+
+    def get_stage_kit(
+        self, *, agent_id: str, task_id: str | None = None, session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        current = self._stage_policy().board.current(agent_id, task_id=task_id, session_id=session_id)
+        return asdict(current) if current else None
+
+    def stage_kit_history(
+        self, *, task_id: str | None = None, agent_id: str | None = None,
+        since_event_id: int = 0, limit: int = 50,
+    ) -> dict[str, Any]:
+        return self._stage_policy().board.history(
+            task_id=task_id, agent_id=agent_id, since_event_id=since_event_id, limit=limit,
+        )
+
+    advise_stage_budget = staticmethod(StageBudgetAdvisor.advise)
+
+    def has_active_calls(self, agent_id: str, session_id: str | None = None) -> bool:
+        with self._lock:
+            if session_id:
+                return self._active_stage_calls.get((agent_id, session_id), 0) > 0
+            return any(aid == agent_id and count > 0
+                       for (aid, _), count in self._active_stage_calls.items())
+
+    @staticmethod
+    def stage_key_for_call(
+        metadata: Mapping[str, Any], caller: str, root_conversation_id: str,
+    ) -> tuple[str, str]:
+        return (
+            str(metadata.get("agent_id") or metadata.get("owner_id") or caller or "").strip(),
+            str(metadata.get("session_id") or root_conversation_id or "").strip(),
+        )
+
+    def _release_stage_call(self, ledger_task_id: str) -> None:
+        with self._lock:
+            key = self._attempt_stage_keys.pop(ledger_task_id, None)
+            if key is not None:
+                self._active_stage_calls[key] -= 1
+                if not self._active_stage_calls[key]:
+                    del self._active_stage_calls[key]
+
     def before_dispatch(
         self,
         *,
@@ -1144,6 +1240,15 @@ class GatewayContractHook:
                         str(exc),
                     ) from exc
                 cap = None
+
+        stage_key = None
+        if self.stage_kit_policy is not None:
+            stage_key = self.stage_key_for_call(metadata, caller, root_conversation_id)
+            stage_task = str(metadata.get("stage_task_id") or metadata.get("board_task_id") or "").strip() or None
+            if cap is not None and not stage_allows(
+                self.stage_kit_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
+            ):
+                raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
 
         eff_role = str(role or "anonymous")
         eff_hop_depth = int(hop_depth or 0)
@@ -1518,6 +1623,11 @@ class GatewayContractHook:
             )
 
             with self._lock:
+                # Assignment may have changed during authority evaluation.
+                if stage_key is not None and cap is not None and not stage_allows(
+                    self.stage_kit_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
+                ):
+                    raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
                 live_snap = self._policy_snapshot
                 if (
                     live_snap.snapshot_epoch != snap.snapshot_epoch
@@ -1664,6 +1774,9 @@ class GatewayContractHook:
                     raise ContractHookRejection(-32002, exc.code, str(exc)) from exc
 
                 self._active_attempts[task_id] = (bound_task_id, attempt_id, eff_epoch, eff_corr)
+                if stage_key is not None:
+                    self._active_stage_calls[stage_key] = self._active_stage_calls.get(stage_key, 0) + 1
+                    self._attempt_stage_keys[bound_task_id] = stage_key
 
                 return ContractDispatchContext(
                     gateway_task_id=task_id,
@@ -1916,6 +2029,7 @@ class GatewayContractHook:
         if ctx.replayed_task or not ctx.attempt_id:
             return
         with self._lock:
+            self._release_stage_call(ctx.ledger_task_id)
             self._active_attempts.pop(ctx.gateway_task_id, None)
             cur = self.ledger.get_attempt(ctx.attempt_id)
             if cur is None or cur["attempt_state"] in _TERMINAL_ATTEMPT_STATES:
@@ -2028,6 +2142,15 @@ class GatewayContractHook:
                 ),
             )
 
+        try:
+            return self._finalize_dispatch(ctx, gateway_record, result_data, error)
+        finally:
+            self._release_stage_call(ctx.ledger_task_id)
+
+    def _finalize_dispatch(
+        self, ctx: ContractDispatchContext, gateway_record: dict[str, Any],
+        result_data: dict[str, Any] | None, error: BaseException | None,
+    ) -> ContractPostDispatchResult | None:
         raw_exec = result_data.get("execution") if isinstance(result_data, dict) else None
         execution: dict[str, Any] = raw_exec if isinstance(raw_exec, dict) else {}
         # Keep cleanup and stop evidence together. Prefer a record with verified
