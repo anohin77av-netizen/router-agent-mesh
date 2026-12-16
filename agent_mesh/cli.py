@@ -168,12 +168,43 @@ def _check_router_bus_config(config: dict[str, Any]) -> tuple[str, str]:
     return "ok", f"Token-free stdio bridges: {', '.join(checked)}"
 
 
+# WP3 catalog after CAD Pilot W2: 43 records, 6 of them pipeline_only.
+_CATALOG_TOTAL = 43
+_CATALOG_EXPOSED = 37
+
+
+def _catalog_ids_unique(records: list[Any]) -> bool:
+    """True when every record is a dict with a unique, non-empty canonical id."""
+    seen: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            return False
+        mapping = record.get("name_mapping")
+        if not isinstance(mapping, dict):
+            return False
+        canonical_id = mapping.get("canonical_id")
+        if not isinstance(canonical_id, str) or not canonical_id.strip() or canonical_id in seen:
+            return False
+        seen.add(canonical_id)
+    return True
+
+
 def _check_catalog(config: dict[str, Any]) -> tuple[str, str]:
     records = config.get("records", [])
-    exposed = sum(record.get("exposure") != "pipeline_only" for record in records)
-    observed = (len(records), exposed)
-    return ("ok" if observed == (42, 35) else "fail",
-            f"{observed[0]}/{observed[1]} total/exposed (expected 42/35)")
+    if not isinstance(records, list):
+        observed = (0, 0)
+        identity_ok = False
+    else:
+        exposed = sum(
+            isinstance(record, dict) and record.get("exposure") != "pipeline_only"
+            for record in records
+        )
+        observed = (len(records), exposed)
+        identity_ok = _catalog_ids_unique(records)
+    expected = f"{_CATALOG_TOTAL}/{_CATALOG_EXPOSED}"
+    if observed == (_CATALOG_TOTAL, _CATALOG_EXPOSED) and identity_ok:
+        return "ok", f"{expected} total/exposed"
+    return "fail", f"{observed[0]}/{observed[1]} total/exposed (expected {expected})"
 
 
 def _check_grok_settings(config: dict[str, Any]) -> tuple[str, str]:
