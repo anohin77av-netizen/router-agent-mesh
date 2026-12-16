@@ -397,8 +397,10 @@ def broker_tool(capability: CapabilityRecord) -> str:
 def dispatch_metadata(
     plan: ContractDispatchContext, metadata: Mapping[str, Any]
 ) -> dict[str, Any]:
+    caller_id = plan.caller.strip() if isinstance(plan.caller, str) else ""
     return {
         **metadata,
+        **({"agent_id": caller_id} if caller_id else {}),
         "antigravity.google/root_conversation_id": plan.root_conversation_id,
         "correlation_id": plan.correlation_id,
         "attempt_id": plan.attempt_id,

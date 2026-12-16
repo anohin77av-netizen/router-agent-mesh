@@ -546,6 +546,7 @@ class GatewayContractHook:
         auto_issue_two_step_permits: bool = False,
         async_r1_runner: Any = None,
         worktree_verifier: Any = None,
+        stage_kit_policy: Any = None,
     ) -> GatewayContractHook:
         """Build a fully validated gateway hook from disk artifacts."""
         repo_path = Path(repo_root).expanduser().resolve()
@@ -620,6 +621,7 @@ class GatewayContractHook:
             auto_issue_two_step_permits=auto_issue_two_step_permits,
             async_r1_runner=async_r1_runner,
             worktree_verifier=worktree_verifier,
+            stage_kit_policy=stage_kit_policy,
             _catalog_path=eff_cat_path,
             _schema_path=eff_sch_path,
             _repo_root=repo_path,
@@ -1165,7 +1167,13 @@ class GatewayContractHook:
             task_id=task_id, agent_id=agent_id, since_event_id=since_event_id, limit=limit,
         )
 
-    advise_stage_budget = staticmethod(StageBudgetAdvisor.advise)
+    @staticmethod
+    def advise_stage_budget(
+        *, principal_role: str | None = None, hop_depth: int = 0, **budget: Any,
+    ) -> dict[str, Any]:
+        if principal_role is not None:
+            GatewayContractHook._require_stage_operator(principal_role, hop_depth)
+        return StageBudgetAdvisor.advise(**budget)
 
     def has_active_calls(self, agent_id: str, session_id: str | None = None) -> bool:
         with self._lock:

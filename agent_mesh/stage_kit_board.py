@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -253,3 +255,33 @@ class StageBudgetAdvisor:
             "token_utilization": round(tokens, 4), "reason": reason,
             "handoff_fields": ["previous_result", "artifact_ref"],
         }
+
+
+def load_stage_kit_policy_from_env() -> StageKitPolicy | None:
+    if os.getenv("MESH_STAGE_KITS_ENABLED", "").strip().lower() not in {"1", "true", "yes"}:
+        return None
+    board_raw = os.getenv("MESH_STAGE_KITS_BOARD", "").strip()
+    if not board_raw:
+        raise ValueError("MESH_STAGE_KITS_BOARD is required when MESH_STAGE_KITS_ENABLED is enabled")
+    kits_raw = os.getenv("MESH_STAGE_KITS_PATH", "").strip()
+    if not kits_raw:
+        raise ValueError("MESH_STAGE_KITS_PATH is required when MESH_STAGE_KITS_ENABLED is enabled")
+    kits = json.loads(Path(kits_raw).read_text(encoding="utf-8"))
+    if not isinstance(kits, dict) or not all(
+        isinstance(names, list) and all(isinstance(name, str) for name in names)
+        for names in kits.values()
+    ):
+        raise ValueError("Stage kits must map names to lists of strings")
+    if kits.get("off", []) != []:
+        raise ValueError("The off kit must be empty")
+    kits["off"] = []
+
+    def entries(key: str) -> list[str]:
+        return [item.strip() for item in os.getenv(key, "").split(",") if item.strip()]
+
+    return StageKitPolicy(
+        StageKitBoard(Path(board_raw)), kits,
+        governed_modules=entries("MESH_STAGE_KITS_MODULES"),
+        governed_prefixes=entries("MESH_STAGE_KITS_PREFIXES"),
+        exempt_agents=entries("MESH_STAGE_KITS_EXEMPT_AGENTS"),
+    )

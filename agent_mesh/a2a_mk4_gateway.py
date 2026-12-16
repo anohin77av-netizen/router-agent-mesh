@@ -68,7 +68,17 @@ _MESH_META_METHODS = frozenset({
     "mesh.catalog_index", "mesh.capability_schema", "mesh.exposed_tools", "mesh.invoke",
 })
 _MODULAR_CALL_METHODS = frozenset({"mesh.invoke", "mesh/invoke", "tools/call"})
+_STAGE_CONTROL_METHODS = {
+    alias: handler
+    for action, handler in (
+        ("assign", "assign_stage_kit"), ("get", "get_stage_kit"),
+        ("history", "stage_kit_history"), ("advise", "advise_stage_budget"),
+    )
+    for alias in (f"mesh.stage_kit.{action}", f"mesh/stage_kit/{action}")
+}
+
 _INVOCATION_METADATA_KEYS = frozenset({
+    "stage_task_id", "board_task_id", "session_id",
     "allowed_modules", "authority_epoch", "correlation_id", "explicit_user_opt_in",
     "idempotency_key", "permit_id", "staging_id", "preview_token", "approval_token",
     "worktree_path", "workspace_id", "task_id", "antigravity.google/root_conversation_id",
@@ -1371,6 +1381,30 @@ class MK4A2AGateway:
                 strict_cancel=strict_cancel,
             )
 
+        if method in _STAGE_CONTROL_METHODS:
+            if caller is None or role is None:
+                return _rpc_error(req_id, -32002, "authentication required")
+            name = _STAGE_CONTROL_METHODS[method]
+            handler = getattr(self.contract_hook, name, None)
+            if not callable(handler):
+                return _rpc_error(req_id, -32601, f"Method not found: {method}")
+            depth = int(hop_depth or 0)
+            if name == "advise_stage_budget" and (role not in {"operator", "orchestrator"} or depth):
+                return _rpc_error(req_id, -32002, "STAGE_KIT_OPERATOR_ONLY")
+            kwargs = {**params, "principal_role": role, "hop_depth": depth}
+            if name == "assign_stage_kit":
+                kwargs.setdefault("actor", caller)
+            try:
+                result = handler(**kwargs)
+            except (ValueError, TypeError) as exc:
+                return _rpc_error(req_id, -32602, str(exc))
+            except Exception as exc:
+                rpc_err = _rpc_error_from_exception(req_id, exc)
+                if rpc_err is None:
+                    raise
+                return rpc_err
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
         if method in {"mesh.catalog_index", "mesh/catalog_index"}:
             return self._rpc_catalog_index(
                 req_id=req_id,
@@ -1379,6 +1413,7 @@ class MK4A2AGateway:
                 scopes=scopes,
                 caller=caller,
                 hop_depth=hop_depth,
+                root_conversation_id=root_conversation_id,
             )
 
         if method in {"mesh.capability_schema", "mesh/capability_schema"}:
@@ -1389,6 +1424,7 @@ class MK4A2AGateway:
                 scopes=scopes,
                 caller=caller,
                 hop_depth=hop_depth,
+                root_conversation_id=root_conversation_id,
             )
 
         if method in {"mesh.exposed_tools", "mesh/exposed_tools"}:
@@ -1399,6 +1435,7 @@ class MK4A2AGateway:
                 scopes=scopes,
                 caller=caller,
                 hop_depth=hop_depth,
+                root_conversation_id=root_conversation_id,
             )
 
         modular_call = method in _MODULAR_CALL_METHODS
@@ -1872,6 +1909,21 @@ class MK4A2AGateway:
             return {**res, "cancel_authority": cancel_auth.to_dict()}
         return res
 
+    def _stage_discovery_context(
+        self, caller: str, params: dict[str, Any], meta: dict[str, Any], root_conversation_id: str | None,
+    ) -> dict[str, Any]:
+        if getattr(self.contract_hook, "stage_kit_policy", None) is None:
+            return {}
+        task = meta.get("stage_task_id") or meta.get("board_task_id") or params.get("stage_task_id")
+        session = str(root_conversation_id or "").strip() or str(
+            params.get("session_id") or meta.get("session_id") or ""
+        ).strip()
+        return {
+            "agent_id": caller,
+            "task_id": (task.strip() or None) if isinstance(task, str) else None,
+            "session_id": session or None,
+        }
+
     def _rpc_catalog_index(
         self,
         *,
@@ -1881,6 +1933,7 @@ class MK4A2AGateway:
         scopes: Any,
         caller: str | None,
         hop_depth: int | None,
+        root_conversation_id: str | None = None,
     ) -> dict[str, Any]:
         if caller is None or role is None:
             return _rpc_error(req_id, -32002, "authentication required")
@@ -1894,6 +1947,7 @@ class MK4A2AGateway:
                 principal_role=role,
                 principal_scopes=scopes,
                 hop_depth=int(hop_depth or 0),
+                **self._stage_discovery_context(caller, params, meta, root_conversation_id),
                 module=params.get("module"),
                 query=params.get("query"),
                 effect=params.get("effect"),
@@ -1915,6 +1969,7 @@ class MK4A2AGateway:
         scopes: Any,
         caller: str | None,
         hop_depth: int | None,
+        root_conversation_id: str | None = None,
     ) -> dict[str, Any]:
         if caller is None or role is None:
             return _rpc_error(req_id, -32002, "authentication required")
@@ -1929,6 +1984,7 @@ class MK4A2AGateway:
                 principal_role=role,
                 principal_scopes=scopes,
                 hop_depth=int(hop_depth or 0),
+                **self._stage_discovery_context(caller, params, meta, root_conversation_id),
             )
         except Exception as exc:
             rpc_err = _rpc_error_from_exception(req_id, exc)
@@ -1946,6 +2002,7 @@ class MK4A2AGateway:
         scopes: Any,
         caller: str | None,
         hop_depth: int | None,
+        root_conversation_id: str | None = None,
     ) -> dict[str, Any]:
         if caller is None or role is None:
             return _rpc_error(req_id, -32002, "authentication required")
@@ -1959,6 +2016,7 @@ class MK4A2AGateway:
                 role,
                 principal_scopes=scopes,
                 hop_depth=int(hop_depth or 0),
+                **self._stage_discovery_context(caller, params, meta, root_conversation_id),
                 include_meta_tools=bool(params.get("include_meta_tools", True)),
             )
         except Exception as exc:
@@ -2535,6 +2593,19 @@ def create_a2a_http_server(
         contract_hook.worktree_verifier = worktree_verifier
     if contract_hook is not None and post_run_filter is not None:
         contract_hook.post_run_filter = post_run_filter
+    if (
+        contract_hook is not None and getattr(contract_hook, "stage_kit_policy", None) is None
+        and os.environ.get("MESH_STAGE_KITS_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+    ):
+        try:
+            import router_mesh_extensions.adapters.stage_kit_bridge as stage_kit_bridge
+
+            loaded_policy = stage_kit_bridge.load_stage_kit_policy_from_env()
+        except (ModuleNotFoundError, AttributeError):
+            from agent_mesh.stage_kit_board import load_stage_kit_policy_from_env
+
+            loaded_policy = load_stage_kit_policy_from_env()
+        contract_hook.stage_kit_policy = loaded_policy
     adapter_client = None
     execution_client = None
     staging_store: PersistentStagingStore | None = None
@@ -2560,10 +2631,21 @@ def create_a2a_http_server(
 
         provider = shared_token_provider or (lambda: os.environ.get("ROUTER_V6_SHARED_MCP_TOKEN", ""))
         shared_mcp_port = _SharedMcpHealthProbe.resolve_port()
-        adapter_client = McpHttpClient(provider, context.state_dir, port=shared_mcp_port)
+        client_options: dict[str, Any] = {"port": shared_mcp_port}
+        explicit_tok = os.environ.get("ROUTER_SHARED_MCP_TOKEN_FILE", "").strip()
+        try:
+            from router_mesh_extensions.adapters.mcp_http_client import load_token_resolver_from_file
+        except ImportError:
+            load_token_resolver_from_file = None
+        if (
+            explicit_tok and load_token_resolver_from_file is not None
+            and "token_resolver" in inspect.signature(McpHttpClient.__init__).parameters
+        ):
+            client_options["token_resolver"] = load_token_resolver_from_file(Path(explicit_tok))
+        adapter_client = McpHttpClient(provider, context.state_dir, **client_options)
         # The runtime anomaly broker deadline is 2400 seconds, including serial samples.
         execution_client = McpHttpClient(
-            provider, context.state_dir, port=shared_mcp_port, pool_size=2, timeout_s=2410
+            provider, context.state_dir, pool_size=2, timeout_s=2410, **client_options
         )
         if enable_default_stage3_guards:
             from agent_mesh.adapters.worktree_verifier import WorktreeEvidenceVerifier
