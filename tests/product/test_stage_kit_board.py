@@ -33,8 +33,10 @@ def test_transitions(policy):
     assert first["assignment"]["rev"] == first["event_id"] == 1
     assert board.current("a", now=11, task_id="other") is None
     assert board.current("a", now=11, session_id="other") is None
-    assert policy.is_allowed("a", "alias", canonical_id="code.ast.search", now=11)
-    assert not policy.is_allowed("a", "code.other", now=11)
+    assert not policy.is_allowed("a", "alias", canonical_id="code.ast.search", task_id="t", now=11)
+    assert not policy.is_allowed("a", "alias", canonical_id="code.ast.search", session_id="s", now=11)
+    assert policy.is_allowed("a", "alias", canonical_id="code.ast.search", task_id="t", session_id="s", now=11)
+    assert not policy.is_allowed("a", "code.other", task_id="t", session_id="s", now=11)
     for rev, code in [(0, "REVISION_CONFLICT"), (1, "TASK_SWITCH_REQUIRES_OFF")]:
         with pytest.raises(StageKitTransitionError) as err:
             policy.assign("a", "next", "read", now=12, expected_rev=rev)
@@ -42,11 +44,11 @@ def test_transitions(policy):
     policy.assign("a", "", "off", expected_rev=1, now=13, previous_result="done")
     current = board.current("a", now=14)
     assert (current.task_id, current.kit, current.rev) == ("t", "off", 2)
-    assert not policy.is_allowed("a", "code.ast.search", now=14)
+    assert not policy.is_allowed("a", "code.ast.search", task_id="t", now=14)
     policy.assign("a", "next", "read", now=15)
     assert StageKitBoard(board.db_path).current("a", now=16).created_at == 10
     assert board.current("a", now=25) is None
-    assert not policy.is_allowed("a", "code.ast.search", now=25)
+    assert not policy.is_allowed("a", "code.ast.search", task_id="next", now=25)
     policy.assign("a", "new", "read", expected_rev=3, now=25)
     page = board.history(agent_id="a", limit=0)
     assert page["next_cursor"] == 1
@@ -166,6 +168,14 @@ def test_access(hook):
     check("a", "wrong", False)
     assert hook.get_stage_kit(agent_id="a")["kit"] == "read"
     assert hook.stage_kit_history(agent_id="a")["next_cursor"] == 1
+    for role, depth in [("worker", 0), ("operator", 1)]:
+        for fn in (
+            lambda: hook.get_stage_kit(agent_id="a", principal_role=role, hop_depth=depth),
+            lambda: hook.stage_kit_history(agent_id="a", principal_role=role, hop_depth=depth),
+        ):
+            with pytest.raises(ContractHookRejection) as err:
+                fn()
+            assert err.value.code == "STAGE_KIT_OPERATOR_ONLY"
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -179,6 +189,11 @@ def test_reservations(hook, fail, monkeypatch):
     assert not hook.has_active_calls("a", "other")
     with pytest.raises(ContractHookRejection) as err:
         hook.assign_stage_kit(kit="off", **args)
+    assert err.value.code == "ACTIVE_CALLS_IN_FLIGHT"
+    with pytest.raises(ContractHookRejection) as err:
+        hook.assign_stage_kit(
+            principal_role="operator", agent_id="a", task_id="t", kit="off", session_id="other",
+        )
     assert err.value.code == "ACTIVE_CALLS_IN_FLIGHT"
     if fail:
         def broken(*args, **kwargs):

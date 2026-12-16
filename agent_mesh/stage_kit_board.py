@@ -150,18 +150,24 @@ class StageKitBoard:
 
     def current(
         self, agent_id: str, *, task_id: str | None = None, session_id: str | None = None,
-        now: float | None = None,
+        require_bound: bool = False, now: float | None = None,
     ) -> StageAssignment | None:
-        if not agent_id.strip():
+        if not isinstance(agent_id, str) or not agent_id.strip():
             return None
         with self._lock, closing(self._connect()) as db:
             row = db.execute("SELECT * FROM stage_assignments WHERE agent_id=?", (agent_id.strip(),)).fetchone()
         if not row or not row["expires_at"] > (time.time() if now is None else now):
             return None
-        if task_id is not None and row["task_id"] != task_id:
-            return None
-        if session_id is not None and row["session_id"] and row["session_id"] != session_id:
-            return None
+        if require_bound:
+            if row["task_id"] and row["task_id"] != (task_id or ""):
+                return None
+            if row["session_id"] and row["session_id"] != (session_id or ""):
+                return None
+        else:
+            if task_id is not None and row["task_id"] != task_id:
+                return None
+            if session_id is not None and row["session_id"] and row["session_id"] != session_id:
+                return None
         return StageAssignment(**row)
 
     def history(
@@ -214,7 +220,9 @@ class StageKitPolicy:
             return True
         if not aid:
             return False
-        assignment = self.board.current(aid, task_id=task_id, session_id=session_id, now=now)
+        assignment = self.board.current(
+            aid, task_id=task_id, session_id=session_id, require_bound=True, now=now,
+        )
         if assignment is None or assignment.kit == "off":
             return False
         allowed = self.kits.get(assignment.kit, frozenset())

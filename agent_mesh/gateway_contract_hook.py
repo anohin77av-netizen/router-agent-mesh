@@ -1142,21 +1142,25 @@ class GatewayContractHook:
                     agent_id, task_id, kit, session_id=session_id, authority_epoch=authority_epoch,
                     ttl_s=ttl_s, expected_rev=expected_rev, previous_result=previous_result,
                     artifact_ref=artifact_ref, verify_artifact_exists=verify_artifact_exists,
-                    actor=actor, in_flight_check=self.has_active_calls,
+                    actor=actor, in_flight_check=lambda aid, _sid: self.has_active_calls(aid),
                 )
             except StageKitTransitionError as exc:
                 raise ContractHookRejection(-32002, exc.code, exc.message) from exc
 
     def get_stage_kit(
         self, *, agent_id: str, task_id: str | None = None, session_id: str | None = None,
+        principal_role: str = "operator", hop_depth: int = 0,
     ) -> dict[str, Any] | None:
+        self._require_stage_operator(principal_role, hop_depth)
         current = self._stage_policy().board.current(agent_id, task_id=task_id, session_id=session_id)
         return asdict(current) if current else None
 
     def stage_kit_history(
         self, *, task_id: str | None = None, agent_id: str | None = None,
         since_event_id: int = 0, limit: int = 50,
+        principal_role: str = "operator", hop_depth: int = 0,
     ) -> dict[str, Any]:
+        self._require_stage_operator(principal_role, hop_depth)
         return self._stage_policy().board.history(
             task_id=task_id, agent_id=agent_id, since_event_id=since_event_id, limit=limit,
         )
