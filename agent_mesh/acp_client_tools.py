@@ -659,8 +659,10 @@ class AcpClientTools:
         if params.get("cwd"):
             cwd = self._resolve_safe_path(str(params["cwd"]))
 
+        from .guardian import worker_env
         proc = subprocess.Popen(
             cmd_list,
+            env=worker_env(dict(os.environ)),
             cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

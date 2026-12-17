@@ -28,7 +28,7 @@ from typing import Any
 
 from .events import BEARER_REGEX
 from .process_control import OwnedProcess
-from .guardian import _create_containment_job, containment_mode
+from .guardian import _create_containment_job, containment_mode, worker_env
 from .posix_containment import PosixContainmentJob
 from .windows_job import WindowsJob
 
@@ -92,7 +92,7 @@ class GuardianControlServer:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.argv = list(argv)
         self.cwd = Path(cwd).resolve() if cwd else self.run_dir
-        self.env = dict(env) if env else None
+        self.env = worker_env(dict(env if env is not None else os.environ))
 
         self.session_budget_s = float(session_budget_s)
         self.turn_budget_s = float(turn_budget_s)

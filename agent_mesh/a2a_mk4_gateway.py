@@ -1398,6 +1398,10 @@ class MK4A2AGateway:
                 return _rpc_error(req_id, -32002, "STAGE_KIT_OPERATOR_ONLY")
             kwargs = {**params, "principal_role": role, "hop_depth": depth}
             if name == "assign_stage_kit":
+                if role not in {"operator", "orchestrator"} or depth:
+                    return _rpc_error(req_id, -32002, "STAGE_KIT_OPERATOR_ONLY")
+                if params.get("expected_rev") is None:
+                    return _rpc_error(req_id, -32602, "expected_rev required")
                 kwargs["actor"] = stage_actor or caller
             try:
                 result = handler(**kwargs)
@@ -1517,6 +1521,28 @@ class MK4A2AGateway:
                     }
                 else:
                     payload = dict(self._extract_payload(params))
+                    # Policy lookup and dispatch must refer to the same operation.
+                    raw_skill = payload.get("skill", "exec_argv")
+                    if not isinstance(raw_skill, str) or not raw_skill.strip():
+                        return _rpc_error(req_id, -32602, "Invalid skill")
+                    skill = raw_skill.strip()
+                    if "skill" in payload:
+                        payload["skill"] = skill
+                    declared = payload.get("capability")
+                    if declared is None:
+                        declared = metadata.get("capability")
+                    if declared is not None and skill in {
+                        "exec_argv", "delegate_cli_agent", "isolated_worktree_task", _ACP_SESSION_SKILL,
+                    }:
+                        catalog = getattr(hook_snap, "catalog", None)
+                        try:
+                            same = (isinstance(declared, str) and bool(declared.strip()) and
+                                    catalog.resolve(declared.strip()).name_mapping.canonical_id
+                                    == catalog.resolve(skill).name_mapping.canonical_id)
+                        except (AttributeError, KeyError, ValueError):
+                            same = False
+                        if not same:
+                            return _rpc_error(req_id, -32602, "CAPABILITY_SKILL_MISMATCH")
                     for field in ("context_pack_uri", "context_tokens"):
                         if payload.get(field) is None:
                             payload.pop(field, None)
@@ -2601,19 +2627,31 @@ def create_a2a_http_server(
         contract_hook.worktree_verifier = worktree_verifier
     if contract_hook is not None and post_run_filter is not None:
         contract_hook.post_run_filter = post_run_filter
-    if (
-        contract_hook is not None and getattr(contract_hook, "stage_kit_policy", None) is None
-        and os.environ.get("MESH_STAGE_KITS_ENABLED", "").strip().lower() in {"1", "true", "yes"}
-    ):
+    from agent_mesh.stage_kit_board import BoardLease, StageKitPolicy, stage_kits_enabled
+    stage_enabled = stage_kits_enabled()
+    if stage_enabled and contract_hook is None:
+        raise ValueError("MESH_STAGE_KITS_ENABLED requires a contract hook and capability catalog")
+    if stage_enabled and getattr(contract_hook, "stage_kit_policy", None) is None:
         try:
             import router_mesh_extensions.adapters.stage_kit_bridge as stage_kit_bridge
 
-            loaded_policy = stage_kit_bridge.load_stage_kit_policy_from_env()
-        except (ModuleNotFoundError, AttributeError):
-            from agent_mesh.stage_kit_board import load_stage_kit_policy_from_env
-
-            loaded_policy = load_stage_kit_policy_from_env()
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"router_mesh_extensions", "router_mesh_extensions.adapters",
+                                "router_mesh_extensions.adapters.stage_kit_bridge"}:
+                raise
+            from agent_mesh import stage_kit_board as stage_kit_bridge
+        loaded_policy = stage_kit_bridge.load_stage_kit_policy_from_env()
+        if loaded_policy is None:
+            raise ValueError("Stage policy enabled but no policy loaded")
         contract_hook.stage_kit_policy = loaded_policy
+    active_policy = getattr(contract_hook, "stage_kit_policy", None)
+    if stage_enabled:
+        domains = getattr(active_policy, "governed_modules", None) or ()
+        prefixes = getattr(active_policy, "governed_prefixes", None) or ()
+        if not any(isinstance(v, str) and v.strip() for v in (*domains, *prefixes)):
+            raise ValueError("Loaded stage kit policy has empty governed scope")
+    if isinstance(active_policy, StageKitPolicy):
+        active_policy.current_epoch = contract_hook.stage_authority_epoch
     adapter_client = None
     execution_client = None
     staging_store: PersistentStagingStore | None = None
@@ -3040,7 +3078,7 @@ def create_a2a_http_server(
             if req_path == "/mcp":
                 result = mcp_server.handle_rpc(request, **context)
             elif (headers.get("a2a-version", "").strip() == "1.0"
-                  and isinstance(rpc_method, str) and rpc_method in _MESH_META_METHODS):
+                  and isinstance(rpc_method, str) and (rpc_method in _MESH_META_METHODS or rpc_method in _STAGE_CONTROL_METHODS)):
                 result = gateway.handle_jsonrpc(request, **context)
             else:
                 result = dispatch_a2a(request, headers.get("a2a-version", ""), gateway.handle_jsonrpc, **context)
@@ -3305,10 +3343,23 @@ def create_a2a_http_server(
                             if execution_client is not None:
                                 execution_client.close_all()
                         finally:
-                            if staging_store is not None:
-                                staging_store.close()
+                            try:
+                                if staging_store is not None:
+                                    staging_store.close()
+                            finally:
+                                if lease is not None:
+                                    lease.close()
 
-    server = RegistryHttpServer((host, port), _Handler)
+    board_path = getattr(getattr(active_policy, "board", None), "db_path", None)
+    lease = None
+    if board_path is not None:
+        lease = BoardLease(Path(board_path))
+    try:
+        server = RegistryHttpServer((host, port), _Handler)
+    except BaseException:
+        if lease is not None:
+            lease.close()
+        raise
     connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
     gateway.gateway_url = f"http://{connect_host}:{int(server.server_address[1])}"
     server.app_registry = registry

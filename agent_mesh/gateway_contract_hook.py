@@ -63,7 +63,7 @@ from agent_mesh.hooks.contract_models import (
     _resolve_trusted_file as _resolve_trusted_file,
 )
 
-from .stage_kit_board import StageBudgetAdvisor, StageKitTransitionError
+from .stage_kit_board import StageBudgetAdvisor, StageKitTransitionError, StageKitPolicy
 from .hooks.contract_discovery import (
     stage_allows,
     capability_schema as _capability_schema_impl,
@@ -143,6 +143,11 @@ __all__ = [
 ]
 
 
+_ROOT_OPERATOR_LEGACY_SKILLS = frozenset({
+    "exec_argv", "delegate_cli_agent", "isolated_worktree_task", "delegate_acp_session",
+})
+
+
 class GatewayContractHook:
     """Attachable WP1/WP2 contract hook for MK4A2AGateway (non-breaking opt-in)."""
 
@@ -213,6 +218,8 @@ class GatewayContractHook:
             authority_bridge._on_snapshot_mutated = self._sync_from_bridge
 
         self.default_workspace_id = str(default_workspace_id or "default")
+        if isinstance(self.stage_kit_policy, StageKitPolicy):
+            self.stage_kit_policy.current_epoch = self.stage_authority_epoch
         self.strict_catalog = bool(strict_catalog)
         self.default_allowed_modules: tuple[str, ...] | None = _normalize_allowed_modules(
             default_allowed_modules
@@ -1126,6 +1133,17 @@ class GatewayContractHook:
         if principal_role not in {"operator", "orchestrator"} or int(hop_depth or 0) != 0:
             raise ContractHookRejection(-32002, "STAGE_KIT_OPERATOR_ONLY", "Root operator required")
 
+    def stage_authority_epoch(self) -> int:
+        """Stage assignments are local to the gateway's configured workspace."""
+        snap = self.policy_snapshot()
+        if snap.v7_client is None:
+            return 0 if snap.mode.value == "enforce" else 1
+        try:
+            epoch = snap.v7_client.get_current_epoch(self.default_workspace_id, timeout_s=0.5)
+            return epoch if type(epoch) is int and epoch >= 1 else 0
+        except Exception:
+            return 0  # No positive assignment can match an unavailable authority.
+
     def _stage_policy(self) -> Any:
         if self.stage_kit_policy is None:
             raise ContractHookRejection(-32002, "STAGE_KIT_DISABLED", "Stage policy is disabled")
@@ -1140,7 +1158,10 @@ class GatewayContractHook:
         self._require_stage_operator(principal_role, hop_depth)
         with self._lock:
             try:
-                return self._stage_policy().assign(
+                policy = self._stage_policy()
+                if kit != "off" and authority_epoch != self.stage_authority_epoch():
+                    raise ContractHookRejection(-32002, "STAGE_EPOCH_MISMATCH", "Check authority epoch")
+                return policy.assign(
                     agent_id, task_id, kit, session_id=session_id, authority_epoch=authority_epoch,
                     ttl_s=ttl_s, expected_rev=expected_rev, previous_result=previous_result,
                     artifact_ref=artifact_ref, verify_artifact_exists=verify_artifact_exists,
@@ -1154,8 +1175,17 @@ class GatewayContractHook:
         principal_role: str = "anonymous", hop_depth: int = 0,
     ) -> dict[str, Any] | None:
         self._require_stage_operator(principal_role, hop_depth)
-        current = self._stage_policy().board.current(agent_id, task_id=task_id, session_id=session_id)
-        return asdict(current) if current else None
+        policy = self._stage_policy()
+        current = policy.board.current(agent_id, task_id=task_id, session_id=session_id)
+        if current is None:
+            return None
+        result = asdict(current)
+        if isinstance(policy, StageKitPolicy):
+            result["reassign_required"] = current.kit != "off" and (
+                current.authority_epoch != self.stage_authority_epoch()
+                or not policy.matches_digest(current)
+            )
+        return result
 
     def stage_kit_history(
         self, *, task_id: str | None = None, agent_id: str | None = None,
@@ -1254,6 +1284,8 @@ class GatewayContractHook:
                     ) from exc
                 cap = None
 
+        eff_role = str(role or "anonymous")
+        eff_hop_depth = int(hop_depth or 0)
         stage_key = None
         eff_stage_caller = (
             stage_agent_id.strip()
@@ -1264,13 +1296,16 @@ class GatewayContractHook:
         if stage_policy is not None:
             stage_key = self.stage_key_for_call(metadata, eff_stage_caller, root_conversation_id)
             stage_task = str(metadata.get("stage_task_id") or metadata.get("board_task_id") or "").strip() or None
+            root_legacy = (eff_role in {"operator", "orchestrator"} and eff_hop_depth == 0
+                           and requested_name in _ROOT_OPERATOR_LEGACY_SKILLS)
+            if (cap is None and not root_legacy
+                    and stage_key[0] not in (getattr(stage_policy, "exempt_agents", None) or ())):
+                raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Uncatalogued operation")
             if cap is not None and not stage_allows(
                 stage_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
             ):
                 raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
 
-        eff_role = str(role or "anonymous")
-        eff_hop_depth = int(hop_depth or 0)
         eff_scopes = self._effective_scopes(eff_role, scopes, hop_depth=eff_hop_depth)
 
         raw_allowed_modules = (
@@ -1292,6 +1327,10 @@ class GatewayContractHook:
         if len(eff_corr) < 4:
             eff_corr = f"corr_{eff_corr}"
 
+        governed = (stage_key is not None and cap is not None and isinstance(stage_policy, StageKitPolicy)
+                and stage_key[0] not in (stage_policy.exempt_agents or ())
+                and stage_policy.is_governed(cap.name_mapping.v6_mcp_name or cap.name_mapping.canonical_id,
+                                               module=cap.module, canonical_id=cap.name_mapping.canonical_id))
         if "authority_epoch" in metadata and metadata["authority_epoch"] is not None:
             raw_epoch = metadata["authority_epoch"]
             if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 1:
@@ -1303,16 +1342,22 @@ class GatewayContractHook:
             expected_epoch = raw_epoch
         elif (
             cap is not None
-            and cap.effect == EffectClass.READ_ONLY
+            and (cap.effect == EffectClass.READ_ONLY or (governed and cap.effect == EffectClass.EXECUTE))
             and snap.v7_client is not None
             and hasattr(snap.v7_client, "get_current_epoch")
         ):
             try:
                 expected_epoch = max(1, int(snap.v7_client.get_current_epoch(workspace_id, timeout_s=0.5)))
-            except Exception:
+            except Exception as exc:
+                if governed:
+                    raise ContractHookRejection(-32002, "STAGE_EPOCH_MISMATCH", "Epoch lookup failed") from exc
                 expected_epoch = 1
         else:
             expected_epoch = 1
+
+        if governed:
+            if workspace_id != self.default_workspace_id or expected_epoch != self.stage_authority_epoch():
+                raise ContractHookRejection(-32002, "STAGE_EPOCH_MISMATCH", "Stage workspace or epoch changed")
 
         raw_deadline = payload.get("deadline_s")
         if raw_deadline is not None:

@@ -21,6 +21,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class EffectClass(str, Enum):
     READ_ONLY = "read_only"
+    EXECUTE = "execute"
     STAGED_PREVIEW = "staged_preview"
     WRITE_TWO_STEP = "write_two_step"
     QUARANTINE_ARTIFACT = "quarantine_artifact"

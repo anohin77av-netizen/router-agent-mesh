@@ -69,7 +69,10 @@ def _wait(root: Path) -> int:
     """Detached waiter. It is not the Qwen shell RPC, so it may outlive 120s."""
     cfg = json.loads((root / "spawn_argv.json").read_text(encoding="utf-8"))
     argv = [str(part) for part in cfg.get("argv") or []]
-    env = os.environ.copy()
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from agent_mesh.guardian import worker_env
+    env = worker_env(dict(os.environ))
     for key in cfg.get("drop_env") or []:
         env.pop(str(key), None)
     for key, value in (cfg.get("env") or {}).items():
@@ -87,7 +90,7 @@ def _wait(root: Path) -> int:
             proc = subprocess.Popen(
                 argv,
                 cwd=cfg.get("cwd") or None,
-                env=env,
+                env=worker_env(env),
                 stdin=stdin_ctx if stdin_ctx is not None else subprocess.DEVNULL,
                 stdout=stdout,
                 stderr=stderr,

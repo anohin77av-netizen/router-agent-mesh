@@ -13,6 +13,7 @@ Security & Architecture invariants:
 
 from __future__ import annotations
 
+from agent_mesh import __version__
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -666,7 +667,7 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "service": "agent-mesh-gui",
-                    "version": "0.3.0",
+                    "version": __version__,
                     "auth_required": True,
                 },
             )

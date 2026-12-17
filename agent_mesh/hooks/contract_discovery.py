@@ -195,6 +195,8 @@ def get_exposed_tools_for_context(
     )
 
     tools: list[dict[str, Any]] = []
+    scoped = (stage_kit_policy.for_request(agent_id, task_id, session_id)
+              if callable(getattr(stage_kit_policy, "for_request", None)) and agent_id is not None else None)
     for rec in catalog.records:
         if rec.effect == EffectClass.DISABLED:
             continue
@@ -218,7 +220,10 @@ def get_exposed_tools_for_context(
         ):
             continue
         if stage_kit_policy is not None and agent_id is not None:
-            if not stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id):
+            mapping = rec.name_mapping
+            if not (scoped(mapping.v6_mcp_name or mapping.canonical_id, module=rec.module,
+                           canonical_id=mapping.canonical_id) if scoped else
+                    stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id)):
                 continue
         tools.append(
             {
@@ -320,6 +325,8 @@ def catalog_index(
 
     items: list[dict[str, Any]] = []
     matched_records: list[CapabilityRecord] = []
+    scoped = (stage_kit_policy.for_request(agent_id, task_id, session_id)
+              if callable(getattr(stage_kit_policy, "for_request", None)) and agent_id is not None else None)
     for rec in catalog.records:
         if rec.effect == EffectClass.DISABLED:
             continue
@@ -362,7 +369,10 @@ def catalog_index(
                 continue
 
         if stage_kit_policy is not None and agent_id is not None:
-            if not stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id):
+            mapping = rec.name_mapping
+            if not (scoped(mapping.v6_mcp_name or mapping.canonical_id, module=rec.module,
+                           canonical_id=mapping.canonical_id) if scoped else
+                    stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id)):
                 continue
         matched_records.append(rec)
         items.append(

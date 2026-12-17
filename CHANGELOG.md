@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.1
+
+- Match process dispatch with the declared capability and reject unregistered operations under StageKit.
+- Bind assignments to immutable kit contents. Reissue legacy assignments without a digest.
+- Check stage epochs, session-bound release, artifact boundaries and exclusive gateway ownership.
+- Require expected_rev for remote assignments. Validate MCP identifiers on discovery and invocation.
+
+## 0.4.0
+
+- Preserve task and session bindings through modular MCP discovery. Prefer the conversation header on calls.
+- Route stage control methods through A2A 1.0 and reject empty stage policy scopes at startup.
+- Support named compositions and trusted directories of JSON kit definitions, with duplicate and cycle checks.
+- Keep existing SQLite rows and single-kit assignments compatible. Close the active assignment before changing tasks.
+
 ## 0.3.0
 
 - **Forum v10 & v10.1**: Added structured multi-agent forum (`agent-mesh forum demo`), `budget_usd`/token control, delivery diagnostics (`latency_s` + sanitized `detail`), offline `tiktoken` fallback, and zero-XSS fenced code blocks & `#seq` jump links.

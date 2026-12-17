@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB)
 ![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
 
-**0.3.0-alpha** brings two capabilities to local AI agent orchestration.
+**0.4.1** adds scoped MCP discovery and composed stage kits. The 0.3.0 release introduced two capabilities to local AI agent orchestration.
 
 - **Evidence-based process execution.** A bare `exit 0` never proves task success. Mesh checks process identity and distinguishes a running process it owns (`OWNED_LIVE`), a confirmed exit (`VERIFIED_EXITED`) and a different process using the same ID (`IDENTITY_MISMATCH`). Windows Job Objects use `KILL_ON_JOB_CLOSE` to clean up child processes.
 - **Local desktop subscriptions.** Use signed-in Gemini Desktop (UIA), ChatGPT Desktop/Web and Qwen Desktop (CDP) sessions with existing subscriptions, without provider API keys. These experimental adapters require manual live checks after UI changes.

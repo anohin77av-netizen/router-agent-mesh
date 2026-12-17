@@ -7,44 +7,26 @@ from zipfile import ZipFile
 import pytest
 from test_stage2_discovery_and_eager import _sample_catalog
 
-from agent_mesh.a2a_mk4_gateway import MK4A2AGateway, owner_key_for_token
+from agent_mesh.a2a_mk4_gateway import owner_key_for_token
 from agent_mesh.adapters.stateless_adapter import dispatch_metadata
-from agent_mesh.bus_config import ScopedTokenRegistry
-from agent_mesh.gateway_contract_hook import ContractHookRejection, GatewayContractHook
-from agent_mesh.stage_kit_board import StageKitBoard, StageKitPolicy, load_stage_kit_policy_from_env
+from agent_mesh.gateway_contract_hook import ContractHookRejection
+from agent_mesh.stage_kit_board import load_stage_kit_policy_from_env
 from scripts.build_mesh_release import FORBIDDEN_WHEEL_SUBSTRINGS, build_wheel_and_sdist
 
 
 TARGET = "code.ast.search"
 
 
-@pytest.fixture
-def gateway(tmp_path, monkeypatch):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    policy = StageKitPolicy(StageKitBoard(tmp_path / "board.db"), {"read": [TARGET]},
-                            governed_prefixes=["code."])
-    monkeypatch.setattr("agent_mesh.gateway_contract_hook.load_capability_catalog",
-                        lambda *args, **kwargs: _sample_catalog())
-    hook = GatewayContractHook.from_runtime(
-        repo_root=repo, state_dir=tmp_path / "state", stage_kit_policy=policy,
-        reconcile_on_startup=False,
-    )
-    assert hook.stage_kit_policy is policy
-    hook.modular_adapters_enabled = True
-    return MK4A2AGateway(
-        None, repo_root=repo, state_dir=tmp_path / "state", contract_hook=hook,
-        token_registry=ScopedTokenRegistry({"operator": "operator", "worker": "worker"}),
-    )
-
-
 def test_dispatch_metadata():
-    plan = SimpleNamespace(caller=" worker ", root_conversation_id="root", correlation_id="corr",
+    plan = SimpleNamespace(stage_agent_id="   ", caller=" worker ", root_conversation_id="root", correlation_id="corr",
                            attempt_id="attempt", gateway_task_id="task", canonical_id=TARGET)
     assert dispatch_metadata(plan, {"agent_id": "fake", "owner_id": "spoof", "caller": "spoof", "extra": 1}) == {
         "agent_id": "worker", "extra": 1, "antigravity.google/root_conversation_id": "root",
         "correlation_id": "corr", "attempt_id": "attempt", "task_id": "task", "canonical_id": TARGET,
     }
+    plan.caller = ""
+    spoof = dict(agent_id="fake", owner_id="fake", caller="fake")
+    assert not spoof.keys() & dispatch_metadata(plan, spoof).keys()
 
 
 def rpc(gateway, method, params, role="operator", **kwargs):
@@ -55,7 +37,7 @@ def rpc(gateway, method, params, role="operator", **kwargs):
 
 
 def assignment():
-    return dict(agent_id=owner_key_for_token("worker"), task_id="job", session_id="root", kit="read")
+    return dict(agent_id=owner_key_for_token("worker"), task_id="job", session_id="root", kit="read", expected_rev=0)
 
 
 @pytest.mark.parametrize("separator", [".", "/"])
@@ -169,7 +151,7 @@ def test_server_wires_extension_clients(tmp_path, monkeypatch):
     client = module(prefix + ".mcp_http_client", adapters)
     module(prefix + ".registry", adapters).AdapterRegistry = object
     module(prefix + ".two_step_adapter", adapters).TwoStepProposeConfirmAdapter = object
-    policy = object()
+    policy = SimpleNamespace(governed_modules={"code_read"})
     module(prefix + ".stage_kit_bridge", adapters).load_stage_kit_policy_from_env = lambda: policy
     resolver = object()
     paths = []
@@ -195,8 +177,119 @@ def test_server_wires_extension_clients(tmp_path, monkeypatch):
     hook = SimpleNamespace(catalog=_sample_catalog())
     repo = tmp_path / "repo"
     repo.mkdir()
+    policy.governed_modules = set()
+    with pytest.raises(ValueError, match="empty governed scope"):
+        create_a2a_http_server(None, repo_root=repo, state_dir=tmp_path / "state", contract_hook=hook)
+    hook.stage_kit_policy = None
+    policy.governed_modules = {"code_read"}
     with pytest.raises(ClientsCreated):
         create_a2a_http_server(None, repo_root=repo, state_dir=tmp_path / "state", contract_hook=hook)
     assert hook.stage_kit_policy is policy
     assert paths == [tmp_path / "unused"]
     assert clients == [resolver, resolver]
+
+
+def test_mcp_list_and_call_preserve_context(gateway, monkeypatch):
+    from agent_mesh.router_bus_mcp import RouterBusMcpServer
+
+    gateway.token_registry.add_token("worker", "named-test-worker", owner_id="worker-01")
+    params = {**assignment(), "agent_id": "worker-01"}
+    rpc(gateway, "mesh.stage_kit.assign", params)["result"]
+    server = RouterBusMcpServer(
+        token_registry=gateway.token_registry, require_auth=True, modular_mcp_tools=True,
+        board=object(), gateway_dispatch_fn=gateway.handle_jsonrpc,
+    )
+
+    def visible(meta, root=None, token="named-test-worker"):
+        reply = server.handle_rpc(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+             "params": {"_meta": meta, "allowed_modules": ["code_read"]}},
+            authorization="Bearer " + token, root_conversation_id=root,
+        )
+        return TARGET in {item.get("canonical_id") for item in reply["result"]["tools"]}
+
+    assert visible({"stage_task_id": "job", "session_id": "root"})
+    assert visible({"board_task_id": "job", "session_id": "wrong"}, "root")
+    assert not visible({"stage_task_id": "other", "session_id": "root"})
+    assert not visible({"stage_task_id": "job", "session_id": "root"}, "wrong")
+    assert not visible({"stage_task_id": "job", "session_id": "root"}, token="worker")
+    assert not visible({})
+    captured = {}
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        raise ContractHookRejection(-32002, "STOP", "stop before execution")
+
+    monkeypatch.setattr(gateway.contract_hook, "before_dispatch", capture)
+    server.handle_rpc(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"_meta": {"stage_task_id": "job", "root_conversation_id": "wrong"},
+                    "name": "mesh_invoke",
+                    "arguments": {"canonical_id": TARGET, "arguments": {"query": "overview"}}}},
+        authorization="Bearer named-test-worker", root_conversation_id="root",
+    )
+    assert captured["root_conversation_id"] == "root"
+    assert captured["metadata"]["stage_task_id"] == "job"
+    rpc(gateway, "mesh.stage_kit.assign", {**params, "kit": "off", "expected_rev": 1})["result"]
+    assert not visible({"stage_task_id": "job", "session_id": "root"})
+
+
+def test_scoped_pack_directory(tmp_path, monkeypatch):
+    folder = tmp_path / "kits"
+    folder.mkdir()
+    (folder / "a.json").write_text('{"combined":{"include":["read","review"]}}', encoding="utf-8")
+    (folder / "b.json").write_text('{"read":["a"],"review":["b","a"]}', encoding="utf-8-sig")
+    for suffix in ("MODULES", "PREFIXES", "EXEMPT_AGENTS"):
+        monkeypatch.delenv("MESH_STAGE_KITS_" + suffix, raising=False)
+    monkeypatch.setenv("MESH_STAGE_KITS_ENABLED", "true")
+    monkeypatch.setenv("MESH_STAGE_KITS_BOARD", str(tmp_path / "test.db"))
+    monkeypatch.setenv("MESH_STAGE_KITS_PATH", str(folder))
+    with pytest.raises(ValueError, match="MESH_STAGE_KITS_MODULES"):
+        load_stage_kit_policy_from_env()
+    monkeypatch.setenv("MESH_STAGE_KITS_MODULES", "code_read")
+    policy = load_stage_kit_policy_from_env()
+    assert policy.kits["combined"] == {"a", "b"}
+    policy.assign("w", "task", "combined", expected_rev=0)
+    assert policy.is_allowed("w", "b", module="code_read", task_id="task")
+    assert not policy.is_allowed("w", "c", module="code_read", task_id="task")
+
+
+@pytest.mark.parametrize("bad", [
+    '{"a":{"include":["a"]}}', '{"a":{"include":["x"]}}', '{"a":["x"],"a":["y"]}',
+    '{"x":[" "]}', '{"x":{"include":["off"]}}', '{"x":{"include":["a"],"extra":1}}',
+    '{"a":{"include":["b"]},"b":{"include":["a"]}}',
+])
+def test_bad_kit_rejected(tmp_path, bad):
+    from agent_mesh.stage_kit_board import load_kit_definitions
+
+    (tmp_path / "sets.json").write_text(bad, encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_kit_definitions(tmp_path)
+
+
+def test_off_does_not_close_another_task(gateway):
+    rpc(gateway, "mesh.stage_kit.assign", assignment())["result"]
+    bad = {**assignment(), "task_id": "other", "kit": "off", "expected_rev": 1}
+    assert rpc(gateway, "mesh.stage_kit.assign", bad)["error"]["code"] == -32002
+
+
+def test_stdio_defaults_are_scoped_and_non_privileged(monkeypatch, tmp_path):
+    from agent_mesh.router_bus_mcp_bridge import RouterBusMcpStdioBridge
+    from agent_mesh.runtime_config import RuntimeConfig
+
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "state").mkdir()
+    bridge = RouterBusMcpStdioBridge(runtime_config=RuntimeConfig(
+        workspace=tmp_path / "repo", state_dir=tmp_path / "state", role="worker", leaf=True,
+    ))
+    monkeypatch.setenv("MESH_STAGE_TASK_ID", "stage-a")
+    monkeypatch.setenv("MESH_STAGE_SESSION_ID", "session-a")
+    frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    assert bridge._inject_session_context(frame)["params"]["_meta"] == {
+        "stage_task_id": "stage-a", "session_id": "session-a",
+    }
+    assert "params" not in frame
+    frame.update(method="tools/call", params={"_meta": {"board_task_id": "stage-b", "session_id": "other"}})
+    meta = bridge._inject_session_context(frame)["params"]["_meta"]
+    assert meta["board_task_id"] == "stage-b" and meta["session_id"] == "other"
+    assert not {"stage_task_id", "scopes", "role", "owner_id", "agent_id"} & meta.keys()

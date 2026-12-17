@@ -16,6 +16,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -63,25 +64,49 @@ class RouterBusMcpStdioBridge:
         return ".worktrees" in parts and parts.index(".worktrees") + 1 < len(parts)
 
     def _inject_session_context(self, frame: dict[str, Any]) -> dict[str, Any]:
-        """Inject non-privileged session defaults into tools/call _meta without overwriting caller values.
+        """Inject non-privileged session defaults into MCP _meta without overwriting caller values.
 
         Security invariant: never injects role, scopes, authority_epoch, or permit_id;
         leaf/worker contexts only receive worktree_path when workspace is an isolated .worktrees/<task>.
         """
-        if frame.get("method") != "tools/call":
+        method = frame.get("method")
+        if method not in ("tools/list", "tools/call"):
             return frame
         params = frame.get("params")
+        if params is None:
+            params = {}
         if not isinstance(params, dict):
             return frame
         existing_meta = params.get("_meta")
         meta: dict[str, Any] = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+        # These are routing hints only. Identity still comes from the authenticated token.
+        task = os.getenv("MESH_STAGE_TASK_ID", "").strip()
+        session = os.getenv("MESH_STAGE_SESSION_ID", "").strip()
+
+        def present(*keys: str) -> bool:
+            for src in (meta, params):
+                for key in keys:
+                    value = src.get(key)
+                    if value is not None and (not isinstance(value, str) or value.strip()):
+                        return True
+            return False
+
+        if task and not present("stage_task_id", "board_task_id"):
+            meta["stage_task_id"] = task
+        if session and not present("session_id"):
+            meta["session_id"] = session
+        if method == "tools/list":
+            if meta == existing_meta or not meta:
+                return frame
+            return {**frame, "params": {**params, "_meta": meta}}
         ws = getattr(self.runtime_config, "workspace", None)
         is_leaf_or_worker = bool(getattr(self.runtime_config, "leaf", False)) or (
             str(getattr(self.runtime_config, "role", "")).strip().lower() == "worker"
         )
         if ws is not None:
             ws_path = Path(ws)
-            if "workspace_id" not in meta and ws_path.name:
+            if (not present("stage_task_id", "board_task_id") and "workspace_id" not in meta
+                    and ws_path.name):
                 meta["workspace_id"] = ws_path.name
             if "worktree_path" not in meta:
                 if not is_leaf_or_worker or self._is_isolated_worktree(ws_path):

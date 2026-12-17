@@ -21,7 +21,7 @@ from scripts.build_mesh_release import FORBIDDEN_WHEEL_SUBSTRINGS
 def policy(tmp_path):
     return StageKitPolicy(
         StageKitBoard(tmp_path / "board.db", default_ttl_s=10),
-        {"read": ["code.ast.search"], "off": ["code.ast.search"]},
+        {"verify": ["code.tests.run"], "read": ["code.ast.search"], "off": ["code.ast.search"]},
         governed_modules=["code_read"], governed_prefixes=["code."], exempt_agents=["admin"],
     )
 
@@ -41,7 +41,7 @@ def test_transitions(policy):
         with pytest.raises(StageKitTransitionError) as err:
             policy.assign("a", "next", "read", now=12, expected_rev=rev)
         assert err.value.code == code
-    policy.assign("a", "", "off", expected_rev=1, now=13, previous_result="done")
+    policy.assign("a", "", "off", session_id="s", expected_rev=1, now=13, previous_result="done")
     current = board.current("a", now=14)
     assert (current.task_id, current.kit, current.rev) == ("t", "off", 2)
     assert not policy.is_allowed("a", "code.ast.search", task_id="t", now=14)
@@ -80,12 +80,13 @@ def test_invalid(policy, changes):
 
 
 def test_artifact(policy, tmp_path):
-    file = tmp_path / "result.txt"
+    file = tmp_path / "artifacts" / "result.txt"
+    file.parent.mkdir()
     args = dict(artifact_ref=str(file), verify_artifact_exists=True)
     with pytest.raises(StageKitTransitionError) as err:
         policy.assign("a", "t", "read", **args)
     assert err.value.code == "ARTIFACT_NOT_FOUND"
-    file.touch()
+    file.write_text("result", encoding="utf-8")
     policy.assign("a", "t", "read", **args)
     assert policy.board.history()["events"][0]["artifact_ref"] == str(file)
 
@@ -118,8 +119,14 @@ def test_budget():
 def hook(policy, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
+    from agent_mesh.contracts.capability_catalog import EffectClass
+    catalog = _sample_catalog()
+    catalog = catalog.model_copy(update={"records": tuple(
+        rec.model_copy(update={"effect": EffectClass.EXECUTE})
+        if rec.name_mapping.canonical_id == "code.tests.run" else rec for rec in catalog.records
+    )})
     hook = GatewayContractHook(
-        catalog=_sample_catalog(), stage_kit_policy=policy,
+        catalog=catalog, stage_kit_policy=policy,
         authority_bridge=MeshV7AuthorityBridge(
             mode=AuthorityMode.SHADOW, v7_client=InMemoryV7AuthorityStore(),
         ),
@@ -218,3 +225,38 @@ def test_reservations(hook, fail, monkeypatch):
 def test_pkg02_module_path():
     path = Path(stage_kit_board.__file__).relative_to(Path(__file__).resolve().parents[2])
     assert not any(word in path.as_posix().lower() for word in FORBIDDEN_WHEEL_SUBSTRINGS)
+
+
+def test_trusted_epoch_revokes_access(hook):
+    args = dict(principal_role="operator", agent_id="a", task_id="t", session_id="s", kit="read")
+    hook.assign_stage_kit(**args)
+    ctx = dispatch(hook)
+    hook.abort_pre_dispatch(ctx)
+    source = hook.policy_snapshot().v7_client
+    source.bump_epoch(hook.default_workspace_id)
+    with pytest.raises(ContractHookRejection) as err:
+        dispatch(hook, "call-revoked", metadata={"stage_task_id": "t", "authority_epoch": 1})
+    assert err.value.code == "STAGE_KIT_DENIED"
+    with pytest.raises(ContractHookRejection) as err:
+        hook.assign_stage_kit(**args)
+    assert err.value.code == "STAGE_EPOCH_MISMATCH"
+    hook.assign_stage_kit(**args, authority_epoch=2)
+    hook.abort_pre_dispatch(dispatch(hook, "call-new-epoch"))
+
+
+def test_execute_follows_fresh_assignment(hook):
+    snap = hook.policy_snapshot()
+    assert snap.catalog.resolve("code.tests.run").effect.value == "execute"
+    snap.v7_client.bump_epoch(hook.default_workspace_id)
+    hook.assign_stage_kit(principal_role="operator", agent_id="a", task_id="t", session_id="s",
+                          kit="verify", authority_epoch=2)
+    meta = {"stage_task_id": "t", "worktree_path": str(hook.ledger.repo_root)}
+    args = dict(payload={"capability": "code.tests.run", "arguments": {"path": "tests/a.py"}},
+                root_conversation_id="s", role="operator", caller="a", hop_depth=0, scopes=(),
+                request_sha256="a"*64, canonical_payload_bytes=64, modular_call=True)
+    with pytest.raises(ContractHookRejection) as err:
+        hook.before_dispatch(**args, task_id="stale-call", metadata={**meta, "authority_epoch": 1})
+    assert err.value.code == "STAGE_EPOCH_MISMATCH"
+    ctx = hook.before_dispatch(**args, task_id="fresh-call", metadata=meta)
+    assert ctx.authority_epoch == 2
+    hook.abort_pre_dispatch(ctx)

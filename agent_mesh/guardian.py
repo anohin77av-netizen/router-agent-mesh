@@ -28,6 +28,22 @@ from agent_mesh.windows_job import WindowsJob  # noqa: E402
 _NONCE = re.compile(r"\A[a-zA-Z0-9_-]{8,128}\Z")
 
 
+def worker_env(source: dict[str, str]) -> dict[str, str]:
+    """Never pass service credentials or their paths through the worker boundary."""
+    allowed_router_keys = {"ROUTER_V6_DELEGATION_DEPTH", "ROUTER_BUS_HOP",
+                           "ROUTER_COMPLIANCE_MODE", "ROUTER_EXECUTION_CONTRACT",
+                           "ROUTER_COMPLIANCE_CANARY_AGENTS", "ROUTER_AGY_MODEL",
+                           "ROUTER_WORKTREE_PATH", "ROUTER_WORKTREE_ROOT", "ROUTER_BUS_ROLE",
+                           "ROUTER_HOOK_STATE_DIR", "ROUTER_BUS_AVAILABLE", "ROUTER_DELEGATION_ADVISORY"}
+    return {
+        key: value for key, value in source.items()
+        if (not key.upper().startswith("ROUTER_") or key.upper() in allowed_router_keys)
+        and key.upper() not in {"MESH_STATE_DIR", "SMART_ROUTER_CONTRACT_FILE",
+                                "MESH_TOKEN_FILE", "MESH_STAGE_KITS_BOARD", "MESH_STAGE_KITS_PATH",
+                                "MESH_STAGE_ARTIFACT_ROOT", "MESH_STAGE_KITS_EXEMPT_AGENTS"}
+    }
+
+
 def _create_containment_job(job_name: str, raw_limits: dict[str, Any] | None = None) -> Any:
     if raw_limits is not None:
         from agent_mesh.windows_sandbox_boundary import WindowsJobResourceLimits
@@ -187,10 +203,11 @@ def run_guardian(root: Path) -> int:
             result.update(outcome="canceled", cleanup_state="verified", complete_tree=True,
                           cli_exit=130, reason="canceled before target creation", no_launch=True)
         else:
-            env = os.environ.copy()
+            env = worker_env(dict(os.environ))
             for key in cfg.get("drop_env") or []:
                 env.pop(str(key), None)
             env.update({str(key): str(value) for key, value in (cfg.get("env") or {}).items()})
+            env = worker_env(env)
             stdin_path: Path | None = None
             raw_stdin = cfg.get("stdin_file")
             if isinstance(raw_stdin, str) and raw_stdin.strip():

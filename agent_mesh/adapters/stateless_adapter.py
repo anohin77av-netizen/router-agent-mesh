@@ -397,13 +397,8 @@ def broker_tool(capability: CapabilityRecord) -> str:
 def dispatch_metadata(
     plan: ContractDispatchContext, metadata: Mapping[str, Any]
 ) -> dict[str, Any]:
-    raw_caller = getattr(plan, "stage_agent_id", "") or plan.caller
-    caller_id = raw_caller.strip() if isinstance(raw_caller, str) else ""
-    clean_meta = (
-        {k: v for k, v in metadata.items() if k not in {"agent_id", "owner_id", "caller"}}
-        if caller_id
-        else dict(metadata)
-    )
+    caller_id = (getattr(plan, "stage_agent_id", "") or "").strip() or (getattr(plan, "caller", "") or "").strip()
+    clean_meta = {k: v for k, v in metadata.items() if k not in {"agent_id", "owner_id", "caller"}}
     return {
         **clean_meta,
         **({"agent_id": caller_id} if caller_id else {}),

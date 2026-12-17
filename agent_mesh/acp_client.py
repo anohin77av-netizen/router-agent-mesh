@@ -438,7 +438,8 @@ class AcpClient:
             return
 
         session_id = f"acp_sess_{secrets.token_hex(10)}"
-        child_env = os.environ.copy()
+        from .guardian import worker_env
+        child_env = worker_env(dict(os.environ))
         child_env.update(
             (key, value)
             for key, value in self.profile.env_overrides.items()
@@ -461,7 +462,7 @@ class AcpClient:
             run_dir=self.run_dir,
             argv=self.profile.argv,
             cwd=self.workspace,
-            env=child_env,
+            env=worker_env(child_env),
             session_budget_s=self.session_budget_s,
             turn_budget_s=self.turn_budget_s,
         )

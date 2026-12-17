@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agent_mesh import __version__
 import json
 import time
 from typing import Any
@@ -70,7 +71,7 @@ def read_codex_turn(
             open_timeout=5, close_timeout=2, max_size=4 * 1024 * 1024,
         ) as socket:
             deadline = time.monotonic() + 10
-            _rpc(socket, 1, "initialize", {"clientInfo": {"name": "agent-mesh", "version": "0.3.0"}}, deadline)
+            _rpc(socket, 1, "initialize", {"clientInfo": {"name": "agent-mesh", "version": __version__}}, deadline)
             socket.send(json.dumps({"method": "initialized"}))
             result = _rpc(socket, 2, "thread/read", {"threadId": thread_id, "includeTurns": True}, deadline)
         thread = result.get("thread")

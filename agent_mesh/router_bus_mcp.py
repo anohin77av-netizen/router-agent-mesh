@@ -128,6 +128,29 @@ _META_TOOL_METHODS: dict[str, str] = {
 }
 
 
+def _context_value(*values: Any, header: bool = False) -> str:
+    for value in values:
+        if value is None:
+            continue
+        if (not isinstance(value, str) or len(value) > 256 or
+                any(ord(c) < 32 or ord(c) == 127 or (header and ord(c) > 126) for c in value)):
+            raise ValueError("Invalid MCP context identifier")
+        if value.strip():
+            return value.strip()
+    return ""
+
+
+def _stage_context(meta: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, str]:
+    keys = ("stage_task_id", "board_task_id", "session_id")
+    return {k: v for k in keys if (v := _context_value(meta.get(k), params.get(k)))}
+
+
+def _root_id(header: Any, meta: Mapping[str, Any], fallback: Any = None) -> str:
+    return _context_value(header, meta.get("antigravity.google/root_conversation_id"),
+                          meta.get("root_conversation_id"), meta.get("rootConversationId"),
+                          fallback, header=True)
+
+
 def _first_nonempty_str(*values: Any) -> str:
     for val in values:
         if isinstance(val, str) and val.strip():
@@ -831,37 +854,14 @@ class RouterBusMcpServer:
             assert principal is not None
             return self._call_board_or_inbox(name, arguments, principal)
 
-        root_convo = str(header_root_conversation_id or "").strip()
-        tool_call_id = str(header_tool_call_id or "").strip()
-        if isinstance(meta, dict):
-            root_convo = (
-                str(
-                    meta.get("antigravity.google/root_conversation_id")
-                    or meta.get("root_conversation_id")
-                    or meta.get("rootConversationId")
-                    or ""
-                ).strip()
-                or root_convo
-            )
-            tc_meta = meta.get("toolCall")
-            tc_id = tc_meta.get("id") if isinstance(tc_meta, dict) else ""
-            tool_call_id = (
-                str(
-                    meta.get("tool_call_id")
-                    or meta.get("toolCallId")
-                    or tc_id
-                    or ""
-                ).strip()
-                or tool_call_id
-            )
-        if not root_convo and isinstance(arguments, dict):
-            root_convo = str(arguments.get("root_conversation_id") or "").strip()
-        if not tool_call_id and isinstance(arguments, dict):
-            tool_call_id = str(arguments.get("tool_call_id") or "").strip()
-
-        # Sanitize against CRLF injection and bound length (defense-in-depth)
-        root_convo = re.sub(r"[\r\n]", "", root_convo)[:256]
-        tool_call_id = re.sub(r"[\r\n]", "", tool_call_id)[:256]
+        meta = meta or {}
+        root_convo = _root_id(header_root_conversation_id, meta, arguments.get("root_conversation_id"))
+        tool_call = meta.get("toolCall")
+        tool_call_id = _context_value(
+            header_tool_call_id, meta.get("tool_call_id"), meta.get("toolCallId"),
+            tool_call.get("id") if isinstance(tool_call, dict) else None,
+            arguments.get("tool_call_id"), header=True,
+        )
 
         extra_headers: Dict[str, str] = {}
         if root_convo:
@@ -1134,10 +1134,22 @@ class RouterBusMcpServer:
             else:
                 effective_auth = None
             allowed_modules = params.get("allowed_modules", metadata.get("allowed_modules"))
+            # Never forward the whole _meta (identity, credentials or arbitrary headers).
+            try:
+                stage = _stage_context(metadata, params)
+                root = _root_id(root_conversation_id, metadata)
+            except ValueError as exc:
+                return {"jsonrpc": "2.0", "id": req_id,
+                        "error": {"code": -32602, "message": str(exc)}}
+            discovery = {"allowed_modules": list(allowed_modules)
+                         if isinstance(allowed_modules, (set, frozenset)) else allowed_modules}
+            if stage:
+                discovery["metadata"] = stage
             try:
                 resp = self._post_gateway(
                     {"jsonrpc": "2.0", "id": req_id, "method": "mesh.exposed_tools",
-                     "params": {"allowed_modules": list(allowed_modules) if isinstance(allowed_modules, (set, frozenset)) else allowed_modules}},
+                     "params": discovery},
+                    extra_headers={"X-Root-Conversation-Id": root} if root else None,
                     authorization_header=effective_auth, hop_header=hop_token,
                 )
             except Exception as exc:
@@ -1170,6 +1182,13 @@ class RouterBusMcpServer:
                 meta = params.get("_meta") or arguments.get("_meta") or request.get("_meta") or {}
                 if not isinstance(meta, dict):
                     raise ValueError("tool metadata must be an object")
+                try:
+                    context = _stage_context(meta, params)
+                    meta = {k: v for k, v in meta.items() if k not in {"stage_task_id", "board_task_id", "session_id"}}
+                    meta.update(context)
+                    _root_id(root_conversation_id, meta, arguments.get("root_conversation_id"))
+                except ValueError as exc:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
                 out = self._call_tool_with_context(
                     str(params.get("name")),
                     arguments,

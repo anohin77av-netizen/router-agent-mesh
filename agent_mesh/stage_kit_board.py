@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from types import MappingProxyType
 import math
 import os
 import sqlite3
@@ -13,6 +15,69 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+
+def stage_kits_enabled() -> bool:
+    raw = os.getenv("MESH_STAGE_KITS_ENABLED", "0").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes"}:
+        return True
+    raise ValueError("Invalid MESH_STAGE_KITS_ENABLED")
+
+
+def kit_digest(tools: Iterable[str]) -> str:
+    if isinstance(tools, (str, bytes)):
+        raise ValueError("Expected a sequence of tools")
+    names = sorted(set(tools))
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        raise ValueError("Invalid tool name")
+    return hashlib.sha256(json.dumps(names).encode()).hexdigest()
+
+
+class BoardLease:
+    """Hold the sidecar lock for the lifetime of the HTTP gateway."""
+
+    def __init__(self, path: Path):
+        lock_path = Path(str(path.resolve()) + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = lock_path.open("a+b")
+        try:
+            os.set_inheritable(self.file.fileno(), False)
+        except (OSError, AttributeError):
+            pass
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.file.seek(0, os.SEEK_END)
+                if not self.file.tell():
+                    self.file.write(b"0")
+                    self.file.flush()
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            self.file.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self) -> None:
+        if not self.file.closed:
+            if os.name == "nt":
+                import msvcrt
+                try:
+                    self.file.seek(0)
+                    msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            self.file.close()
 
 
 class StageKitTransitionError(RuntimeError):
@@ -39,7 +104,8 @@ class StageAssignment:
 
 
 class StageKitBoard:
-    def __init__(self, db_path: Path, default_ttl_s: float = 3600.0):
+    def __init__(self, db_path: Path, default_ttl_s: float = 3600.0, *, artifact_root: Path | None = None):
+        self.artifact_root = (artifact_root or db_path.parent / "artifacts").resolve()
         self.db_path = Path(db_path)
         self.default_ttl_s = default_ttl_s
         self._lock = threading.RLock()
@@ -62,6 +128,10 @@ class StageKitBoard:
                     assigned_by TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
                     expires_at REAL NOT NULL, previous_result TEXT NOT NULL, artifact_ref TEXT
                 );
+                CREATE TABLE IF NOT EXISTS stage_kit_digests (
+                    agent_id TEXT NOT NULL, rev INTEGER NOT NULL, digest TEXT NOT NULL,
+                    PRIMARY KEY (agent_id, rev)
+                );
                 CREATE TABLE IF NOT EXISTS stage_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL,
                     task_id TEXT NOT NULL, session_id TEXT NOT NULL, authority_epoch INTEGER NOT NULL,
@@ -70,9 +140,16 @@ class StageKitBoard:
                 );
             """)
 
+    def assigned_digest(self, agent_id: str, rev: int) -> str | None:
+        """Diagnostic API. Decisions use a single joined read in current()."""
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT digest FROM stage_kit_digests WHERE agent_id=? AND rev=?",
+                             (agent_id, rev)).fetchone()
+        return row[0] if row else None
+
     def assign(
         self, agent_id: str, task_id: str, kit: str, *,
-        valid_kits: Iterable[str] | Mapping[str, Iterable[str]],
+        valid_kits: Mapping[str, Iterable[str]],
         session_id: str = "", authority_epoch: int = 1, ttl_s: float | None = None,
         expected_rev: int | None = None, previous_result: str = "",
         artifact_ref: str | None = None, verify_artifact_exists: bool = False,
@@ -85,12 +162,19 @@ class StageKitBoard:
         if not isinstance(agent_id, str) or not agent_id.strip() or len(agent_id) > 256 or "\0" in agent_id:
             raise invalid("Invalid agent_id")
         agent_id = agent_id.strip()
+        if not isinstance(valid_kits, Mapping):
+            raise invalid("valid_kits must map names to tool collections")
         if not isinstance(kit, str) or not kit.strip() or kit not in valid_kits:
             raise invalid("Unknown kit")
         if not isinstance(task_id, str) or (not task_id.strip() and (kit != "off" or task_id)):
             raise invalid("Invalid task_id")
         if not isinstance(session_id, str) or not isinstance(actor, str):
             raise invalid("Invalid session or actor")
+        for field in (agent_id, task_id, session_id):
+            if len(field) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in field):
+                raise invalid("Invalid assignment identifier")
+        if task_id != task_id.strip() or session_id != session_id.strip():
+            raise invalid("Untrimmed task or session")
         if type(authority_epoch) is not int or not 1 <= authority_epoch < 2**63:
             raise invalid("Invalid authority_epoch")
         if expected_rev is not None and (type(expected_rev) is not int or expected_rev < 0):
@@ -102,10 +186,25 @@ class StageKitBoard:
             raise invalid("Invalid previous_result")
         if artifact_ref is not None:
             if (not isinstance(artifact_ref, str) or not artifact_ref.strip()
-                    or "\0" in artifact_ref or ".." in Path(artifact_ref).parts):
+                    or "\0" in artifact_ref or ".." in artifact_ref.replace("\\", "/").split("/")
+                    or artifact_ref.startswith(("\\\\", "//"))
+                    or (len(artifact_ref) >= 2 and artifact_ref[1] == ":" and not Path(artifact_ref).is_absolute())):
                 raise invalid("Invalid artifact_ref")
-            if verify_artifact_exists and not Path(artifact_ref).exists():
-                raise StageKitTransitionError("ARTIFACT_NOT_FOUND", "Missing artifact")
+            try:
+                candidate = (self.artifact_root / artifact_ref).resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise invalid("Invalid artifact_ref") from exc
+            if not candidate.is_relative_to(self.artifact_root):
+                raise invalid("Invalid artifact_ref")
+            if verify_artifact_exists:
+                try:
+                    path = (self.artifact_root / artifact_ref).resolve(strict=True)
+                    if not path.is_relative_to(self.artifact_root) or not path.is_file() or path.stat().st_size <= 0:
+                        raise ValueError
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise StageKitTransitionError("ARTIFACT_NOT_FOUND", "Expected a nonempty file under artifact root") from exc
+        elif verify_artifact_exists:
+            raise invalid("Missing artifact reference")
         if callable(in_flight_check) and in_flight_check(agent_id, session_id or None):
             raise StageKitTransitionError("ACTIVE_CALLS_IN_FLIGHT", "Agent has active calls")
 
@@ -122,8 +221,11 @@ class StageKitBoard:
                 if not row or row["expires_at"] <= stamp or row["kit"] == "off":
                     raise invalid("No active task to disable")
                 task_id = row["task_id"]
+            if kit == "off" and row and row["kit"] != "off" and row["expires_at"] > stamp:
+                if task_id != row["task_id"] or session_id != row["session_id"]:
+                    raise StageKitTransitionError("OFF_BINDING_MISMATCH", "Active task or session differs")
             if (row and row["expires_at"] > stamp and row["kit"] != "off"
-                    and kit != "off" and row["task_id"] != task_id):
+                    and row["task_id"] != task_id):
                 raise StageKitTransitionError("TASK_SWITCH_REQUIRES_OFF", "Disable the active kit first")
             assignment = StageAssignment(
                 agent_id, task_id, session_id, authority_epoch, kit, rev + 1, actor,
@@ -139,6 +241,8 @@ class StageKitBoard:
                     kit=:kit, rev=:rev, assigned_by=:assigned_by, updated_at=:updated_at,
                     expires_at=:expires_at, previous_result=:previous_result, artifact_ref=:artifact_ref
             """, values)
+            db.execute("INSERT INTO stage_kit_digests(agent_id,rev,digest) VALUES(?,?,?)",
+                       (agent_id, rev + 1, kit_digest(valid_kits[kit])))
             event_id = db.execute("""
                 INSERT INTO stage_events (
                     agent_id,task_id,session_id,authority_epoch,kit,rev,actor,
@@ -152,12 +256,17 @@ class StageKitBoard:
 
     def current(
         self, agent_id: str, *, task_id: str | None = None, session_id: str | None = None,
+        expected_digests: Mapping[str, str] | None = None,
         require_bound: bool = False, now: float | None = None,
     ) -> StageAssignment | None:
         if not isinstance(agent_id, str) or not agent_id.strip():
             return None
         with self._lock, closing(self._connect()) as db:
-            row = db.execute("SELECT * FROM stage_assignments WHERE agent_id=?", (agent_id.strip(),)).fetchone()
+            row = db.execute("""
+                SELECT a.*, d.digest AS bound_digest FROM stage_assignments a
+                LEFT JOIN stage_kit_digests d ON d.agent_id=a.agent_id AND d.rev=a.rev
+                WHERE a.agent_id=?
+            """, (agent_id.strip(),)).fetchone()
         if not row or not row["expires_at"] > (time.time() if now is None else now):
             return None
         if require_bound:
@@ -170,7 +279,11 @@ class StageKitBoard:
                 return None
             if session_id is not None and row["session_id"] and row["session_id"] != session_id:
                 return None
-        return StageAssignment(**row)
+        data = dict(row)
+        digest = data.pop("bound_digest")
+        if expected_digests is not None and (not digest or expected_digests.get(row["kit"]) != digest):
+            return None
+        return StageAssignment(**data)
 
     def history(
         self, *, task_id: str | None = None, agent_id: str | None = None,
@@ -200,9 +313,12 @@ class StageKitPolicy:
         self.board = board
         self.kits = {name: frozenset(names) for name, names in kits.items()}
         self.kits["off"] = frozenset()
+        self.kits = MappingProxyType(self.kits)
+        self._kit_digests = {name: kit_digest(tools) for name, tools in self.kits.items()}
+        self.current_epoch: Callable[[], int] = lambda: 1
         self.governed_modules = frozenset(str(m).strip() for m in governed_modules if str(m).strip())
         self.governed_prefixes = tuple(str(p) for p in governed_prefixes if str(p))
-        self.exempt_agents = frozenset(str(a).strip() for a in exempt_agents if str(a).strip())
+        self.exempt_agents = frozenset(str(a).strip() for a in (exempt_agents or ()) if str(a).strip())
 
     def is_governed(
         self, tool_name: str, *, module: str | None = None, canonical_id: str | None = None,
@@ -215,20 +331,36 @@ class StageKitPolicy:
         canonical_id: str | None = None, task_id: str | None = None,
         session_id: str | None = None, now: float | None = None,
     ) -> bool:
-        if not self.is_governed(tool_name, module=module, canonical_id=canonical_id):
-            return True
-        aid = (agent_id or "").strip()
-        if aid in self.exempt_agents:
-            return True
-        if not aid:
-            return False
-        assignment = self.board.current(
-            aid, task_id=task_id, session_id=session_id, require_bound=True, now=now,
+        return self.for_request(agent_id, task_id, session_id, now)(
+            tool_name, module=module, canonical_id=canonical_id,
         )
-        if assignment is None or assignment.kit == "off":
-            return False
-        allowed = self.kits.get(assignment.kit, frozenset())
-        return tool_name in allowed or (canonical_id is not None and canonical_id in allowed)
+
+    def matches_digest(self, assignment: StageAssignment) -> bool:
+        expected = self._kit_digests.get(assignment.kit)
+        return expected is not None and self.board.assigned_digest(assignment.agent_id, assignment.rev) == expected
+
+    def for_request(self, agent_id, task_id, session_id, now=None):
+        """One read per discovery request. Never retain a decision across requests."""
+        aid = (agent_id or "").strip()
+        allowed = None
+
+        def check(tool_name, *, module=None, canonical_id=None):
+            nonlocal allowed
+            if not self.is_governed(tool_name, module=module, canonical_id=canonical_id):
+                return True
+            if aid in (self.exempt_agents or ()):
+                return True
+            if not aid:
+                return False
+            if allowed is None:
+                allowed = frozenset()
+                row = self.board.current(aid, task_id=task_id, session_id=session_id,
+                                         require_bound=True, now=now, expected_digests=self._kit_digests)
+                if row and row.kit != "off" and row.authority_epoch == self.current_epoch():
+                    allowed = self.kits[row.kit]
+            return tool_name in allowed or canonical_id in allowed
+
+        return check
 
     def assign(self, agent_id: str, task_id: str, kit: str, **kwargs: Any) -> dict[str, Any]:
         return self.board.assign(agent_id, task_id, kit, valid_kits=self.kits, **kwargs)
@@ -257,8 +389,56 @@ class StageBudgetAdvisor:
         }
 
 
+def load_kit_definitions(path: Path) -> dict[str, list[str]]:
+    """Read plain named lists or explicit compositions. Never execute package code."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"Duplicate key: {key}")
+            obj[key] = value
+        return obj
+
+    definitions: dict[str, Any] = {}
+    for file in sorted(path.glob("*.json")) if path.is_dir() else [path]:
+        if not file.is_file():
+            raise ValueError(f"Expected a regular kit file: {file}")
+        data = json.loads(file.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected kit object in {file}")
+        for name, spec in data.items():
+            if not name or name.strip() != name or name in definitions:
+                raise ValueError(f"Invalid or duplicate kit: {name}")
+            definitions[name] = spec
+    if definitions.get("off", []) != [] or not definitions.keys() - {"off"}:
+        raise ValueError("Expected at least one kit and an empty or omitted off kit")
+
+    resolved: dict[str, list[str]] = {"off": []}
+
+    def resolve(name: str, stack: tuple[str, ...]) -> list[str]:
+        if name in resolved:
+            return resolved[name]
+        if name in stack or name not in definitions or len(stack) >= 32:
+            raise ValueError(f"Cyclic, deep or missing kit: {name}")
+        spec = definitions[name]
+        composed = isinstance(spec, dict) and set(spec) == {"include"}
+        items = spec["include"] if composed else spec
+        if not isinstance(items, list) or not items or not all(
+            isinstance(item, str) and item and item.strip() == item and item != "off" for item in items
+        ):
+            raise ValueError(f"Invalid kit contents: {name}")
+        if composed:
+            items = [tool for part in items for tool in resolve(part, (*stack, name))]
+        resolved[name] = list(dict.fromkeys(items))
+        return resolved[name]
+
+    for name in definitions:
+        resolve(name, ())
+    return resolved
+
+
 def load_stage_kit_policy_from_env() -> StageKitPolicy | None:
-    if os.getenv("MESH_STAGE_KITS_ENABLED", "").strip().lower() not in {"1", "true", "yes"}:
+    if not stage_kits_enabled():
         return None
     board_raw = os.getenv("MESH_STAGE_KITS_BOARD", "").strip()
     if not board_raw:
@@ -266,22 +446,19 @@ def load_stage_kit_policy_from_env() -> StageKitPolicy | None:
     kits_raw = os.getenv("MESH_STAGE_KITS_PATH", "").strip()
     if not kits_raw:
         raise ValueError("MESH_STAGE_KITS_PATH is required when MESH_STAGE_KITS_ENABLED is enabled")
-    kits = json.loads(Path(kits_raw).read_text(encoding="utf-8"))
-    if not isinstance(kits, dict) or not all(
-        isinstance(names, list) and all(isinstance(name, str) for name in names)
-        for names in kits.values()
-    ):
-        raise ValueError("Stage kits must map names to lists of strings")
-    if kits.get("off", []) != []:
-        raise ValueError("The off kit must be empty")
-    kits["off"] = []
+    kits = load_kit_definitions(Path(kits_raw))
 
     def entries(key: str) -> list[str]:
         return [item.strip() for item in os.getenv(key, "").split(",") if item.strip()]
 
+    modules = entries("MESH_STAGE_KITS_MODULES")
+    prefixes = entries("MESH_STAGE_KITS_PREFIXES")
+    if not modules and not prefixes:
+        raise ValueError("Set MESH_STAGE_KITS_MODULES or MESH_STAGE_KITS_PREFIXES")
     return StageKitPolicy(
-        StageKitBoard(Path(board_raw)), kits,
-        governed_modules=entries("MESH_STAGE_KITS_MODULES"),
-        governed_prefixes=entries("MESH_STAGE_KITS_PREFIXES"),
+        StageKitBoard(Path(board_raw), artifact_root=Path(os.environ["MESH_STAGE_ARTIFACT_ROOT"])
+                      if os.getenv("MESH_STAGE_ARTIFACT_ROOT") else None), kits,
+        governed_modules=modules,
+        governed_prefixes=prefixes,
         exempt_agents=entries("MESH_STAGE_KITS_EXEMPT_AGENTS"),
     )
