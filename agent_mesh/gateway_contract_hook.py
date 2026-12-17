@@ -1293,16 +1293,22 @@ class GatewayContractHook:
             else caller
         )
         stage_policy = getattr(self, "stage_kit_policy", None)
+        stage_exempt = False
         if stage_policy is not None:
             stage_key = self.stage_key_for_call(metadata, eff_stage_caller, root_conversation_id)
             stage_task = str(metadata.get("stage_task_id") or metadata.get("board_task_id") or "").strip() or None
+            stage_exempt = (
+                stage_policy.is_exempt(stage_key[0], role=eff_role, hop_depth=eff_hop_depth)
+                if callable(getattr(stage_policy, "is_exempt", None))
+                else stage_key[0] in (getattr(stage_policy, "exempt_agents", None) or ())
+            )
             root_legacy = (eff_role in {"operator", "orchestrator"} and eff_hop_depth == 0
                            and requested_name in _ROOT_OPERATOR_LEGACY_SKILLS)
-            if (cap is None and not root_legacy
-                    and stage_key[0] not in (getattr(stage_policy, "exempt_agents", None) or ())):
+            if cap is None and not root_legacy and not stage_exempt:
                 raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Uncatalogued operation")
             if cap is not None and not stage_allows(
                 stage_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
+                role=eff_role, hop_depth=eff_hop_depth,
             ):
                 raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
 
@@ -1328,7 +1334,7 @@ class GatewayContractHook:
             eff_corr = f"corr_{eff_corr}"
 
         governed = (stage_key is not None and cap is not None and isinstance(stage_policy, StageKitPolicy)
-                and stage_key[0] not in (stage_policy.exempt_agents or ())
+                and not stage_exempt
                 and stage_policy.is_governed(cap.name_mapping.v6_mcp_name or cap.name_mapping.canonical_id,
                                                module=cap.module, canonical_id=cap.name_mapping.canonical_id))
         if "authority_epoch" in metadata and metadata["authority_epoch"] is not None:
@@ -1690,6 +1696,7 @@ class GatewayContractHook:
                 # Assignment may have changed during authority evaluation.
                 if stage_key is not None and cap is not None and not stage_allows(
                     self.stage_kit_policy, cap, stage_key[0], stage_task, stage_key[1] or None,
+                    role=eff_role, hop_depth=eff_hop_depth,
                 ):
                     raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
                 live_snap = self._policy_snapshot

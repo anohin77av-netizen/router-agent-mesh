@@ -326,12 +326,23 @@ class StageKitPolicy:
         return (module in self.governed_modules or tool_name.startswith(self.governed_prefixes)
                 or (canonical_id or "").startswith(self.governed_prefixes))
 
+    def is_exempt(
+        self, agent_id: str | None, *, role: str | None = None, hop_depth: int = 0,
+    ) -> bool:
+        exempt = self.exempt_agents or ()
+        aid = (agent_id or "").strip()
+        if aid and aid in exempt:
+            return True
+        r = (role or "").strip()
+        return r in {"operator", "orchestrator"} and int(hop_depth or 0) == 0 and r in exempt
+
     def is_allowed(
         self, agent_id: str | None, tool_name: str, *, module: str | None = None,
         canonical_id: str | None = None, task_id: str | None = None,
         session_id: str | None = None, now: float | None = None,
+        role: str | None = None, hop_depth: int = 0,
     ) -> bool:
-        return self.for_request(agent_id, task_id, session_id, now)(
+        return self.for_request(agent_id, task_id, session_id, now, role=role, hop_depth=hop_depth)(
             tool_name, module=module, canonical_id=canonical_id,
         )
 
@@ -339,16 +350,17 @@ class StageKitPolicy:
         expected = self._kit_digests.get(assignment.kit)
         return expected is not None and self.board.assigned_digest(assignment.agent_id, assignment.rev) == expected
 
-    def for_request(self, agent_id, task_id, session_id, now=None):
+    def for_request(self, agent_id, task_id, session_id, now=None, *, role=None, hop_depth=0):
         """One read per discovery request. Never retain a decision across requests."""
         aid = (agent_id or "").strip()
+        exempt_hit = self.is_exempt(aid, role=role, hop_depth=hop_depth)
         allowed = None
 
         def check(tool_name, *, module=None, canonical_id=None):
             nonlocal allowed
             if not self.is_governed(tool_name, module=module, canonical_id=canonical_id):
                 return True
-            if aid in (self.exempt_agents or ()):
+            if exempt_hit:
                 return True
             if not aid:
                 return False

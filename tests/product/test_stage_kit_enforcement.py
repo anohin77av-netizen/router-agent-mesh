@@ -228,3 +228,47 @@ def test_unverified_artifact_boundary(tmp_path):
         with pytest.raises(StageKitTransitionError):
             board.assign("a", "t", "read", valid_kits={"read": ["x"]}, artifact_ref=ref)
     board.assign("a", "t", "read", valid_kits={"read": ["x"]}, artifact_ref="pending.txt")
+
+
+def test_operator_role_exemption_honors_root_hop_only(gateway):
+    from agent_mesh.gateway_contract_hook import ContractHookRejection
+
+    hook = gateway.contract_hook
+    hook.stage_kit_policy.exempt_agents = frozenset({"operator"})
+
+    # Root operator (unnamed token resolved to owner hash) sees TARGET in discovery & passes dispatch.
+    cat_op = rpc(gateway, "mesh.catalog_index", {}, "operator")["result"]
+    assert TARGET in {item["canonical_id"] for item in cat_op["items"]}
+    exp_op = rpc(gateway, "mesh.exposed_tools", {"include_meta_tools": False}, "operator")["result"]
+    assert TARGET in {t["canonical_id"] for t in exp_op["tools"]}
+    dispatch_args = dict(
+        task_id="op-exempt",
+        payload={"capability": TARGET, "arguments": {"query": "q"}},
+        metadata={},
+        caller=owner_key_for_token("operator"),
+        scopes=("code:read",),
+        request_sha256="b" * 64,
+        canonical_payload_bytes=64,
+    )
+    ctx = hook.before_dispatch(**dispatch_args, role="operator", hop_depth=0)
+    hook.abort_pre_dispatch(ctx)
+
+    # Worker without assignment stays filtered and denied.
+    cat_w = rpc(gateway, "mesh.catalog_index", {}, "worker")["result"]
+    assert TARGET not in {item["canonical_id"] for item in cat_w["items"]}
+    with pytest.raises(ContractHookRejection) as w_err:
+        hook.before_dispatch(**dispatch_args, role="worker", hop_depth=0)
+    assert w_err.value.code == "STAGE_KIT_DENIED"
+
+    # Leaf hop_depth=1 operator MUST NOT inherit root exemption.
+    cat_leaf = rpc(gateway, "mesh.catalog_index", {}, "operator", hop_token=gateway.issue_hop())["result"]
+    assert TARGET not in {item["canonical_id"] for item in cat_leaf["items"]}
+    with pytest.raises(ContractHookRejection) as leaf_err:
+        hook.before_dispatch(**dispatch_args, role="operator", hop_depth=1)
+    assert leaf_err.value.code == "STAGE_KIT_DENIED"
+
+    # Empty exempt_agents restores default fail-closed even for root operator.
+    hook.stage_kit_policy.exempt_agents = frozenset()
+    with pytest.raises(ContractHookRejection) as closed_err:
+        hook.before_dispatch(**dispatch_args, role="operator", hop_depth=0)
+    assert closed_err.value.code == "STAGE_KIT_DENIED"

@@ -150,12 +150,32 @@ def _get_cached_example(cap: CapabilityRecord) -> str:
 def stage_allows(
     policy: Any, rec: CapabilityRecord, agent_id: str | None,
     task_id: str | None, session_id: str | None,
+    *, role: str | None = None, hop_depth: int = 0,
 ) -> bool:
     names = rec.name_mapping
-    return policy.is_allowed(
-        agent_id, names.v6_mcp_name or names.canonical_id, module=rec.module,
-        canonical_id=names.canonical_id, task_id=task_id, session_id=session_id,
-    )
+    try:
+        return policy.is_allowed(
+            agent_id, names.v6_mcp_name or names.canonical_id, module=rec.module,
+            canonical_id=names.canonical_id, task_id=task_id, session_id=session_id,
+            role=role, hop_depth=hop_depth,
+        )
+    except TypeError:
+        return policy.is_allowed(
+            agent_id, names.v6_mcp_name or names.canonical_id, module=rec.module,
+            canonical_id=names.canonical_id, task_id=task_id, session_id=session_id,
+        )
+
+
+def _stage_scoped_checker(
+    policy: Any, agent_id: str | None, task_id: str | None, session_id: str | None,
+    *, role: str, hop_depth: int,
+) -> Any:
+    if not callable(getattr(policy, "for_request", None)) or agent_id is None:
+        return None
+    try:
+        return policy.for_request(agent_id, task_id, session_id, role=role, hop_depth=hop_depth)
+    except TypeError:
+        return policy.for_request(agent_id, task_id, session_id)
 
 
 def get_exposed_tools_for_context(
@@ -195,8 +215,9 @@ def get_exposed_tools_for_context(
     )
 
     tools: list[dict[str, Any]] = []
-    scoped = (stage_kit_policy.for_request(agent_id, task_id, session_id)
-              if callable(getattr(stage_kit_policy, "for_request", None)) and agent_id is not None else None)
+    scoped = _stage_scoped_checker(
+        stage_kit_policy, agent_id, task_id, session_id, role=eff_role, hop_depth=eff_hop,
+    )
     for rec in catalog.records:
         if rec.effect == EffectClass.DISABLED:
             continue
@@ -223,7 +244,8 @@ def get_exposed_tools_for_context(
             mapping = rec.name_mapping
             if not (scoped(mapping.v6_mcp_name or mapping.canonical_id, module=rec.module,
                            canonical_id=mapping.canonical_id) if scoped else
-                    stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id)):
+                    stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id,
+                                 role=eff_role, hop_depth=eff_hop)):
                 continue
         tools.append(
             {
@@ -325,8 +347,9 @@ def catalog_index(
 
     items: list[dict[str, Any]] = []
     matched_records: list[CapabilityRecord] = []
-    scoped = (stage_kit_policy.for_request(agent_id, task_id, session_id)
-              if callable(getattr(stage_kit_policy, "for_request", None)) and agent_id is not None else None)
+    scoped = _stage_scoped_checker(
+        stage_kit_policy, agent_id, task_id, session_id, role=eff_role, hop_depth=eff_hop,
+    )
     for rec in catalog.records:
         if rec.effect == EffectClass.DISABLED:
             continue
@@ -372,7 +395,8 @@ def catalog_index(
             mapping = rec.name_mapping
             if not (scoped(mapping.v6_mcp_name or mapping.canonical_id, module=rec.module,
                            canonical_id=mapping.canonical_id) if scoped else
-                    stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id)):
+                    stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id,
+                                 role=eff_role, hop_depth=eff_hop)):
                 continue
         matched_records.append(rec)
         items.append(
@@ -490,7 +514,8 @@ def capability_schema(
             )
 
     if stage_kit_policy is not None and agent_id is not None:
-        if not stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id):
+        if not stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id,
+                            role=eff_role, hop_depth=eff_hop):
             raise ContractHookRejection(-32002, "STAGE_KIT_DENIED", "Kit excludes this capability")
 
     return {
