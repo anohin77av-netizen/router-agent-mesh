@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Mapping, Optional
@@ -54,8 +55,116 @@ _BOARD_INBOX_TOOL_SCOPES: tuple[tuple[str, str], ...] = (
     ("inbox_ack", "inbox:ack"),
 )
 # Discovery is additive. Keep the legacy dispatch table and WP3 catalog unchanged.
-_TOOL_SCOPES = dict(_BOARD_INBOX_TOOL_SCOPES, tasks_wait_any="task:get", get_task="task:get",
-                    cancel_task="task:cancel", delegate_cli_agent="task:send", isolated_worktree_task="task:send")
+_TOOL_SCOPES = dict(
+    _BOARD_INBOX_TOOL_SCOPES,
+    tasks_wait_any="task:get",
+    get_task="task:get",
+    cancel_task="task:cancel",
+    delegate_cli_agent="task:send",
+    isolated_worktree_task="task:send",
+    acp_dispatch="task:send",
+    mesh_pipeline_run="task:send",
+    mesh_batch_invoke="task:get",
+)
+_ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "acp_dispatch",
+        "description": (
+            "Dispatch one or a parallel batch (1-16) of warm ACP CLI sessions "
+            "(codex_acp, claude_acp, grok_acp, qwen_acp, agy_acp) with optional async wait."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "profile_id": {"type": "string", "enum": ["codex_acp", "claude_acp", "grok_acp", "qwen_acp", "agy_acp"]},
+                "prompt": {"type": "string"},
+                "read_only": {"type": "boolean", "default": True},
+                "worktree_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "mode": {"type": "string", "enum": ["sync", "async"], "default": "sync"},
+                "operation": {"type": "string", "enum": ["start", "resume", "fork"]},
+                "session_id": {"type": "string"},
+                "reasoning_effort": {"type": "string", "enum": ["none", "low", "medium", "high", "xhigh", "max"]},
+                "deadline_s": {"type": "number", "minimum": 5, "maximum": 3600, "default": 120},
+                "board_mcp": {"type": "boolean", "default": False},
+                "feedback_envelope": {"type": "boolean", "default": False},
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "profile_id": {"type": "string"},
+                            "prompt": {"type": "string"},
+                            "read_only": {"type": "boolean"},
+                            "worktree_path": {"type": "string"},
+                            "task_id": {"type": "string"},
+                            "operation": {"type": "string"},
+                            "session_id": {"type": "string"},
+                            "reasoning_effort": {"type": "string"},
+                            "deadline_s": {"type": "number"},
+                            "board_mcp": {"type": "boolean"},
+                        },
+                        "required": ["profile_id", "prompt"],
+                    },
+                },
+                "wait": {"type": "boolean", "default": True},
+                "timeout_s": {"type": "number", "minimum": 0, "maximum": 300, "default": 120},
+            },
+        },
+    },
+    {
+        "name": "mesh_pipeline_run",
+        "description": "Run a structured multi-CLI verification or cross-model review pipeline in one bus call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pipeline": {"type": "string", "enum": ["cli_verify_bundle", "acp_feedback_review", "cross_review_repair"]},
+                "task_id": {"type": "string"},
+                "worktree_path": {"type": "string"},
+                "cwd": {"type": "string"},
+                "prompt": {"type": "string"},
+                "test_path": {"type": "string"},
+                "test_filter": {"type": "string"},
+                "run_ruff": {"type": "boolean", "default": True},
+                "ruff_paths": {"type": "array", "items": {"type": "string"}},
+                "profiles": {"type": "array", "items": {"type": "string"}},
+                "implement_profile": {"type": "string"},
+                "review_profile": {"type": "string"},
+                "use_fork_for_repair": {"type": "boolean", "default": False},
+                "mode": {"type": "string", "enum": ["sync", "async"], "default": "sync"},
+                "deadline_s": {"type": "number", "minimum": 5, "maximum": 3600, "default": 240},
+            },
+            "required": ["pipeline"],
+        },
+    },
+    {
+        "name": "mesh_batch_invoke",
+        "description": "Invoke 1-16 WP3 modular capabilities in a single MCP roundtrip.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "canonical_id": {"type": "string"},
+                            "arguments": {"type": "object"},
+                            "metadata": {"type": "object"},
+                        },
+                        "required": ["canonical_id", "arguments"],
+                    },
+                },
+            },
+            "required": ["calls"],
+        },
+    },
+)
+_ORCHESTRATOR_TOOL_NAMES = frozenset(t["name"] for t in _ORCHESTRATOR_TOOL_DEFS)
 _CONTROL_PLANE_TOOL_DEFS: tuple[dict[str, Any], ...] = (
     {
         "name": "tasks_wait_any",
@@ -262,7 +371,10 @@ class RouterBusMcpServer:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "agent": {"type": "string", "description": "Preferred CLI profile (qwen, dsh, grok, cursor)"},
+                    "agent": {"type": "string", "description": "Preferred CLI profile (codex, claude, qwen, grok, dsh, agy, cursor)"},
+                    "execution_mode": {"type": "string", "enum": ["headless", "acp"], "default": "headless"},
+                    "mode": {"type": "string", "enum": ["sync", "async"], "default": "sync"},
+                    "deadline_s": {"type": "number", "minimum": 5, "maximum": 3600},
                     "task_id": {"type": "string"},
                     "prompt": {"type": "string"},
                     "context_level": {"enum": ["L0_compact", "L0", "L1"]},
@@ -277,7 +389,7 @@ class RouterBusMcpServer:
                         "properties": {"path": {"type": "string"}, "filter": {"type": "string"}},
                         "required": ["path"],
                     },
-                    "stall_timeout_s": {"type": "number", "default": 120},
+                    "stall_timeout_s": {"type": "number", "minimum": 10, "maximum": 1800, "default": 120},
                 },
                 "required": ["agent", "task_id", "prompt"],
             },
@@ -918,7 +1030,7 @@ class RouterBusMcpServer:
             }
             return self._post_gateway(rpc, authorization_header=caller_auth_header, hop_header=hop_token)
 
-        if self.modular_mcp_tools and name not in {tool["name"] for tool in self.TOOLS}:
+        if self.modular_mcp_tools and name not in ({tool["name"] for tool in self.TOOLS} | _ORCHESTRATOR_TOOL_NAMES):
             if self.current_depth > 0 and not (hop_token or os.environ.get("ROUTER_BUS_HOP")
                                                or (self.config and self.config.hop_token)):
                 raise PermissionError("Signed hop required for a leaf caller")
@@ -938,6 +1050,193 @@ class RouterBusMcpServer:
                 extra_headers=extra_headers, authorization_header=caller_auth_header, hop_header=hop_token,
             )
 
+        if name == "acp_dispatch":
+            next_depth = self._check_recursion_guard(principal=principal, hop_token=hop_token)
+            if principal is not None and not principal.has_scope("task:send"):
+                raise PermissionError(f"role '{principal.role}' lacks scope 'task:send'")
+
+            def _build_acp_rpc(item: Mapping[str, Any], force_mode: str | None = None) -> tuple[str, dict[str, Any]]:
+                prof = _require_clean_str(item.get("profile_id"), "profile_id", max_len=64)
+                pr = _require_clean_str(item.get("prompt"), "prompt", max_len=131072)
+                if item.get("feedback_envelope") or arguments.get("feedback_envelope"):
+                    pr = (
+                        f"{pr}\n\nRespond cleanly with MK6/FeedbackEnvelope JSON keys: "
+                        '{"status":"ok|error","verdict":"pass|fail|changes_requested","defects":[{"id":"","severity":"","file":"","line":0,"expected":"","actual":"","fix_hint":""}],"summary":""}.'
+                    )
+                tid = str(item.get("task_id") or f"acp-{uuid.uuid4().hex[:10]}")
+                mode_val = force_mode or str(item.get("mode") or arguments.get("mode") or "sync").strip().lower()
+                if mode_val not in {"sync", "async"}:
+                    raise ValueError("mode must be 'sync' or 'async'")
+                data_part: dict[str, Any] = {
+                    "skill": "delegate_acp_session",
+                    "profile_id": prof,
+                    "prompt": pr,
+                    "read_only": bool(item.get("read_only", True)),
+                    "mode": mode_val,
+                }
+                for key in ("worktree_path", "operation", "session_id", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles"):
+                    if item.get(key) is not None:
+                        data_part[key] = item[key]
+                rpc_meta: dict[str, Any] = {"delegationDepth": next_depth, "ownerId": caller_owner}
+                if root_convo:
+                    rpc_meta["root_conversation_id"] = root_convo
+                    rpc_meta["rootConversationId"] = root_convo
+                if tool_call_id:
+                    rpc_meta["tool_call_id"] = tool_call_id
+                    rpc_meta["toolCallId"] = tool_call_id
+                rpc_obj = {
+                    "jsonrpc": "2.0",
+                    "id": uuid.uuid4().hex,
+                    "method": "message/send",
+                    "params": {
+                        "id": tid,
+                        "message": {"role": "user", "parts": [{"kind": "data", "data": data_part}]},
+                        "metadata": rpc_meta,
+                    },
+                }
+                return tid, rpc_obj
+
+            raw_tasks = arguments.get("tasks")
+            if raw_tasks is not None:
+                if not isinstance(raw_tasks, list) or not 1 <= len(raw_tasks) <= 16:
+                    raise ValueError("tasks must be a list of 1..16 ACP task dicts")
+                submitted: list[dict[str, Any]] = []
+                pending_ids: list[str] = []
+                for idx, entry in enumerate(raw_tasks):
+                    if not isinstance(entry, dict):
+                        raise ValueError(f"tasks[{idx}] must be an object")
+                    tid, rpc_obj = _build_acp_rpc(entry, force_mode="async")
+                    gw_res = self._post_gateway(
+                        rpc_obj,
+                        extra_headers=extra_headers,
+                        authorization_header=caller_auth_header,
+                        hop_header=hop_token,
+                    )
+                    if isinstance(gw_res, dict) and gw_res.get("error"):
+                        submitted.append({"task_id": tid, "profile_id": entry.get("profile_id"), "error": gw_res["error"]})
+                    else:
+                        pending_ids.append(tid)
+                        submitted.append({"task_id": tid, "profile_id": entry.get("profile_id"), "submitted": True})
+                wait_flag = bool(arguments.get("wait", True))
+                if not wait_flag or not pending_ids:
+                    return {"untrusted_subagent_output": True, "mode": "async", "tasks": submitted, "pending_ids": pending_ids}
+                deadline = time.monotonic() + float(arguments.get("timeout_s", 120.0))
+                completed_map: dict[str, Any] = {}
+                remaining = list(pending_ids)
+                while remaining and time.monotonic() < deadline:
+                    slice_wait = max(0.1, min(30.0, deadline - time.monotonic()))
+                    wres = self._post_gateway(
+                        {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": "tasks/wait_any", "params": {"task_ids": remaining, "timeout_s": slice_wait}},
+                        authorization_header=caller_auth_header,
+                        hop_header=hop_token,
+                    )
+                    rbody = wres.get("result") if isinstance(wres, dict) else None
+                    done_list = rbody.get("completed") if isinstance(rbody, dict) else None
+                    if isinstance(done_list, list) and done_list:
+                        for item in done_list:
+                            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                                completed_map[item["id"]] = item
+                        remaining = [t for t in remaining if t not in completed_map]
+                    elif isinstance(rbody, dict) and isinstance(rbody.get("task"), dict):
+                        tid_done = rbody["task"].get("id")
+                        if isinstance(tid_done, str):
+                            completed_map[tid_done] = rbody["task"]
+                            remaining = [t for t in remaining if t not in completed_map]
+                    elif isinstance(wres, dict) and wres.get("error"):
+                        break
+                for row in submitted:
+                    tid_row = row["task_id"]
+                    if tid_row in completed_map:
+                        row["result"] = completed_map[tid_row]
+                return {"untrusted_subagent_output": True, "mode": "batch", "tasks": submitted, "pending_ids": remaining}
+
+            tid, rpc_obj = _build_acp_rpc(arguments)
+            res = self._post_gateway(
+                rpc_obj,
+                extra_headers=extra_headers,
+                authorization_header=caller_auth_header,
+                hop_header=hop_token,
+            )
+            return {"untrusted_subagent_output": True, "gateway_response": res}
+
+        if name == "mesh_pipeline_run":
+            next_depth = self._check_recursion_guard(principal=principal, hop_token=hop_token)
+            if principal is not None and not principal.has_scope("task:send"):
+                raise PermissionError(f"role '{principal.role}' lacks scope 'task:send'")
+            pipeline = _require_clean_str(arguments.get("pipeline"), "pipeline", max_len=64)
+            tid = str(arguments.get("task_id") or f"pipe-{uuid.uuid4().hex[:10]}")
+            data_part = {
+                "skill": "mesh_pipeline_run",
+                "pipeline": pipeline,
+                **{
+                    k: arguments[k]
+                    for k in (
+                        "worktree_path", "cwd", "prompt", "test_path", "test_filter",
+                        "run_ruff", "ruff_paths", "profiles", "implement_profile",
+                        "review_profile", "use_fork_for_repair", "mode", "deadline_s",
+                    )
+                    if k in arguments
+                },
+            }
+            rpc_meta = {"delegationDepth": next_depth, "ownerId": caller_owner}
+            if root_convo:
+                rpc_meta["root_conversation_id"] = root_convo
+                rpc_meta["rootConversationId"] = root_convo
+            if tool_call_id:
+                rpc_meta["tool_call_id"] = tool_call_id
+                rpc_meta["toolCallId"] = tool_call_id
+            res = self._post_gateway(
+                {
+                    "jsonrpc": "2.0",
+                    "id": uuid.uuid4().hex,
+                    "method": "message/send",
+                    "params": {"id": tid, "message": {"role": "user", "parts": [{"kind": "data", "data": data_part}]}, "metadata": rpc_meta},
+                },
+                extra_headers=extra_headers,
+                authorization_header=caller_auth_header,
+                hop_header=hop_token,
+            )
+            return {"untrusted_subagent_output": True, "gateway_response": res}
+
+        if name == "mesh_batch_invoke":
+            if self.current_depth > 0 or (principal is not None and principal.role != "operator"):
+                raise PermissionError("mesh_batch_invoke is restricted to top-level operator sessions")
+            calls = arguments.get("calls")
+            if not isinstance(calls, list) or not 1 <= len(calls) <= 16:
+                raise ValueError("calls must be a non-empty list of 1..16 call objects")
+            results: list[dict[str, Any]] = []
+            ok_count = 0
+            err_count = 0
+            call_metadata = {k: v for k, v in (meta or {}).items() if k != "authorization"}
+            for idx, entry in enumerate(calls):
+                if not isinstance(entry, dict) or not isinstance(entry.get("canonical_id"), str) or not isinstance(entry.get("arguments"), dict):
+                    raise ValueError(f"calls[{idx}] requires canonical_id and arguments object")
+                item_meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+                rpc = {
+                    "jsonrpc": "2.0",
+                    "id": uuid.uuid4().hex,
+                    "method": "mesh.invoke",
+                    "params": {
+                        "canonical_id": entry["canonical_id"],
+                        "arguments": entry["arguments"],
+                        "metadata": {**call_metadata, **item_meta},
+                    },
+                }
+                gw_res = self._post_gateway(
+                    rpc,
+                    extra_headers=extra_headers,
+                    authorization_header=caller_auth_header,
+                    hop_header=hop_token,
+                )
+                if isinstance(gw_res, dict) and gw_res.get("error"):
+                    err_count += 1
+                    results.append({"canonical_id": entry["canonical_id"], "ok": False, "error": gw_res["error"]})
+                else:
+                    ok_count += 1
+                    res_body = gw_res.get("result") if isinstance(gw_res, dict) else gw_res
+                    results.append({"canonical_id": entry["canonical_id"], "ok": True, "result": res_body})
+            return {"ok_count": ok_count, "error_count": err_count, "results": results}
+
         if name == "isolated_worktree_task":
             next_depth = self._check_recursion_guard(principal=principal, hop_token=hop_token)
             if principal is not None and not principal.has_scope("task:send"):
@@ -946,18 +1245,26 @@ class RouterBusMcpServer:
             if base_ref is not None and base_ref != "HEAD":
                 raise ValueError(f"base_ref '{base_ref}' is not supported")
             stall_timeout_s = arguments.get("stall_timeout_s")
-            if stall_timeout_s is not None and stall_timeout_s not in (120, 120.0):
+            if stall_timeout_s is not None and (
+                isinstance(stall_timeout_s, bool)
+                or not isinstance(stall_timeout_s, (int, float))
+                or not 10.0 <= float(stall_timeout_s) <= 1800.0
+            ):
                 raise ValueError(f"stall_timeout_s '{stall_timeout_s}' is not supported")
             data_part = {
                 "skill": "isolated_worktree_task",
                 "agent": arguments["agent"],
                 "task_id": arguments["task_id"],
                 "prompt": arguments["prompt"],
-                **{k: arguments[k] for k in ("context_level", "context_tokens", "context_pack_uri") if k in arguments},
+                **{
+                    k: arguments[k]
+                    for k in ("context_level", "context_tokens", "context_pack_uri", "execution_mode", "mode", "deadline_s")
+                    if k in arguments
+                },
                 "base_ref": arguments.get("base_ref", "HEAD"),
                 "verify_argv": arguments.get("verify_argv"),
                 "verification": arguments.get("verification"),
-                "stall_timeout_s": arguments.get("stall_timeout_s", 120.0),
+                "stall_timeout_s": float(stall_timeout_s) if stall_timeout_s is not None else 120.0,
             }
             rpc_metadata: Dict[str, Any] = {
                 "delegationDepth": next_depth,
@@ -1074,6 +1381,8 @@ class RouterBusMcpServer:
                 return False  # Local board requires a registry.
         elif name == "forum_write" and principal.has_scope("forum:review"):
             return principal.has_scope("board:read")
+        elif name == "mesh_batch_invoke" and principal.role != "operator":
+            return False
         elif not principal.has_scope(scope):
             return False
         if name == "forum_write" and (principal is None or not principal.has_scope("board:read")):
@@ -1180,13 +1489,22 @@ class RouterBusMcpServer:
                     module = "board" if name in _BOARD_INBOX_TOOLS else "tasks"
                     if modules is None or (isinstance(modules, (list, tuple, set, frozenset)) and module in modules):
                         tools[name] = tool
+            if modules is None or (isinstance(modules, (list, tuple, set, frozenset)) and "tasks" in modules):
+                for tool in _ORCHESTRATOR_TOOL_DEFS:
+                    if self._visible_tool(tool["name"], principal, hop_token):
+                        tools[tool["name"]] = tool
+                if self._view == "orchestrator" or (principal is not None and principal.role == "operator"):
+                    for tool in visible:
+                        if tool["name"] in {"isolated_worktree_task", "get_task", "cancel_task"}:
+                            tools[tool["name"]] = tool
             listed = (
                 list(tools.values())
                 if self._view == "full"
                 else mcp_view.selected_tools(
                     tools,
                     self._pins,
-                    hide_operator_only=(self._view == "minimal" or self._hide_operator_only),
+                    hide_operator_only=(self._hide_operator_only or self._view in {"minimal", "orchestrator"}),
+                    preserve_tools=mcp_view._ORCHESTRATOR_CORE_TOOLS if self._view == "orchestrator" else frozenset(),
                 )
             )
             updated = {**result, "tools": listed}

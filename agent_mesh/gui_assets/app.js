@@ -1624,11 +1624,50 @@
 
   const observerSpecs = [
     ["permissions", "Разрешения", "/gui/api/permissions?limit=100", ["permission_id", "operation", "status", "observed_expired", "expires_at", "options", "selected_option_id"]],
+    ["board", "Доска сообщений", "/gui/api/board?limit=100", ["channel", "sender", "summary", "artifact_path", "tags"]],
+    ["forum", "Форум", "/gui/api/forum?limit=100", ["project", "topic", "author", "kind", "text"]],
+    ["stagekits", "StageKit Стадии", "/gui/api/stage-kits?limit=50", ["agent_id", "task_id", "kit", "rev", "assigned_by"]],
+    ["worktrees", "Worktrees Diff", "/gui/api/worktrees", ["name", "status", "diff_stat"]],
     ["leases", "Блокировки файлов", "/gui/api/leases?limit=100", ["raw_path", "owner_label", "fencing_token", "is_expired", "lease_until"]],
     ["memory", "Память", "/gui/api/memory/summary?limit=100", ["scope", "key", "revision", "verification_status", "is_expired", "content"]],
     ["pool", "Опубликованный пул", "/gui/api/pool", ["profile_id", "state", "queue_size", "current_task_id", "current_turn_id"]],
     ["inbox", "Входящие", "/gui/api/inbox?limit=100", ["channel", "recipient", "summary", "status"]]
   ];
+  function renderLiveKanban(boardData) {
+    const statusEl = document.getElementById("live-board-status");
+    const buckets = {
+      "desktop:author": document.getElementById("board-col-desktop"),
+      "cli:verify": document.getElementById("board-col-cli"),
+      "worktree:wave": document.getElementById("board-col-wave"),
+      "user:directives": document.getElementById("board-col-user"),
+    };
+    if (!statusEl || !buckets["desktop:author"]) return;
+    Object.values(buckets).forEach((el) => clearNode(el));
+    const items = Array.isArray(boardData && boardData.items) ? boardData.items : [];
+    statusEl.textContent = "сообщений: " + items.length;
+    items.slice(0, 60).forEach((item) => {
+      const ch = String(item.channel || "worktree:wave");
+      const target = buckets[ch] || buckets["worktree:wave"];
+      const card = document.createElement("div");
+      card.className = "driver-card board-card";
+      const meta = document.createElement("div");
+      meta.className = "text-muted mono-val";
+      meta.textContent = "[" + String(item.sender || "?") + "] #" + String(item.seq || "");
+      const body = document.createElement("div");
+      body.textContent = String(item.summary || "");
+      card.appendChild(meta);
+      card.appendChild(body);
+      target.appendChild(card);
+    });
+  }
+  async function refreshLiveBoard() {
+    try {
+      const response = await fetch("/gui/api/board?limit=100");
+      if (response.ok) {
+        renderLiveKanban(await response.json());
+      }
+    } catch (_) {}
+  }
   let observerBusy = false;
   function observerInit() {
     const tabs = document.getElementById("observer-tabs");
@@ -1662,7 +1701,7 @@
         if(id === "memory" && data.supported) status.textContent += " | Всего: " + data.total_rows + ", активных: " + data.active_count + ", проверенных: " + data.verified_count + ", истёкших: " + data.expired_count + " | " + data.revision_note;
         if(id === "pool" && data.instance_id) status.textContent += " | " + data.instance_id + " | epoch=" + data.owner_epoch + " | publication=" + data.publication_sequence;
         clearNode(rows);
-        (data.items || data.slots || []).forEach(item => {
+        (data.items || data.slots || data.posts || data.assignments || data.worktrees || []).forEach(item => {
           const card = document.createElement("article"); card.className = "observer-card";
           fields.forEach(field => { const value=item[field]; if(value === undefined || value === null) return;
             const line=document.createElement("p"); const label=document.createElement("strong"); label.textContent=field + ": "; line.appendChild(label);
@@ -1671,6 +1710,7 @@
           if(id === "permissions" && item.status === "pending" && item.expires_at) {const ttl=document.createElement("p"); ttl.dataset.permissionExpires=String(item.expires_at); ttl.textContent="До истечения: " + Math.max(0,Math.ceil(item.expires_at-Date.now()/1000)) + " с"; card.appendChild(ttl);}
           rows.appendChild(card);
         });
+        if (id === "board") renderLiveKanban(data);
       } catch(error) {panel.dataset.availability="error"; status.textContent="Ошибка чтения: " + error.message; clearNode(rows);}
     })); } finally {observerBusy=false;}
   }
@@ -1893,6 +1933,13 @@
       permission_id: document.getElementById("operator-permission").value,
       option_id: document.getElementById("operator-option").value
     }));
+    const boardPostBtn = document.getElementById("operator-board-post");
+    if (boardPostBtn) {
+      boardPostBtn.addEventListener("click", () => operatorPrepare("board_post", {
+        channel: (document.getElementById("operator-board-channel").value || "user:directives").trim(),
+        summary: document.getElementById("operator-board-summary").value,
+      }));
+    }
     const driversScanBtn = document.getElementById("drivers-scan-btn");
     if (driversScanBtn) {
       driversScanBtn.addEventListener("click", () => operatorPrepare("drivers_scan", {}));

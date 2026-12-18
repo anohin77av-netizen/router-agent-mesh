@@ -388,8 +388,9 @@ class GeminiMcpIngress:
                     "prompt": {"type": "string"},
                     "new_chat": {"type": "boolean", "default": False},
                     "title_prefix": {"type": "string", "default": DEFAULT_CHAT_PREFIX},
-                    "reply_timeout_s": {"type": "number", "default": 90.0, "maximum": 140.0},
+                    "reply_timeout_s": {"type": "number", "default": 120.0, "maximum": 300.0},
                     "stable_ms": {"type": "integer", "default": 2500},
+                    "wait": {"type": "boolean", "default": True},
                 },
                 "required": ["workspace_id", "prompt"],
             },
@@ -406,9 +407,10 @@ class GeminiMcpIngress:
                     "workspace_id": {"type": "string"},
                     "prompt": {"type": "string"},
                     "new_chat": {"type": "boolean", "default": False},
-                    "reply_timeout_s": {"type": "number", "default": 120.0, "maximum": 140.0},
+                    "reply_timeout_s": {"type": "number", "default": 150.0, "maximum": 300.0},
                     "stable_ms": {"type": "integer", "default": 1800},
                     "model": {"type": "string", "default": DEFAULT_QWEN_MODEL},
+                    "wait": {"type": "boolean", "default": True},
                 },
                 "required": ["workspace_id", "prompt"],
             },
@@ -435,7 +437,7 @@ class GeminiMcpIngress:
                     "workspace_id": {"type": "string"},
                     "prompt": {"type": "string"},
                     "new_chat": {"type": "boolean", "default": False},
-                    "reply_timeout_s": {"type": "number", "default": 90.0, "maximum": 140.0},
+                    "reply_timeout_s": {"type": "number", "default": 90.0, "maximum": 300.0},
                     "stable_ms": {"type": "integer", "default": 1500},
                     "attachments": {
                         "type": "array",
@@ -454,6 +456,48 @@ class GeminiMcpIngress:
                 "type": "object",
                 "properties": {"workspace_id": {"type": "string"}},
                 "required": ["workspace_id"],
+            },
+        },
+        {
+            "name": "get_desktop_job",
+            "description": "Poll or wait for an async Desktop UI/CDP generation job (including staged files when auto-staged).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string"},
+                    "job_id": {"type": "string"},
+                    "wait_s": {"type": "number", "minimum": 0, "maximum": 30, "default": 0},
+                },
+                "required": ["workspace_id", "job_id"],
+            },
+        },
+        {
+            "name": "desktop_author_to_worktree",
+            "description": (
+                "Generate code via Qwen Desktop CDP or Gemini Desktop UI and safely extract+stage it "
+                "into an isolated worktree with MK1 COM and MK7 secret checks."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string"},
+                    "worktree_path": {"type": "string"},
+                    "target_rel_path": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "app": {"type": "string", "enum": ["qwen", "gemini"], "default": "qwen"},
+                    "language": {"type": "string", "default": "python"},
+                    "block_index": {"type": "integer", "default": 0},
+                    "allowed_targets": {"type": "array", "items": {"type": "string"}},
+                    "repair_feedback": {"type": "string"},
+                    "inject_workspace_snapshot": {"type": "boolean", "default": False},
+                    "new_chat": {"type": "boolean", "default": False},
+                    "model": {"type": "string", "default": DEFAULT_QWEN_MODEL},
+                    "title_prefix": {"type": "string", "default": DEFAULT_CHAT_PREFIX},
+                    "reply_timeout_s": {"type": "number", "default": 180.0, "maximum": 300.0},
+                    "stable_ms": {"type": "integer", "default": 1800},
+                    "wait": {"type": "boolean", "default": True},
+                },
+                "required": ["workspace_id", "worktree_path", "target_rel_path", "prompt"],
             },
         },
     ]
@@ -491,6 +535,8 @@ class GeminiMcpIngress:
         self._snapshot_probe_fn = snapshot_probe_fn
         self._lock = threading.RLock()
         self._staged: dict[str, StagedHandoff] = {}
+        self._jobs_lock = threading.Lock()
+        self._desktop_jobs: dict[str, dict[str, Any]] = {}
         from .registry.contracts import RouteSpec
 
         self.routes = [
@@ -731,6 +777,8 @@ class GeminiMcpIngress:
             "ask_desktop_gemini_ui": "mcp:execute",
             "ask_desktop_qwen_ui": "mcp:execute",
             "ask_desktop_chatgpt_ui": "mcp:execute",
+            "desktop_author_to_worktree": "mcp:execute",
+            "get_desktop_job": "mcp:read",
             "read_desktop_gemini_ui": "mcp:read",
             "read_desktop_chatgpt_ui": "mcp:read",
         }.get(name)
@@ -978,6 +1026,12 @@ class GeminiMcpIngress:
         if name in {"ask_desktop_gemini_ui", "ask_desktop_qwen_ui", "ask_desktop_chatgpt_ui"}:
             return self._handle_desktop_chat_tool(req_id, name, principal, args)
 
+        if name == "get_desktop_job":
+            return self._handle_get_desktop_job(req_id, args)
+
+        if name == "desktop_author_to_worktree":
+            return self._handle_desktop_author_to_worktree(req_id, principal, args)
+
         if self.app_registry is not None:
             from .chatgpt_web_ingress import (
                 ConsultAccessError,
@@ -1020,6 +1074,359 @@ class GeminiMcpIngress:
             self.chatgpt_ui_adapter = ChatGptDesktopUIAdapter()
         return self.chatgpt_ui_adapter
 
+    def _stage_worktree_from_reply(
+        self,
+        *,
+        reply_text: str,
+        worktree_root: Path,
+        target_rel_path: str,
+        language: str,
+        block_index: int,
+        allowed_targets: list[str] | None,
+    ) -> dict[str, Any]:
+        import subprocess
+        from .desktop_code_pipeline import stage_desktop_authored_bundle
+
+        staged = stage_desktop_authored_bundle(
+            reply_text,
+            target_rel_path,
+            worktree_root,
+            language=language,
+            block_index=block_index,
+            allowed_targets=allowed_targets,
+        )
+        rel_staged = [p.resolve().relative_to(worktree_root).as_posix() for p in staged]
+        diff_stat = ""
+        if (worktree_root / ".git").exists():
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(worktree_root), "diff", "--stat", "--", *rel_staged],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                diff_stat = (proc.stdout or "").strip()
+            except Exception:
+                diff_stat = ""
+        return {
+            "staged_files": rel_staged,
+            "diff_stat": diff_stat,
+        }
+
+    def _spawn_desktop_job(
+        self,
+        *,
+        workspace_id: str,
+        app: str,
+        prompt: str,
+        new_chat: bool,
+        reply_timeout_s: float,
+        stable_ms: int,
+        model: str = DEFAULT_QWEN_MODEL,
+        title_prefix: str = DEFAULT_CHAT_PREFIX,
+        stage_spec: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        job_id = f"djob-{secrets.token_hex(6)}"
+        done_event = threading.Event()
+        submit_meta: dict[str, Any] = {}
+        use_split_lease = False
+
+        if app == "qwen":
+            submit_fn = getattr(self.qwen_cdp_adapter, "submit_desktop_chat", None)
+            await_fn = getattr(self.qwen_cdp_adapter, "await_desktop_chat_reply", None)
+            if callable(submit_fn) and callable(await_fn):
+                submit_meta = submit_fn(workspace_id=workspace_id, prompt=prompt, new_chat=new_chat, model=model)
+                use_split_lease = True
+        else:
+            submit_fn = getattr(self.desktop_ui_adapter, "submit_desktop_chat", None)
+            await_fn = getattr(self.desktop_ui_adapter, "await_desktop_chat_reply", None)
+            if callable(submit_fn) and callable(await_fn):
+                submit_meta = submit_fn(
+                    workspace_id=workspace_id, prompt=prompt, title_prefix=title_prefix, new_chat=new_chat
+                )
+                use_split_lease = True
+
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "workspace_id": workspace_id,
+            "app": app,
+            "status": "running",
+            "created_at": time.time(),
+            "done_event": done_event,
+        }
+        with self._jobs_lock:
+            self._desktop_jobs[job_id] = job_rec
+
+        def _worker() -> None:
+            try:
+                if app == "qwen":
+                    if use_split_lease:
+                        res = self.qwen_cdp_adapter.await_desktop_chat_reply(
+                            ws_url=submit_meta["ws_url"],
+                            url=submit_meta["url"],
+                            title=submit_meta["title"],
+                            prev_count=submit_meta["prev_count"],
+                            prev_reply=submit_meta["prev_reply"],
+                            used_model=submit_meta.get("used_model", ""),
+                            reply_timeout_s=reply_timeout_s,
+                            stable_ms=stable_ms,
+                        )
+                    else:
+                        res = self.qwen_cdp_adapter.ask_desktop_chat(
+                            workspace_id=workspace_id,
+                            prompt=prompt,
+                            new_chat=new_chat,
+                            reply_timeout_s=reply_timeout_s,
+                            stable_ms=stable_ms,
+                            model=model,
+                        )
+                else:
+                    if use_split_lease:
+                        res = self.desktop_ui_adapter.await_desktop_chat_reply(
+                            workspace_id=workspace_id,
+                            hwnd=submit_meta["hwnd"],
+                            chat_title=submit_meta.get("chat_title") or "",
+                            prev_reply=submit_meta.get("prev_reply") or "",
+                            prompt=prompt,
+                            reply_timeout_s=reply_timeout_s,
+                            stable_ms=stable_ms,
+                            clear_verified=submit_meta.get("clear_verified"),
+                        )
+                    else:
+                        res = self.desktop_ui_adapter.ask_desktop_chat(
+                            workspace_id=workspace_id,
+                            prompt=prompt,
+                            title_prefix=title_prefix,
+                            new_chat=new_chat,
+                            reply_timeout_s=reply_timeout_s,
+                            stable_ms=stable_ms,
+                        )
+                out_res = dict(res)
+                if stage_spec is not None:
+                    staged_info = self._stage_worktree_from_reply(
+                        reply_text=str(out_res.get("reply") or ""),
+                        **stage_spec,
+                    )
+                    out_res.update(staged_info)
+                    out_res["worktree_path"] = str(stage_spec["worktree_root"])
+                try:
+                    from .board_projector import project_board_event
+
+                    st_dir = getattr(self.adapter, "state_dir", None)
+                    staged = out_res.get("staged_files") or []
+                    msg = (
+                        f"[{app}->worktree] staged {', '.join(staged[:4])}"
+                        if staged
+                        else f"[{app}] reply ready ({len(str(out_res.get('reply') or ''))} chars)"
+                    )
+                    project_board_event(st_dir, channel="desktop:author", sender=f"desktop:{app}", role="worker", summary=msg, tags=["desktop", app, "async"])
+                except Exception:
+                    pass
+                with self._jobs_lock:
+                    job_rec["status"] = "completed"
+                    job_rec["result"] = out_res
+            except Exception as exc:
+                err_code = getattr(exc, "code", None) or "DESKTOP_JOB_ERROR"
+                with self._jobs_lock:
+                    job_rec["status"] = "failed"
+                    job_rec["error"] = str(redact_secrets(str(exc)))
+                    job_rec["error_code"] = str(err_code)
+            finally:
+                done_event.set()
+
+        th = threading.Thread(target=_worker, name=f"desktop-job-{job_id}", daemon=True)
+        th.start()
+        return {"ok": True, "mode": "async", "job_id": job_id, "status": "running", "app": app}
+
+    def _handle_get_desktop_job(self, req_id: Any, args: dict[str, Any]) -> dict[str, Any]:
+        ws_id = str(args.get("workspace_id") or "").strip()
+        job_id = str(args.get("job_id") or "").strip()
+        if not ws_id or not job_id:
+            return self._rpc_err(req_id, -32602, "workspace_id and job_id are required")
+        try:
+            wait_s = float(args.get("wait_s", 0.0))
+        except (TypeError, ValueError):
+            return self._rpc_err(req_id, -32602, "wait_s must be a number")
+        if not (0.0 <= wait_s <= 30.0):
+            return self._rpc_err(req_id, -32602, "wait_s must be within [0.0, 30.0]")
+        with self._jobs_lock:
+            job = self._desktop_jobs.get(job_id)
+            if job is None:
+                return self._rpc_err(req_id, -32001, f"Unknown desktop job: {job_id}")
+            if job["workspace_id"] != ws_id:
+                return self._rpc_err(req_id, -32003, "workspace mismatch for desktop job")
+            done_event = job["done_event"]
+        if wait_s > 0.0:
+            done_event.wait(timeout=wait_s)
+        with self._jobs_lock:
+            job = self._desktop_jobs[job_id]
+            snapshot: dict[str, Any] = {
+                "job_id": job_id,
+                "app": job["app"],
+                "status": job["status"],
+                "elapsed_s": round(time.time() - float(job["created_at"]), 3),
+            }
+            if job["status"] == "completed":
+                snapshot["ok"] = True
+                snapshot["result"] = redact_secrets(job["result"])
+            elif job["status"] == "failed":
+                snapshot["ok"] = False
+                snapshot["error"] = job.get("error") or "Desktop job failed"
+                snapshot["error_code"] = job.get("error_code") or "DESKTOP_JOB_ERROR"
+            else:
+                snapshot["ok"] = True
+        return self._tool_result(req_id, snapshot)
+
+    def _resolve_safe_worktree_root(self, raw_worktree_path: str) -> Path:
+        raw = str(raw_worktree_path or "").strip()
+        if not raw:
+            raise ValueError("worktree_path is required")
+        p = Path(raw).expanduser()
+        roots = self._allowed_workspace_roots()
+        resolved = (p if p.is_absolute() else (roots[0] / p)).resolve()
+        if not any(resolved == r or resolved.is_relative_to(r) for r in roots):
+            raise PermissionError(f"worktree_path {raw!r} escapes allowed workspace roots")
+        return resolved
+
+    def _handle_desktop_author_to_worktree(
+        self,
+        req_id: Any,
+        principal: PrincipalIdentity,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        from .desktop_code_pipeline import DesktopCodePipelineError, _validate_target_path
+
+        if principal.role == "observer":
+            return self._rpc_err(req_id, -32002, "insufficient role for desktop_author_to_worktree")
+        ws_id = str(args.get("workspace_id") or "").strip()
+        if not ws_id:
+            return self._rpc_err(req_id, -32602, "workspace_id is required")
+        app = str(args.get("app") or "qwen").strip().lower()
+        if app not in {"qwen", "gemini"}:
+            return self._rpc_err(req_id, -32602, "app must be 'qwen' or 'gemini'")
+        target_rel = str(args.get("target_rel_path") or "").strip()
+        prompt = str(args.get("prompt") or "")
+        if not target_rel or not prompt.strip():
+            return self._rpc_err(req_id, -32602, "target_rel_path and non-empty prompt are required")
+        language = str(args.get("language") or "python").strip() or "python"
+        block_index = int(args.get("block_index", 0))
+        allowed_targets = args.get("allowed_targets")
+        if allowed_targets is not None and (
+            not isinstance(allowed_targets, list) or not all(isinstance(x, str) and x.strip() for x in allowed_targets)
+        ):
+            return self._rpc_err(req_id, -32602, "allowed_targets must be a list of strings")
+        try:
+            wt_root = self._resolve_safe_worktree_root(str(args.get("worktree_path") or ""))
+            _validate_target_path(target_rel, wt_root)
+            if allowed_targets:
+                for rel_item in allowed_targets:
+                    _validate_target_path(rel_item, wt_root)
+        except PermissionError as exc:
+            return self._rpc_err(req_id, -32003, str(exc))
+        except (ValueError, DesktopCodePipelineError) as exc:
+            return self._rpc_err(req_id, -32602, str(exc))
+
+        try:
+            reply_timeout_s = float(args.get("reply_timeout_s", 180.0))
+            stable_ms = int(args.get("stable_ms", 1800 if app == "qwen" else 2500))
+        except (TypeError, ValueError) as exc:
+            return self._rpc_err(req_id, -32602, f"invalid timing parameter: {exc}")
+        if not (0.1 <= reply_timeout_s <= 300.0):
+            return self._rpc_err(req_id, -32602, "reply_timeout_s must be within [0.1, 300.0]")
+
+        prepared_prompt, _, _ = self._prepare_prompt_and_meta(args)
+        feedback = str(args.get("repair_feedback") or "").strip()
+        if feedback:
+            prepared_prompt = (
+                f"{prepared_prompt}\n\n--- CLI VERIFICATION FEEDBACK TO FIX ---\n{redact_secrets(feedback)}"
+            )
+        new_chat = bool(args.get("new_chat", False))
+        wait = bool(args.get("wait", True))
+        model = str(args.get("model") or DEFAULT_QWEN_MODEL).strip() or DEFAULT_QWEN_MODEL
+        title_prefix = str(args.get("title_prefix") or DEFAULT_CHAT_PREFIX).strip() or DEFAULT_CHAT_PREFIX
+        stage_spec = {
+            "worktree_root": wt_root,
+            "target_rel_path": target_rel,
+            "language": language,
+            "block_index": block_index,
+            "allowed_targets": allowed_targets,
+        }
+        try:
+            if not wait:
+                return self._tool_result(
+                    req_id,
+                    self._spawn_desktop_job(
+                        workspace_id=ws_id,
+                        app=app,
+                        prompt=prepared_prompt,
+                        new_chat=new_chat,
+                        reply_timeout_s=reply_timeout_s,
+                        stable_ms=stable_ms,
+                        model=model,
+                        title_prefix=title_prefix,
+                        stage_spec=stage_spec,
+                    ),
+                )
+            if app == "qwen":
+                chat_res = self.qwen_cdp_adapter.ask_desktop_chat(
+                    workspace_id=ws_id,
+                    prompt=prepared_prompt,
+                    new_chat=new_chat,
+                    reply_timeout_s=reply_timeout_s,
+                    stable_ms=stable_ms,
+                    model=model,
+                )
+            else:
+                chat_res = self.desktop_ui_adapter.ask_desktop_chat(
+                    workspace_id=ws_id,
+                    prompt=prepared_prompt,
+                    title_prefix=title_prefix,
+                    new_chat=new_chat,
+                    reply_timeout_s=reply_timeout_s,
+                    stable_ms=stable_ms,
+                )
+            reply_txt = str(chat_res.get("reply") or "")
+            staged_info = self._stage_worktree_from_reply(reply_text=reply_txt, **stage_spec)
+            preview = reply_txt if len(reply_txt) <= 400 else reply_txt[:397] + "..."
+            try:
+                from .board_projector import project_board_event
+
+                project_board_event(
+                    getattr(self.adapter, "state_dir", None),
+                    channel="desktop:author",
+                    sender=f"desktop:{app}",
+                    role="worker",
+                    summary=f"[{app}->worktree] staged {', '.join(staged_info.get('staged_files') or [])}",
+                    tags=["desktop", app, "worktree"],
+                )
+            except Exception:
+                pass
+            return self._tool_result(
+                req_id,
+                {
+                    "ok": True,
+                    "app": app,
+                    "worktree_path": str(wt_root),
+                    **staged_info,
+                    "reply_chars": len(reply_txt),
+                    "reply_preview": preview,
+                },
+            )
+        except DesktopCodePipelineError as exc:
+            return self._rpc_err(req_id, -32602, str(exc), data={"error_code": exc.code})
+        except UISecretBlockedError as exc:
+            return self._rpc_err(req_id, -32602, str(exc), data={"error_code": exc.code})
+        except (UIAdapterError, CdpUnavailableError, CdpProtocolError) as exc:
+            return self._rpc_err(req_id, -32000, str(exc), data={"error_code": exc.code})
+        except Exception:
+            return self._rpc_err(
+                req_id,
+                -32000,
+                "Desktop authoring to worktree failed",
+                data={"error_code": "DESKTOP_AUTHOR_ERROR"},
+            )
+
     def _handle_desktop_chat_tool(
         self,
         req_id: Any,
@@ -1037,17 +1444,39 @@ class GeminiMcpIngress:
             return self._rpc_err(req_id, -32602, "prompt must be a non-empty string")
         new_chat = bool(args.get("new_chat", False))
         default_stable = {"ask_desktop_gemini_ui": 2500, "ask_desktop_chatgpt_ui": 1500}.get(name, 1800)
-        default_timeout = 90.0 if name in {"ask_desktop_gemini_ui", "ask_desktop_chatgpt_ui"} else 120.0
+        default_timeout = (
+            120.0
+            if name == "ask_desktop_gemini_ui"
+            else (90.0 if name == "ask_desktop_chatgpt_ui" else 150.0)
+        )
         try:
             reply_timeout_s = float(args.get("reply_timeout_s", default_timeout))
             stable_ms = int(args.get("stable_ms", default_stable))
         except (TypeError, ValueError) as exc:
             return self._rpc_err(req_id, -32602, f"invalid timing parameter: {exc}")
-        if not (0.1 <= reply_timeout_s <= 140.0):
-            return self._rpc_err(req_id, -32602, "reply_timeout_s must be within [0.1, 140.0]")
+        if not (0.1 <= reply_timeout_s <= 300.0):
+            return self._rpc_err(req_id, -32602, "reply_timeout_s must be within [0.1, 300.0]")
         if not (50 <= stable_ms <= 30000):
             return self._rpc_err(req_id, -32602, "stable_ms must be within [50, 30000]")
+        wait = bool(args.get("wait", True))
         try:
+            if name in {"ask_desktop_gemini_ui", "ask_desktop_qwen_ui"} and not wait:
+                app = "gemini" if name == "ask_desktop_gemini_ui" else "qwen"
+                model = str(args.get("model") or DEFAULT_QWEN_MODEL).strip() or DEFAULT_QWEN_MODEL
+                title_prefix = str(args.get("title_prefix") or DEFAULT_CHAT_PREFIX).strip() or DEFAULT_CHAT_PREFIX
+                return self._tool_result(
+                    req_id,
+                    self._spawn_desktop_job(
+                        workspace_id=ws_id,
+                        app=app,
+                        prompt=prompt,
+                        new_chat=new_chat,
+                        reply_timeout_s=reply_timeout_s,
+                        stable_ms=stable_ms,
+                        model=model,
+                        title_prefix=title_prefix,
+                    ),
+                )
             if name == "ask_desktop_gemini_ui":
                 title_prefix = str(args.get("title_prefix") or DEFAULT_CHAT_PREFIX).strip() or DEFAULT_CHAT_PREFIX
                 result = self.desktop_ui_adapter.ask_desktop_chat(

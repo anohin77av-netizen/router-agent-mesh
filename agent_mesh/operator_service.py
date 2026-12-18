@@ -208,6 +208,19 @@ class GuiOperatorService:
                 'staged_sha256': staged_digest,
                 'override_sha256': override_digest,
             })
+        if action == 'board_post':
+            if set(payload) - {'channel', 'summary', 'tags'}:
+                raise ValueError('board_post accepts only channel, summary, and tags')
+            summary = payload.get('summary')
+            if not isinstance(summary, str) or not summary.strip() or len(summary) > 2048 or '\0' in summary:
+                raise ValueError('summary must be a non-empty string <= 2048 chars')
+            channel = str(payload.get('channel') or 'user:directives').strip()
+            if not channel or len(channel) > 128 or '\0' in channel:
+                raise ValueError('invalid channel')
+            tags = payload.get('tags')
+            if tags is not None and (not isinstance(tags, list) or not all(isinstance(t, str) and len(t) <= 48 for t in tags)):
+                raise ValueError('tags must be a list of short strings')
+            return _digest({'action': 'board_post', 'channel': channel, 'state_dir': str(self.state_dir)})
         if action == 'drivers_rollback':
             if set(payload):
                 raise ValueError('drivers_rollback does not accept payload fields')
@@ -300,6 +313,20 @@ class GuiOperatorService:
                 result = self.task_service.resolve_permission(payload['permission_id'],
                     decision=payload['option_id'], selected_option_id=payload['option_id'],
                     caller=permission['owner_key'])
+            elif action == 'board_post':
+                from .codex_message_board_mcp import CodexMessageBoard
+                from .redaction import redact_secrets
+
+                board = CodexMessageBoard(storage_path=self.state_dir / 'message_board.sqlite3')
+                result = board.post(
+                    channel=str(payload.get('channel') or 'user:directives').strip(),
+                    sender=f'user:{actor[:24]}',
+                    role='operator',
+                    summary=str(redact_secrets(payload['summary'])).strip(),
+                    tags=list(payload['tags']) if isinstance(payload.get('tags'), list) else ['user_directive'],
+                    deduplicate=False,
+                    ttl_s=86400.0,
+                )
             elif action in {'drivers_scan', 'drivers_apply', 'drivers_rollback'}:
                 entry.in_flight = True
                 run_driver_unlocked = True

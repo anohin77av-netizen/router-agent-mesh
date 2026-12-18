@@ -119,6 +119,9 @@ _READONLY_FORBIDDEN_AGY_SETTINGS_KEYS = frozenset(
     }
 )
 _ACP_SESSION_SKILL = "delegate_acp_session"
+_PIPELINE_SKILL = "mesh_pipeline_run"
+_ASYNC_CAPABLE_SKILLS = frozenset({_ACP_SESSION_SKILL, _PIPELINE_SKILL, "isolated_worktree_task"})
+_PIPELINE_NAMES = frozenset({"cli_verify_bundle", "acp_feedback_review", "cross_review_repair"})
 _ACP_PROFILES = frozenset({"codex_acp", "claude_acp", "grok_acp", "qwen_acp", "agy_acp"})
 _ACP_VALID_OPERATIONS = frozenset({"start", "resume", "fork"})
 _ACP_VALID_REASONING_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
@@ -275,15 +278,136 @@ def _gateway_agy_stream_input(prompt: str) -> bytes:
 
 
 AGENT_ARGV_TEMPLATES: dict[str, list[str]] = {
-    "grok": ["grok", "--output-format", "json", "--prompt-file", "{payload_file}", "--disable-web-search", "--no-subagents"],
+    "grok": [
+        "grok",
+        "--output-format",
+        "streaming-json",
+        "--tools",
+        "read_file,grep,list_dir",
+        "--max-turns",
+        "15",
+        "--prompt-file",
+        "{payload_file}",
+        "--disable-web-search",
+        "--no-subagents",
+    ],
     "dsh": list(_DSH_HEADLESS_TEMPLATE),
     "cursor": ["cursor-agent", "-p", "--mode", "plan", "--output-format", "json", "--trust", "{prompt}"],
-    "qwen": ["qwen", "--approval-mode", "plan", "--max-subagent-depth", "1", "-p", "{prompt}"],
+    "qwen": [
+        "qwen",
+        "--approval-mode",
+        "plan",
+        "--allowed-tools",
+        "read_file",
+        "grep",
+        "glob",
+        "list_directory",
+        "--output-format",
+        "json",
+        "--max-subagent-depth",
+        "1",
+        "-p",
+        "{prompt}",
+    ],
+    "claude": ["claude", "-p", "--output-format", "json", "--permission-mode", "plan", "{prompt}"],
     "agy": ["agy", "--mode", "plan", "--sandbox", "--output-format", "json", "-p", "{prompt}"],
-    "codex": ["codex", "exec", "-s", "read-only", "--json", "--", "{prompt}"],
+    "codex": ["codex", "exec", "-s", "read-only", "--ephemeral", "--json", "--", "{prompt}"],
     "pytest": ["python", "-m", "pytest", "-q"],
     "ruff": ["python", "-m", "ruff", "check", "."],
 }
+
+
+def _extract_headless_cli_output(agent: str, stdout: str) -> tuple[str | None, dict[str, Any] | None]:
+    """Best-effort extraction of readable reply & metadata from streaming/JSON CLI stdout."""
+    raw = (stdout or "").strip()
+    if not raw:
+        return None, None
+
+    if agent == "qwen":
+        try:
+            events = json.loads(raw)
+        except json.JSONDecodeError:
+            events = None
+        if isinstance(events, list):
+            result_text = None
+            sid = None
+            for ev in reversed(events):
+                if isinstance(ev, dict):
+                    if sid is None and isinstance(ev.get("session_id"), str):
+                        sid = ev["session_id"]
+                    if result_text is None and ev.get("type") == "result" and isinstance(ev.get("result"), str):
+                        result_text = ev["result"]
+            if result_text is not None:
+                return result_text, ({"session_id": sid} if sid else None)
+
+    if agent == "claude":
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict):
+            res = obj.get("result")
+            if isinstance(res, str):
+                meta = {}
+                if isinstance(obj.get("session_id"), str):
+                    meta["session_id"] = obj["session_id"]
+                if "structured_output" in obj:
+                    meta["structured_output"] = obj["structured_output"]
+                return res, (meta or None)
+
+    if agent == "grok":
+        chunks: list[str] = []
+        final_text: str | None = None
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            for key in ("result", "text", "content", "delta"):
+                val = ev.get(key)
+                if isinstance(val, str) and val:
+                    if key == "result":
+                        final_text = val
+                    else:
+                        chunks.append(val)
+            msg = ev.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"]:
+                chunks.append(msg["content"])
+        if final_text is not None:
+            return final_text, None
+        if chunks:
+            return "".join(chunks), None
+
+    if agent == "codex":
+        messages: list[str] = []
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                messages.append(item["text"])
+            elif isinstance(ev.get("msg"), dict):
+                m = ev["msg"]
+                if isinstance(m.get("message"), str):
+                    messages.append(m["message"])
+                elif isinstance(m.get("last_agent_message"), str):
+                    messages.append(m["last_agent_message"])
+        if messages:
+            return messages[-1], None
+
+    return None, None
 
 
 def build_agent_card(host: str = "127.0.0.1", port: int = 4940) -> dict[str, Any]:
@@ -500,31 +624,51 @@ class MK4A2AGateway:
                     f"Wrapped command length {wrapped_len} exceeds MAX_COMMAND_LENGTH={MAX_COMMAND_LENGTH} for agent {agent!r}"
                 )
             t0 = time.monotonic()
-            res = self._invoke(str(payload.get("_task_id") or ""), argv, work_dir, deadline_s, stdin_bytes=stdin_bytes)
+            raw_exec_claimed = bool(payload.get("_execution_claimed"))
+            res = self._invoke(
+                str(payload.get("_task_id") or ""),
+                argv,
+                work_dir,
+                deadline_s,
+                stdin_bytes=stdin_bytes,
+                execution_claimed=raw_exec_claimed,
+            )
             out = res.to_a2a_dict(cwd=work_dir, elapsed_s=time.monotonic() - t0)
-            if agent == "dsh" and out.get("exitCode") == 0 and isinstance(out.get("stdout"), str):
-                from agent_mesh.handoff_adapter import extract_dsh_ndjson_result
+            if isinstance(out.get("stdout"), str):
+                if agent == "dsh" and out.get("exitCode") == 0:
+                    from agent_mesh.handoff_adapter import extract_dsh_ndjson_result
 
-                dsh_res = extract_dsh_ndjson_result(out["stdout"])
-                if dsh_res is not None:
-                    dsh_ok, dsh_parsed, dsh_err = dsh_res
-                    if not dsh_ok:
-                        out["exitCode"] = 1
-                        out["error"] = dsh_err or "invalid DSH NDJSON output"
-                        out["output"] = ""
-                        out["text"] = ""
-                        if isinstance(out.get("execution"), dict):
-                            out["execution"] = {**out["execution"], "outcome": "failed"}
-                    else:
-                        reply = dsh_parsed.get("reply_text")
-                        if isinstance(reply, str):
-                            out["output"] = reply
-                            out["text"] = reply
-                        if "envelope" in dsh_parsed:
-                            out["structured_output"] = dsh_parsed["envelope"]
-                        sid = dsh_parsed.get("sessionId") or dsh_parsed.get("session_id")
-                        if isinstance(sid, str) and sid:
-                            out["session_id"] = sid
+                    dsh_res = extract_dsh_ndjson_result(out["stdout"])
+                    if dsh_res is not None:
+                        dsh_ok, dsh_parsed, dsh_err = dsh_res
+                        if not dsh_ok:
+                            out["exitCode"] = 1
+                            out["error"] = dsh_err or "invalid DSH NDJSON output"
+                            out["output"] = ""
+                            out["text"] = ""
+                            if isinstance(out.get("execution"), dict):
+                                out["execution"] = {**out["execution"], "outcome": "failed"}
+                        else:
+                            reply = dsh_parsed.get("reply_text")
+                            if isinstance(reply, str):
+                                out["output"] = reply
+                                out["text"] = reply
+                            if "envelope" in dsh_parsed:
+                                out["structured_output"] = dsh_parsed["envelope"]
+                            sid = dsh_parsed.get("sessionId") or dsh_parsed.get("session_id")
+                            if isinstance(sid, str) and sid:
+                                out["session_id"] = sid
+                elif agent in {"grok", "qwen", "claude", "codex"}:
+                    extracted_text, extracted_meta = _extract_headless_cli_output(agent, out["stdout"])
+                    if isinstance(extracted_text, str) and extracted_text.strip():
+                        if out.get("exitCode") == 0:
+                            out["output"] = extracted_text
+                            out["text"] = extracted_text
+                        else:
+                            out["partial_streaming_output"] = extracted_text
+                    if isinstance(extracted_meta, dict):
+                        for k, v in extracted_meta.items():
+                            out.setdefault(k, v)
             if payload.get("compact_output") or payload.get("max_inline_bytes") is not None:
                 from agent_mesh.session_modes import DEFAULT_DELEGATE_INLINE_BYTES, compact_delegate_output
 
@@ -575,15 +719,42 @@ class MK4A2AGateway:
             agent=agent,
             task_id=assigned_task_id if verification is not None else payload.get("task_id"),
         )
-        agent_out = self.delegate_cli_skill(
-            {
-                "agent": agent,
-                "prompt": prompt,
-                "cwd": str(wt.path),
-                "deadline_s": payload.get("deadline_s", 300.0),
-                "_task_id": assigned_task_id,
-            }
-        )
+        exec_mode = str(payload.get("execution_mode") or "headless").strip().lower()
+        if exec_mode not in {"headless", "acp"}:
+            raise QwenTransportError(f"Unsupported execution_mode: {exec_mode!r}")
+        acp_profile_map = {
+            "codex": "codex_acp",
+            "claude": "claude_acp",
+            "grok": "grok_acp",
+            "qwen": "qwen_acp",
+            "agy": "agy_acp",
+        }
+        if exec_mode == "acp" or agent in _ACP_PROFILES or agent == "claude":
+            prof_id = agent if agent in _ACP_PROFILES else acp_profile_map.get(agent)
+            if not prof_id:
+                raise QwenTransportError(f"ACP worktree execution unsupported for agent {agent!r}")
+            acp_sub_id = f"{assigned_task_id or wt.path.name}-acp"
+            agent_out = self.execute_acp_session_skill(
+                {
+                    "profile_id": prof_id,
+                    "prompt": prompt,
+                    "read_only": False,
+                    "worktree_path": str(wt.path),
+                    "deadline_s": payload.get("deadline_s", 300.0),
+                    "_task_id": acp_sub_id,
+                }
+            )
+        else:
+            agent_out = self.delegate_cli_skill(
+                {
+                    "agent": agent,
+                    "prompt": prompt,
+                    "cwd": str(wt.path),
+                    "deadline_s": payload.get("deadline_s", 300.0),
+                    "_task_id": assigned_task_id,
+                    "_execution_claimed": bool(payload.get("_execution_claimed")),
+                }
+            )
         if assigned_task_id and self._execution_canceled(assigned_task_id):
             verify_out = {"disposition": "INCOMPLETE", "reason": "task_canceled"}
             verification_passed = False
@@ -1094,6 +1265,22 @@ class MK4A2AGateway:
                     result_data["execution"] = {**execution, "outcome": "canceled"}
             else:
                 state = "completed" if result_data.get("exitCode") == 0 else "failed"
+            try:
+                from .board_projector import project_board_event
+
+                prof = str(result_data.get("profile_id") or result_data.get("pipeline") or "acp")
+                summ = str(result_data.get("summary") or "").strip()
+                project_board_event(
+                    self.state_dir,
+                    channel="cli:verify",
+                    sender=f"acp:{prof}",
+                    role="worker",
+                    summary=f"[{prof}] {state}: {summ}" if summ else f"[{prof}] {state}",
+                    artifact_path=result_data.get("artifact_uri"),
+                    tags=["acp", prof, state],
+                )
+            except Exception:
+                pass
             return self.task_service.finish_task(
                 task_id,
                 state=state,
@@ -1104,6 +1291,219 @@ class MK4A2AGateway:
                 error_cause=None,
                 require_cleanup_proof=bool(cur.get("cancel_requested")),
             )
+
+    def execute_pipeline_run_skill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run a structured multi-CLI verification or cross-model review pipeline."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        pipeline = str(payload.get("pipeline") or "").strip().lower()
+        if pipeline not in _PIPELINE_NAMES:
+            raise ValueError(f"Unsupported pipeline {pipeline!r}; expected one of {sorted(_PIPELINE_NAMES)}")
+        task_id = str(payload.get("_task_id") or f"pipe-{secrets.token_hex(6)}")
+        work_dir = self._validate_cwd(payload.get("worktree_path") or payload.get("cwd"))
+        deadline_s = self._check_budget(float(payload.get("deadline_s", 240.0)))
+        t0 = time.monotonic()
+
+        if pipeline == "cli_verify_bundle":
+            test_path = str(payload.get("test_path") or "").strip()
+            test_filter = str(payload.get("test_filter") or "").strip()
+            run_ruff = bool(payload.get("run_ruff", True))
+            checks_run: list[dict[str, Any]] = []
+            defects: list[dict[str, Any]] = []
+            if test_path:
+                try:
+                    if not self.allow_custom_argv and self.test_runner_dispatch is not None and self.test_tree_observer is not None:
+                        req_id = f"{task_id}:tests"
+                        dispatch = partial(self.test_runner_dispatch, request_id=req_id)
+                        base_state_dir = getattr(self, "state_dir", None)
+                        lease_dir = (base_state_dir / "leases") if isinstance(base_state_dir, Path) else None
+                        with WorktreeLease(work_dir, lease_dir=lease_dir) as lease:
+                            vout = asyncio.run(
+                                verify_tests(
+                                    workspace=work_dir,
+                                    path=test_path,
+                                    test_filter=test_filter or None,
+                                    dispatch=dispatch,
+                                    observe_tree=self.test_tree_observer,
+                                    require_attestation=bool(getattr(self, "test_backend_requires_attestation", False)),
+                                    expected_request_id=req_id,
+                                    lease_held=True,
+                                    lease_id=lease.lease_id,
+                                )
+                            )
+                        passed = vout.get("disposition") == "PASS"
+                        checks_run.append({"check": "pytest", "target": test_path, "disposition": vout.get("disposition"), "passed": passed})
+                        if not passed:
+                            defects.append({
+                                "id": "PYTEST_FAIL",
+                                "severity": "HIGH",
+                                "source": "pytest",
+                                "file": test_path,
+                                "detail": _trim_utf8(json.dumps(vout, ensure_ascii=False, default=str), 600),
+                            })
+                    else:
+                        pytest_argv = [sys.executable, "-m", "pytest", "-q", test_path]
+                        if test_filter:
+                            pytest_argv.extend(["-k", test_filter])
+                        res = self.execute_argv_skill(
+                            {"argv": pytest_argv, "cwd": str(work_dir), "deadline_s": deadline_s, "_task_id": task_id},
+                            execution_claimed=True,
+                        )
+                        passed = int(res.get("exitCode", 1)) == 0
+                        checks_run.append({"check": "pytest", "target": test_path, "exitCode": res.get("exitCode"), "passed": passed})
+                        if not passed:
+                            defects.append({
+                                "id": "PYTEST_FAIL",
+                                "severity": "HIGH",
+                                "source": "pytest",
+                                "file": test_path,
+                                "detail": _trim_utf8(str(res.get("output") or res.get("stdout") or res.get("stderr") or ""), 600),
+                            })
+                except Exception as exc:
+                    checks_run.append({"check": "pytest", "target": test_path, "exitCode": 1, "passed": False})
+                    defects.append({"id": "PYTEST_ERROR", "severity": "HIGH", "source": "pytest", "file": test_path, "detail": str(exc)[:300]})
+            if run_ruff and self.allow_custom_argv:
+                ruff_targets = payload.get("ruff_paths")
+                if isinstance(ruff_targets, list) and ruff_targets:
+                    clean_ruff = [str(x).strip() for x in ruff_targets if isinstance(x, str) and x.strip()][:16]
+                else:
+                    clean_ruff = ["."]
+                ruff_argv = [sys.executable, "-m", "ruff", "check", *clean_ruff]
+                try:
+                    res = self.execute_argv_skill(
+                        {"argv": ruff_argv, "cwd": str(work_dir), "deadline_s": min(deadline_s, 90.0), "_task_id": task_id},
+                        execution_claimed=True,
+                    )
+                    passed = int(res.get("exitCode", 1)) == 0
+                    checks_run.append({"check": "ruff", "targets": clean_ruff, "exitCode": res.get("exitCode"), "passed": passed})
+                    if not passed:
+                        defects.append({
+                            "id": "RUFF_FAIL",
+                            "severity": "MEDIUM",
+                            "source": "ruff",
+                            "detail": _trim_utf8(str(res.get("output") or res.get("stdout") or res.get("stderr") or ""), 600),
+                        })
+                except Exception as exc:
+                    checks_run.append({"check": "ruff", "exitCode": 1, "passed": False})
+                    defects.append({"id": "RUFF_ERROR", "severity": "MEDIUM", "source": "ruff", "detail": str(exc)[:300]})
+            if not checks_run:
+                raise ValueError("cli_verify_bundle requires test_path or run_ruff=True")
+            all_ok = all(item["passed"] for item in checks_run)
+            summary_txt = f"cli_verify_bundle: {sum(1 for c in checks_run if c['passed'])}/{len(checks_run)} checks passed"
+            out_path = self._acp_artifact_path(task_id)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps({"checks_run": checks_run, "defects": defects}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return {
+                "status": "ok" if all_ok else "error",
+                "verdict": "pass" if all_ok else "fail",
+                "exitCode": 0 if all_ok else 1,
+                "pipeline": pipeline,
+                "checks_run": checks_run,
+                "defects": defects,
+                "summary": summary_txt,
+                "files_modified": [],
+                "action_items": [d["id"] for d in defects[:8]],
+                "artifact_uri": out_path.as_uri(),
+                "elapsed_s": round(time.monotonic() - t0, 4),
+                "execution": {"complete_tree": False, "cleanup_state": "session_open", "outcome": "completed" if all_ok else "failed"},
+            }
+
+        if pipeline == "acp_feedback_review":
+            prompt = str(payload.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("acp_feedback_review requires non-empty 'prompt'")
+            raw_profiles = payload.get("profiles") or ["qwen_acp", "codex_acp", "claude_acp", "grok_acp"]
+            if not isinstance(raw_profiles, list) or not raw_profiles:
+                raise ValueError("profiles must be a non-empty list")
+            profiles = [str(p).strip() for p in raw_profiles if str(p).strip() in _ACP_PROFILES][:4]
+            if not profiles:
+                raise ValueError("No valid ACP profiles specified")
+
+            def _run_one(prof: str) -> dict[str, Any]:
+                sub_id = f"{task_id}-{prof}"
+                try:
+                    res = self.execute_acp_session_skill({
+                        "profile_id": prof,
+                        "prompt": prompt,
+                        "read_only": True,
+                        "worktree_path": str(work_dir),
+                        "deadline_s": min(deadline_s, 180.0),
+                        "_task_id": sub_id,
+                    })
+                    return {"profile_id": prof, **res}
+                except Exception as exc:
+                    return {"profile_id": prof, "status": "error", "exitCode": 1, "summary": redact_secrets(str(exc))}
+
+            with ThreadPoolExecutor(max_workers=len(profiles), thread_name_prefix="acp-review") as pool:
+                reviews = list(pool.map(_run_one, profiles))
+
+            checks_run = [
+                {"profile_id": r["profile_id"], "status": r.get("status"), "exitCode": r.get("exitCode"), "artifact_uri": r.get("artifact_uri")}
+                for r in reviews
+            ]
+            any_ok = any(r.get("status") == "ok" for r in reviews)
+            out_path = self._acp_artifact_path(task_id)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"reviews": reviews}, ensure_ascii=False, indent=2), encoding="utf-8")
+            compact_notes = [
+                f"[{r['profile_id']}={r.get('status')}] {_trim_utf8(str(r.get('summary') or ''), 220)}"
+                for r in reviews
+            ]
+            return {
+                "status": "ok" if any_ok else "error",
+                "verdict": "pass" if all(r.get("status") == "ok" for r in reviews) else ("changes_requested" if any_ok else "fail"),
+                "exitCode": 0 if any_ok else 1,
+                "pipeline": pipeline,
+                "checks_run": checks_run,
+                "defects": [],
+                "summary": _trim_utf8(" | ".join(compact_notes), _ACP_SUMMARY_MAX_BYTES),
+                "files_modified": [],
+                "action_items": [],
+                "artifact_uri": out_path.as_uri(),
+                "elapsed_s": round(time.monotonic() - t0, 4),
+                "execution": {"complete_tree": False, "cleanup_state": "session_open", "outcome": "completed" if any_ok else "failed"},
+            }
+
+        # cross_review_repair
+        from agent_mesh.acp_pipeline_orchestrator import CrossModelPipeline
+
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("cross_review_repair requires non-empty 'prompt'")
+        implement_profile = str(payload.get("implement_profile") or "codex_acp")
+        review_profile = str(payload.get("review_profile") or "claude_acp")
+        self._resolve_acp_dispatcher()
+        assert self.acp_dispatcher is not None
+
+        def _family(prof: str) -> str:
+            low = prof.lower()
+            for fam in ("codex", "claude", "grok", "qwen", "agy"):
+                if fam in low:
+                    return fam
+            return ""
+
+        pipe = CrossModelPipeline(state_dir=Path(self.state_dir), dispatcher=self.acp_dispatcher, model_family=_family)
+        res = pipe.run(
+            task_id=task_id,
+            prompt=prompt,
+            implement_profile=implement_profile,
+            review_profile=review_profile,
+            use_fork_for_repair=bool(payload.get("use_fork_for_repair", False)),
+        )
+        ok = res.get("status") == "ok"
+        return {
+            **res,
+            "exitCode": 0 if ok else 1,
+            "pipeline": pipeline,
+            "files_modified": [],
+            "action_items": [],
+            "summary": _trim_utf8(json.dumps(res.get("verification") or {}, ensure_ascii=False), _ACP_SUMMARY_MAX_BYTES),
+            "elapsed_s": round(time.monotonic() - t0, 4),
+            "execution": {"complete_tree": False, "cleanup_state": "session_open", "outcome": "completed" if ok else "failed"},
+        }
 
     def _run_acp_session_async(
         self,
@@ -1118,7 +1518,13 @@ class MK4A2AGateway:
         record: dict[str, Any] | None = None
         run = WorkerRun(AGENT_ARGV_TEMPLATES)
         try:
-            result_data = self.execute_acp_session_skill(payload)
+            skill = str(payload.get("skill") or _ACP_SESSION_SKILL)
+            if skill == _PIPELINE_SKILL:
+                result_data = self.execute_pipeline_run_skill(payload)
+            elif skill == "isolated_worktree_task":
+                result_data = self.isolated_worktree_skill({**payload, "_execution_claimed": True})
+            else:
+                result_data = self.execute_acp_session_skill(payload)
             record = self._finish_acp_result(task_id, result_data, stop_lock)
         except Exception as exc:  # worker must always settle the task
             exec_error = exc
@@ -1178,8 +1584,8 @@ class MK4A2AGateway:
                 "id": task_id,
                 "status": {"state": "submitted"},
                 "mode": "async",
-                "skill": _ACP_SESSION_SKILL,
-                "profile_id": payload.get("profile_id"),
+                "skill": str(payload.get("skill") or _ACP_SESSION_SKILL),
+                "profile_id": payload.get("profile_id") or payload.get("agent") or payload.get("pipeline"),
             },
         }
 
@@ -1589,7 +1995,7 @@ class MK4A2AGateway:
                         return rpc_err
                 raise
             request_sha256 = hashlib.sha256(canonical.encode()).hexdigest()
-            is_acp_session = not modular_call and payload.get("skill") == _ACP_SESSION_SKILL
+            is_acp_session = not modular_call and payload.get("skill") in {_ACP_SESSION_SKILL, _PIPELINE_SKILL}
             if is_acp_session and not decision.allowed:
                 # MK4: an ACP session is a CLI hop; leaf/depth-exhausted callers
                 # cannot open one even when a contract hook is installed.
@@ -1729,7 +2135,12 @@ class MK4A2AGateway:
                 return _rpc_error(req_id, -32602, "Invalid task metadata")
             self._cancel_events.setdefault(task_id, threading.Event())
             stop_lock = self._stop_locks.setdefault(task_id, threading.Lock())
-            if is_acp_session and payload.get("mode") == "async":
+            is_async_skill = (
+                not modular_call
+                and payload.get("skill") in _ASYNC_CAPABLE_SKILLS
+                and payload.get("mode") == "async"
+            )
+            if is_async_skill:
                 return self._start_async_acp_session(req_id, task_id, payload, stop_lock, dispatch_ctx, context_level)
             run = WorkerRun(AGENT_ARGV_TEMPLATES)
             result_data: dict[str, Any] | None = None
@@ -1755,6 +2166,10 @@ class MK4A2AGateway:
                     result_data = self.delegate_cli_skill(payload)
                 elif skill == "isolated_worktree_task":
                     result_data = self.isolated_worktree_skill(payload)
+                elif skill == _PIPELINE_SKILL:
+                    if not self._book.claim_execution(task_id):
+                        raise QwenTransportError("Task was canceled or already started")
+                    result_data = self.execute_pipeline_run_skill(payload)
                 elif skill == _ACP_SESSION_SKILL:
                     if not self._book.claim_execution(task_id):
                         raise QwenTransportError("Task was canceled or already started")
@@ -1828,9 +2243,31 @@ class MK4A2AGateway:
                         envelope_valid=True,
                         error_cause=None,
                         require_cleanup_proof=(
-                            skill != _ACP_SESSION_SKILL or bool(cur.get("cancel_requested"))
+                            skill not in {_ACP_SESSION_SKILL, _PIPELINE_SKILL}
+                            and payload.get("execution_mode") != "acp"
+                            or bool(cur.get("cancel_requested"))
                         ),
                     )
+                    if not modular_call and skill in {"isolated_worktree_task", _ACP_SESSION_SKILL, _PIPELINE_SKILL}:
+                        try:
+                            from .board_projector import project_board_event
+
+                            actor = str(
+                                payload.get("profile_id") or payload.get("agent") or payload.get("pipeline") or skill
+                            )
+                            chan = "worktree:wave" if skill == "isolated_worktree_task" else "cli:verify"
+                            summ = str(result_data.get("summary") or "").strip()
+                            project_board_event(
+                                self.state_dir,
+                                channel=chan,
+                                sender=f"mesh:{actor}",
+                                role="worker",
+                                summary=f"[{actor}] {state}: {summ}" if summ else f"[{actor}] {state} (task={task_id})",
+                                artifact_path=result_data.get("artifact_uri"),
+                                tags=[skill, actor, state],
+                            )
+                        except Exception:
+                            pass
             except Exception as exc:
                 exec_error = exc
                 with stop_lock:

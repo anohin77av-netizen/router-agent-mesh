@@ -901,6 +901,45 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, pool_data)
             return
 
+        if route == "/gui/api/board":
+            try:
+                board_data = self.server.reader.read_board_feed(
+                    channel=_first("channel"),
+                    limit=_first("limit") if _first("limit") is not None else DEFAULT_PAGE_LIMIT,  # type: ignore[arg-type]
+                )
+            except PaginationError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_PAGINATION", "message": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, board_data)
+            return
+
+        if route == "/gui/api/forum":
+            try:
+                forum_data = self.server.reader.read_forum_overview(
+                    limit=_first("limit") if _first("limit") is not None else DEFAULT_PAGE_LIMIT,  # type: ignore[arg-type]
+                )
+            except PaginationError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_PAGINATION", "message": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, forum_data)
+            return
+
+        if route == "/gui/api/stage-kits":
+            try:
+                kits_data = self.server.reader.read_stage_kits(
+                    limit=_first("limit") if _first("limit") is not None else DEFAULT_PAGE_LIMIT,  # type: ignore[arg-type]
+                )
+            except PaginationError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_PAGINATION", "message": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, kits_data)
+            return
+
+        if route == "/gui/api/worktrees":
+            wt_data = self.server.reader.read_worktree_diffs()
+            self._send_json(HTTPStatus.OK, wt_data)
+            return
+
         if route == "/gui/api/drivers":
             from agent_mesh.gui_viewmodel import sanitize_for_observer
 

@@ -1397,15 +1397,16 @@ class GeminiDesktopUIAdapter:
         stable_ms: int = 1500,
         previous_text: str = "",
         stall_timeout_s: float = 45.0,
+        require_focus: bool = True,
     ) -> str:
         timeout_val = max(0.2, float(timeout_s))
         deadline = time.monotonic() + timeout_val
         if stall_timeout_s == 45.0 and timeout_val > 45.0:
-            effective_stall = max(45.0, min(timeout_val * 0.8, 100.0))
+            effective_stall = max(45.0, min(timeout_val * 0.8, 120.0))
         else:
             effective_stall = float(stall_timeout_s)
         stall_limit = max(0.05, effective_stall)
-        if not self.driver.is_window_focused(hwnd):
+        if require_focus and not self.driver.is_window_focused(hwnd):
             raise UIUserInterruptedError("USER_INPUT_INTERRUPTED: window focus lost during submit")
         last_seen = previous_text
         last_change = time.monotonic()
@@ -1563,6 +1564,88 @@ class GeminiDesktopUIAdapter:
             if isinstance(clear_verified, bool):
                 out["clear_verified"] = clear_verified
             return redact_secrets(out)
+
+    def submit_desktop_chat(
+        self,
+        *,
+        workspace_id: str,
+        prompt: str,
+        title_prefix: str = DEFAULT_CHAT_PREFIX,
+        new_chat: bool = False,
+    ) -> dict[str, Any]:
+        """Submit prompt under a short input lease and release immediately for async polling."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise UIAdapterError("prompt must be a non-empty string")
+        assert_safe_for_ui(prompt)
+        with self.acquire_input_lease(owner_tag=workspace_id):
+            hwnd = self.ensure_window_ready()
+            chat_title = (
+                self.ensure_test_chat(hwnd, title_prefix)
+                if new_chat
+                else self.driver.read_chat_title(hwnd)
+            )
+            prev_reply = self.driver.read_latest_reply(hwnd)
+            clear_verified = self.submit_prompt_text(hwnd, prompt)
+        return {
+            "hwnd": hwnd,
+            "chat_title": chat_title,
+            "prev_reply": prev_reply,
+            "clear_verified": clear_verified,
+        }
+
+    def await_desktop_chat_reply(
+        self,
+        *,
+        workspace_id: str,
+        hwnd: int,
+        chat_title: str,
+        prev_reply: str,
+        prompt: str,
+        reply_timeout_s: float = 180.0,
+        stable_ms: int = 2500,
+        clear_verified: bool | None = None,
+    ) -> dict[str, Any]:
+        """Poll for reply completion without holding the UI input lease."""
+        stall_s = max(45.0, min(float(reply_timeout_s) * 0.85, 180.0))
+        reply = self.poll_reply(
+            hwnd,
+            timeout_s=reply_timeout_s,
+            stable_ms=stable_ms,
+            previous_text=prev_reply,
+            stall_timeout_s=stall_s,
+            require_focus=False,
+        )
+        retried_on_refusal = False
+        if _is_gemini_refusal_reply(reply):
+            retry_prompt = prompt + " "
+            with self.acquire_input_lease(owner_tag=workspace_id):
+                if not self.driver.focus_window(hwnd):
+                    raise UIUserInterruptedError("USER_INPUT_INTERRUPTED: unable to focus Gemini window on retry")
+                edit_fn = getattr(self.driver, "edit_and_resubmit_prompt", None)
+                if callable(edit_fn):
+                    edit_fn(hwnd, retry_prompt)
+                else:
+                    self.submit_prompt_text(hwnd, retry_prompt)
+            reply = self.poll_reply(
+                hwnd,
+                timeout_s=reply_timeout_s,
+                stable_ms=stable_ms,
+                previous_text=reply,
+                stall_timeout_s=stall_s,
+                require_focus=False,
+            )
+            retried_on_refusal = True
+        out: dict[str, Any] = {
+            "ok": True,
+            "hwnd": hwnd,
+            "chat_title": chat_title,
+            "reply": reply,
+        }
+        if retried_on_refusal:
+            out["retried_on_refusal"] = True
+        if isinstance(clear_verified, bool):
+            out["clear_verified"] = clear_verified
+        return redact_secrets(out)
 
     def read_desktop_chat(
         self,

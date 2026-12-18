@@ -453,6 +453,138 @@ class QwenDesktopCdpAdapter:
         finally:
             self._busy_lock.release()
 
+    def submit_desktop_chat(
+        self,
+        *,
+        workspace_id: str,
+        prompt: str,
+        new_chat: bool = False,
+        model: str = DEFAULT_QWEN_MODEL,
+    ) -> dict[str, Any]:
+        """Submit prompt to Qwen CDP and release the short busy lock immediately."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise UIAdapterError("prompt must be a non-empty string")
+        assert_safe_for_ui(prompt)
+        if not self._busy_lock.acquire(blocking=False):
+            raise UILeaseBusyError("Qwen CDP chat roundtrip is already in progress")
+        try:
+            targets = discover_cdp_targets(self.endpoint, timeout_s=3.0)
+            selected = select_qwen_cdp_target(targets)
+            if selected is None or not selected.ws_url:
+                raise CdpUnavailableError(
+                    f"CDP_UNAVAILABLE: No Qwen <webview> target found at {self.endpoint}"
+                )
+            with ws_connect(
+                selected.ws_url,
+                open_timeout=10.0,
+                close_timeout=2.0,
+                proxy=None,
+                max_size=None,
+            ) as ws:
+                call_id = 1
+                if new_chat:
+                    _cdp_eval_on_ws(ws, call_id, _QWEN_NEW_CHAT_JS, timeout_s=10.0)
+                    call_id += 1
+                    call_id = _poll_assistant_count_zero(
+                        ws, call_id, timeout_s=_NEW_CHAT_READY_TIMEOUT_S, poll_s=_NEW_CHAT_POLL_S
+                    )
+                before = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
+                call_id += 1
+                prev_count = int(before.get("assistantCount") or 0)
+                prev_reply = str(before.get("reply") or "")
+                submit_res = _cdp_eval_on_ws(
+                    ws, call_id, _build_qwen_submit_js(prompt, model=model), timeout_s=10.0
+                ) or {}
+                if not submit_res.get("ok"):
+                    raise CdpProtocolError(str(submit_res.get("error") or "Failed to submit prompt to Qwen DOM"))
+                used_model = str(submit_res.get("selectedModel") or model or "").strip()
+            return {
+                "ws_url": selected.ws_url,
+                "url": selected.url,
+                "title": selected.title,
+                "prev_count": prev_count,
+                "prev_reply": prev_reply,
+                "used_model": used_model,
+            }
+        finally:
+            self._busy_lock.release()
+
+    def await_desktop_chat_reply(
+        self,
+        *,
+        ws_url: str,
+        url: str,
+        title: str,
+        prev_count: int,
+        prev_reply: str,
+        used_model: str = "",
+        reply_timeout_s: float = 180.0,
+        stable_ms: int = 1800,
+    ) -> dict[str, Any]:
+        """Poll an already-submitted Qwen CDP turn until stabilized without holding _busy_lock."""
+        with ws_connect(
+            ws_url, open_timeout=10.0, close_timeout=2.0, proxy=None, max_size=None
+        ) as ws:
+            call_id = 1
+            deadline = time.monotonic() + float(reply_timeout_s)
+            stable_s = max(0.05, float(stable_ms) / 1000.0)
+            last_seen = ""
+            last_change = time.monotonic()
+            while time.monotonic() < deadline:
+                state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
+                call_id += 1
+                now = time.monotonic()
+                cur_count = int(state.get("assistantCount") or 0)
+                cur_reply = str(state.get("reply") or "").strip()
+                has_new_turn = cur_count > prev_count or (cur_reply and cur_reply != prev_reply)
+                still_generating = bool(state.get("generating")) or (
+                    has_new_turn and not state.get("hasPhaseAnswer") and not cur_reply
+                )
+                streaming_incomplete = bool(state.get("streamingIncomplete")) and not bool(state.get("hasFooterCopy"))
+                required_stable_s = (
+                    max(stable_s, 5.0 if state.get("hasPhaseAnswer") and not still_generating else 10.0)
+                    if streaming_incomplete
+                    else stable_s
+                )
+                if has_new_turn and cur_reply and cur_reply != last_seen:
+                    last_seen = cur_reply
+                    last_change = now
+                elif still_generating:
+                    last_change = now
+                elif (
+                    last_seen
+                    and last_seen != prev_reply
+                    and not still_generating
+                    and (now - last_change) >= required_stable_s
+                ):
+                    out: dict[str, Any] = {
+                        "ok": True,
+                        "app": "qwen",
+                        "url": str(state.get("url") or url),
+                        "title": str(state.get("title") or title),
+                        "reply": last_seen,
+                    }
+                    if used_model:
+                        out["model"] = used_model
+                    return redact_secrets(out)
+                time.sleep(min(0.2, stable_s / 3.0))
+
+            state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
+            cur_reply = str(state.get("reply") or "").strip()
+            if cur_reply and cur_reply != prev_reply and not state.get("generating"):
+                out = {
+                    "ok": True,
+                    "app": "qwen",
+                    "url": str(state.get("url") or url),
+                    "title": str(state.get("title") or title),
+                    "reply": cur_reply,
+                    "recovered_on_deadline": True,
+                }
+                if used_model:
+                    out["model"] = used_model
+                return redact_secrets(out)
+            raise UITimeoutError("UI_REPLY_TIMEOUT: Qwen reply did not stabilize before timeout")
+
     def read_desktop_chat(self, *, workspace_id: str) -> dict[str, Any]:
         """Read the open Qwen chat via CDP without sending a prompt or starting a chat."""
         if not self._busy_lock.acquire(blocking=False):

@@ -339,7 +339,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Restrict exposed/callable tools to shared board and inbox tools only.",
     )
-    parser.add_argument("--mcp-view", choices=("agent", "minimal", "structured", "full"), default="full")
+    parser.add_argument(
+        "--mcp-view",
+        choices=("agent", "minimal", "orchestrator", "structured", "full"),
+        default="full",
+    )
     parser.add_argument("--pin", action="append", default=[], help="Keep a canonical capability in tools/list")
     parser.add_argument(
         "--hide-operator-only",

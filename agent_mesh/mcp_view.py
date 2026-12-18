@@ -6,7 +6,28 @@ import json
 from typing import Any
 
 _DISCOVERY = {"mesh_catalog_index", "mesh_capability_schema", "mesh_invoke"}
-VALID_VIEWS = frozenset({"agent", "minimal", "structured", "full"})
+_ORCHESTRATOR_CORE_TOOLS = frozenset({
+    "mesh_catalog_index",
+    "mesh_capability_schema",
+    "mesh_invoke",
+    "mesh_batch_invoke",
+    "acp_dispatch",
+    "mesh_pipeline_run",
+    "isolated_worktree_task",
+    "get_task",
+    "cancel_task",
+    "tasks_wait_any",
+    "board_summary",
+    "board_post",
+    "board_read",
+    "board_claim_task",
+    "inbox_send",
+    "inbox_lease",
+    "inbox_ack",
+    "forum_read",
+    "forum_write",
+})
+VALID_VIEWS = frozenset({"agent", "minimal", "orchestrator", "structured", "full"})
 
 
 def selected_tools(
@@ -14,12 +35,16 @@ def selected_tools(
     pins: set[str],
     *,
     hide_operator_only: bool = False,
+    preserve_tools: frozenset[str] | set[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     if not _DISCOVERY.issubset(tools):
         return list(tools.values())
     hidden_exposures = {"eager", "operator_only"} if hide_operator_only else {"eager"}
     result = []
     for name, tool in tools.items():
+        if name in preserve_tools:
+            result.append(tool)
+            continue
         cid = tool.get("canonical_id")
         if (
             name not in _DISCOVERY
@@ -102,7 +127,8 @@ def bridge_response(
         listed = selected_tools(
             {t["name"]: t for t in tools},
             pins,
-            hide_operator_only=(hide_operator_only or view == "minimal"),
+            hide_operator_only=(hide_operator_only or view in {"minimal", "orchestrator"}),
+            preserve_tools=_ORCHESTRATOR_CORE_TOOLS if view == "orchestrator" else frozenset(),
         )
         updated = {**result, "tools": listed}
         if "count" in updated:
@@ -116,6 +142,6 @@ def bridge_response(
     if content != [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]:
         return response
     updated = {**result, **success(payload, view, task=True)}
-    if view in {"agent", "minimal"}:
+    if view in {"agent", "minimal", "orchestrator"}:
         updated.pop("structuredContent", None)
     return {**response, "result": updated}

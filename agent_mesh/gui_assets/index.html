@@ -205,6 +205,32 @@
           </div>
         </section>
 
+        <!-- Live Team Board (Auto-projected Desktop / CLI / User Directives) -->
+        <section id="live-board-panel" class="drivers-section">
+          <div class="drivers-header">
+            <h2 class="section-heading">Живая Доска волны (Desktop / CLI / Директивы)</h2>
+            <span id="live-board-status" class="text-muted mono-val">ожидание...</span>
+          </div>
+          <div id="live-board-columns" class="board-kanban-grid">
+            <div class="board-col">
+              <h3 class="board-col-title">Desktop (70% кода)</h3>
+              <div id="board-col-desktop" class="board-col-cards"></div>
+            </div>
+            <div class="board-col">
+              <h3 class="board-col-title">CLI Тесты и Ревью</h3>
+              <div id="board-col-cli" class="board-col-cards"></div>
+            </div>
+            <div class="board-col">
+              <h3 class="board-col-title">Worktrees &amp; Волны</h3>
+              <div id="board-col-wave" class="board-col-cards"></div>
+            </div>
+            <div class="board-col">
+              <h3 class="board-col-title">Директивы пользователя</h3>
+              <div id="board-col-user" class="board-col-cards"></div>
+            </div>
+          </div>
+        </section>
+
         <!-- Drivers Status & Operator Actions Section -->
         <section id="drivers-panel" class="drivers-section">
           <div class="drivers-header">
@@ -315,6 +341,10 @@
   <label>Однократное решение <select id="operator-option"></select></label>
   <button class="btn" id="operator-permissions-refresh" type="button">Обновить разрешения</button>
   <button class="btn" id="operator-resolve" type="button">Подготовить решение</button>
+  <hr>
+  <label>Канал Доски <input id="operator-board-channel" type="text" value="user:directives" maxlength="128"></label>
+  <label>Директива / комментарий команде <textarea id="operator-board-summary" maxlength="2048" placeholder="Уточнить цель, приоритет или правку для оркестратора и Desktop/CLI..."></textarea></label>
+  <button class="btn btn-primary" id="operator-board-post" type="button">Подготовить запись на Доску</button>
   <pre id="operator-preview">Нет подготовленной команды</pre>
   <button class="btn btn-primary" id="operator-confirm" type="button" disabled>Подтвердить показанную команду</button>
   <p id="operator-result" role="status"></p>

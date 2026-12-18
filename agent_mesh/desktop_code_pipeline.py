@@ -396,3 +396,52 @@ def stage_desktop_authored_module(
     payload = code if code.endswith("\n") else code + "\n"
     _atomic_write_text(resolved_target, payload)
     return resolved_target
+
+
+def stage_desktop_authored_bundle(
+    reply_text: str,
+    target_rel_path: str,
+    staging_root: Path,
+    *,
+    language: str | None = "python",
+    block_index: int = 0,
+    allowed_targets: tuple[str, ...] | list[str] | None = None,
+) -> list[Path]:
+    """Stage single or multi-file (JSON `{\"files\": {...}}`) Desktop replies with MK1/MK7 validation."""
+    if isinstance(reply_text, str):
+        normalized = reply_text.replace("\r\n", "\n").replace("\r", "\n")
+        idx = normalized.find('{"files"')
+        if idx == -1:
+            idx = normalized.find("{")
+        if idx != -1:
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(normalized[idx:])
+            except json.JSONDecodeError:
+                obj = None
+            if isinstance(obj, dict) and isinstance(obj.get("files"), dict) and obj["files"]:
+                allowed_set = set(allowed_targets) if allowed_targets is not None else None
+                staged: list[Path] = []
+                root = Path(staging_root)
+                for rel_raw, code in obj["files"].items():
+                    if not isinstance(rel_raw, str) or not isinstance(code, str) or not code.strip():
+                        raise DesktopCodePipelineError("Multi-file bundle entries must have non-empty paths and strings")
+                    clean_rel = rel_raw.strip().replace("\\", "/")
+                    if allowed_set is not None and clean_rel not in allowed_set:
+                        raise PathContainmentError(f"File {clean_rel!r} is outside allowed_targets")
+                    resolved_target = _validate_target_path(clean_rel, root)
+                    _scan_mk7_code_secrets(code)
+                    if _is_router_path(resolved_target):
+                        _scan_mk1_com_imports(code, language=language)
+                    payload = code if code.endswith("\n") else code + "\n"
+                    _atomic_write_text(resolved_target, payload)
+                    staged.append(resolved_target)
+                return staged
+    return [
+        stage_desktop_authored_module(
+            reply_text,
+            target_rel_path,
+            staging_root,
+            language=language,
+            block_index=block_index,
+        )
+    ]

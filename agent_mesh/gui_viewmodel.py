@@ -1878,3 +1878,212 @@ class MeshGuiObserverReader:
 
     def read_pool_observation(self) -> dict[str, Any]:
         return PoolObservationReader.read_latest_pool(self.state_dir)
+
+    def read_board_feed(
+        self,
+        *,
+        channel: str | None = None,
+        limit: int = DEFAULT_PAGE_LIMIT,
+    ) -> dict[str, Any]:
+        """Read-only projection of board_messages and task_claims from message_board.sqlite3."""
+        limit_val, _ = self.validate_pagination(limit, 0)
+        db_path = self.state_dir / "message_board.sqlite3"
+        now_wall = time.time()
+        if not db_path.is_file():
+            return {
+                "supported": False,
+                "availability": "unavailable",
+                "reason": "База message_board.sqlite3 отсутствует на диске",
+                "channels": {},
+                "claims": [],
+                "items": [],
+                "observed_at": now_wall,
+            }
+        try:
+            with closing(_open_readonly_sqlite(db_path)) as conn:
+                tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "board_messages" not in tables:
+                    return {
+                        "supported": False,
+                        "availability": "empty",
+                        "reason": "Таблица board_messages ещё не создана",
+                        "channels": {},
+                        "claims": [],
+                        "items": [],
+                        "observed_at": now_wall,
+                    }
+                channels = {
+                    str(ch): int(cnt)
+                    for ch, cnt in conn.execute(
+                        "SELECT channel, COUNT(*) FROM board_messages WHERE expires_at > ? GROUP BY channel ORDER BY channel",
+                        (now_wall,),
+                    ).fetchall()
+                }
+                sql = (
+                    "SELECT seq, msg_id, channel, sender, role, summary, artifact_path, tags_json, created_at "
+                    "FROM board_messages WHERE expires_at > ?"
+                )
+                params: list[Any] = [now_wall]
+                if channel:
+                    sql += " AND channel = ?"
+                    params.append(channel)
+                sql += " ORDER BY seq DESC LIMIT ?"
+                params.append(limit_val)
+                items = []
+                for seq, mid, ch, sender, role, summ, art, raw_tags, cr_at in conn.execute(sql, params).fetchall():
+                    tags_list: list[str] = []
+                    if isinstance(raw_tags, str) and raw_tags.strip():
+                        try:
+                            parsed = json.loads(raw_tags)
+                            if isinstance(parsed, list):
+                                tags_list = [str(x) for x in parsed][:12]
+                        except Exception:
+                            tags_list = []
+                    items.append({
+                        "seq": int(seq),
+                        "msg_id": str(mid),
+                        "channel": str(ch),
+                        "sender": _scrub_string(str(sender), extra_secrets=self._extra_secrets),
+                        "role": str(role),
+                        "summary": _scrub_string(str(summ or ""), extra_secrets=self._extra_secrets),
+                        "artifact_path": _scrub_string(str(art or ""), extra_secrets=self._extra_secrets) or None,
+                        "tags": tags_list,
+                        "created_at": float(cr_at) if isinstance(cr_at, (int, float)) else None,
+                    })
+                claims = []
+                if "task_claims" in tables:
+                    for tid, oid, luntil, ftok in conn.execute(
+                        "SELECT task_id, owner_id, lease_until, fencing_token FROM task_claims "
+                        "WHERE lease_until > ? ORDER BY lease_until DESC LIMIT ?",
+                        (now_wall, limit_val),
+                    ).fetchall():
+                        claims.append({
+                            "task_id": _scrub_string(str(tid), extra_secrets=self._extra_secrets),
+                            "owner": _scrub_string(str(oid), extra_secrets=self._extra_secrets),
+                            "lease_until": float(luntil),
+                            "fencing_token": int(ftok),
+                        })
+                return {
+                    "supported": True,
+                    "availability": "available" if (items or claims) else "empty",
+                    "channels": channels,
+                    "claims": claims,
+                    "items": items,
+                    "observed_at": now_wall,
+                }
+        except sqlite3.Error as exc:
+            return {
+                "supported": False,
+                "availability": "error",
+                "reason": f"Ошибка чтения board_messages: {exc}",
+                "channels": {},
+                "claims": [],
+                "items": [],
+                "observed_at": now_wall,
+            }
+
+    def read_forum_overview(self, *, limit: int = DEFAULT_PAGE_LIMIT) -> dict[str, Any]:
+        """Read-only overview of forum topics, latest posts, and assigned forum tasks."""
+        limit_val, _ = self.validate_pagination(limit, 0)
+        db_path = self.state_dir / "message_board.sqlite3"
+        now_wall = time.time()
+        if not db_path.is_file():
+            return {"supported": False, "availability": "unavailable", "topics": [], "posts": [], "tasks": [], "observed_at": now_wall}
+        try:
+            with closing(_open_readonly_sqlite(db_path)) as conn:
+                tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if not {"forum_topics", "forum_posts"}.issubset(tables):
+                    return {"supported": True, "availability": "empty", "topics": [], "posts": [], "tasks": [], "observed_at": now_wall}
+                topics = [
+                    {"project": str(p), "topic": str(t), "title": _scrub_string(str(ttl or ""), extra_secrets=self._extra_secrets), "state": str(st)}
+                    for p, t, ttl, st in conn.execute("SELECT project, topic, title, state FROM forum_topics ORDER BY rowid DESC LIMIT ?", (limit_val,)).fetchall()
+                ]
+                posts = [
+                    {
+                        "seq": int(seq),
+                        "project": str(p),
+                        "topic": str(t),
+                        "author": _scrub_string(str(auth), extra_secrets=self._extra_secrets),
+                        "kind": str(kind),
+                        "text": _scrub_string(str(txt or ""), extra_secrets=self._extra_secrets),
+                        "created_at": float(cr) if isinstance(cr, (int, float)) else None,
+                    }
+                    for seq, p, t, auth, kind, txt, cr in conn.execute(
+                        "SELECT seq, project, topic, author, kind, text, created FROM forum_posts ORDER BY seq DESC LIMIT ?",
+                        (limit_val,),
+                    ).fetchall()
+                ]
+                ftasks = []
+                if "forum_tasks" in tables:
+                    for p, t, tid, res, assg, st in conn.execute(
+                        "SELECT project, topic, task, resource, assignee, state FROM forum_tasks ORDER BY latest DESC LIMIT ?",
+                        (limit_val,),
+                    ).fetchall():
+                        ftasks.append({
+                            "project": str(p), "topic": str(t), "task": str(tid),
+                            "resource": _scrub_string(str(res or ""), extra_secrets=self._extra_secrets),
+                            "assignee": _scrub_string(str(assg or ""), extra_secrets=self._extra_secrets),
+                            "state": str(st),
+                        })
+                avail = "available" if (topics or posts or ftasks) else "empty"
+                return {"supported": True, "availability": avail, "topics": topics, "posts": posts, "tasks": ftasks, "observed_at": now_wall}
+        except sqlite3.Error as exc:
+            return {"supported": False, "availability": "error", "reason": str(exc), "topics": [], "posts": [], "tasks": [], "observed_at": now_wall}
+
+    def read_stage_kits(self, *, limit: int = DEFAULT_PAGE_LIMIT) -> dict[str, Any]:
+        """Read-only snapshot of stage_kits.sqlite3 assignments and recent events."""
+        limit_val, _ = self.validate_pagination(limit, 0)
+        db_path = self.state_dir / "stage_kits.sqlite3"
+        now_wall = time.time()
+        if not db_path.is_file():
+            return {"supported": False, "availability": "unavailable", "assignments": [], "events": [], "observed_at": now_wall}
+        try:
+            with closing(_open_readonly_sqlite(db_path)) as conn:
+                tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "stage_assignments" not in tables:
+                    return {"supported": True, "availability": "empty", "assignments": [], "events": [], "observed_at": now_wall}
+                assigns = [
+                    {
+                        "agent_id": str(a), "task_id": str(tid), "kit": str(kit),
+                        "rev": int(rev), "assigned_by": _scrub_string(str(by), extra_secrets=self._extra_secrets),
+                        "updated_at": float(upd), "expires_at": float(exp),
+                    }
+                    for a, tid, kit, rev, by, upd, exp in conn.execute(
+                        "SELECT agent_id, task_id, kit, rev, assigned_by, updated_at, expires_at FROM stage_assignments ORDER BY updated_at DESC LIMIT ?",
+                        (limit_val,),
+                    ).fetchall()
+                ]
+                events = []
+                if "stage_events" in tables:
+                    for eid, a, tid, kit, rev, act, cr in conn.execute(
+                        "SELECT event_id, agent_id, task_id, kit, rev, actor, created_at FROM stage_events ORDER BY event_id DESC LIMIT ?",
+                        (limit_val,),
+                    ).fetchall():
+                        events.append({"event_id": int(eid), "agent_id": str(a), "task_id": str(tid), "kit": str(kit), "rev": int(rev), "actor": str(act), "created_at": float(cr)})
+                return {"supported": True, "availability": "available" if (assigns or events) else "empty", "assignments": assigns, "events": events, "observed_at": now_wall}
+        except sqlite3.Error as exc:
+            return {"supported": False, "availability": "error", "reason": str(exc), "assignments": [], "events": [], "observed_at": now_wall}
+
+    def read_worktree_diffs(self) -> dict[str, Any]:
+        """Bounded read-only diff summary across active .worktrees/* folders in workspace."""
+        import subprocess
+
+        now_wall = time.time()
+        wt_root = self.workspace / ".worktrees"
+        if not wt_root.is_dir():
+            return {"supported": True, "availability": "empty", "worktrees": [], "observed_at": now_wall}
+        items: list[dict[str, Any]] = []
+        for entry in sorted(wt_root.iterdir()):
+            if not entry.is_dir() or len(items) >= 24:
+                continue
+            status_txt = ""
+            diff_stat = ""
+            try:
+                st = subprocess.run(["git", "-C", str(entry), "status", "--short"], capture_output=True, text=True, timeout=3, check=False)
+                df = subprocess.run(["git", "-C", str(entry), "diff", "--stat"], capture_output=True, text=True, timeout=3, check=False)
+                status_txt = _scrub_string((st.stdout or "").strip()[:1024], extra_secrets=self._extra_secrets)
+                diff_stat = _scrub_string((df.stdout or "").strip()[:1024], extra_secrets=self._extra_secrets)
+            except Exception:
+                pass
+            items.append({"name": entry.name, "status": status_txt, "diff_stat": diff_stat})
+        return {"supported": True, "availability": "available" if items else "empty", "worktrees": items, "observed_at": now_wall}
