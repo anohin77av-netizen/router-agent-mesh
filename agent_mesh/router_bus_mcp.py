@@ -13,6 +13,7 @@ from .board_delta import BoardRevisions
 from .bus_config import PrincipalIdentity, ScopedTokenRegistry
 from .codex_message_board_mcp import CodexMessageBoard
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION, negotiate_mcp_protocol_version
+from . import mcp_view
 from .mcp_stdio_base import extract_bearer as _extract_bearer
 from .runtime_config import is_leaf_context, RuntimeConfig, add_runtime_arguments, config_from_namespace
 
@@ -413,6 +414,15 @@ class RouterBusMcpServer:
         modular_mcp_tools: bool | None = None,
         contract_hook: Any = None,
     ) -> None:
+        self._view = os.getenv("MESH_MCP_VIEW", "full").strip().lower()
+        if self._view not in mcp_view.VALID_VIEWS:
+            raise ValueError("MESH_MCP_VIEW must be agent, minimal, structured or full")
+        self._hide_operator_only = os.getenv("MESH_MCP_HIDE_OPERATOR_ONLY", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        self._pins = {x.strip() for x in os.getenv("MESH_MCP_PIN", "").split(",") if x.strip()}
         self._revisions = BoardRevisions()
         self.config = config
         if config is not None and gateway_url == "http://127.0.0.1:4940" and getattr(config, "gateway_url", None):
@@ -1170,9 +1180,18 @@ class RouterBusMcpServer:
                     module = "board" if name in _BOARD_INBOX_TOOLS else "tasks"
                     if modules is None or (isinstance(modules, (list, tuple, set, frozenset)) and module in modules):
                         tools[name] = tool
-            updated = {**result, "tools": list(tools.values())}
+            listed = (
+                list(tools.values())
+                if self._view == "full"
+                else mcp_view.selected_tools(
+                    tools,
+                    self._pins,
+                    hide_operator_only=(self._view == "minimal" or self._hide_operator_only),
+                )
+            )
+            updated = {**result, "tools": listed}
             if "count" in updated:
-                updated["count"] = len(tools)
+                updated["count"] = len(listed)
             return {**resp, "result": updated}
         if method == "tools/call":
             try:
@@ -1203,11 +1222,7 @@ class RouterBusMcpServer:
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": {
-                            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                            "structuredContent": payload,
-                            "isError": False,
-                        },
+                        "result": mcp_view.success(payload, self._view),
                     }
                 if "gateway_response" in out:
                     gateway = out["gateway_response"]
@@ -1220,11 +1235,7 @@ class RouterBusMcpServer:
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": {
-                            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                            "structuredContent": payload,
-                            "isError": False,
-                        },
+                        "result": mcp_view.success(payload, self._view),
                     }
 
                 if not isinstance(gateway, dict):
@@ -1287,11 +1298,7 @@ class RouterBusMcpServer:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                        "structuredContent": payload,
-                        "isError": False,
-                    },
+                    "result": mcp_view.success(payload, self._view, task=True),
                 }
             except Exception as exc:
                 return {

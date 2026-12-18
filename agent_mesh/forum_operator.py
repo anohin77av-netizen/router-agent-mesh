@@ -105,6 +105,8 @@ class Operator:
         transport=None,
         prompt_style=None,
         session_policy="auto_refresh",
+        routing=None,
+        dispatcher=None,
     ):
         if session_policy not in ("auto_refresh", "strict"):
             raise ValueError("invalid session_policy")
@@ -113,6 +115,12 @@ class Operator:
             raise ValueError("invalid project or agents")
         self.prompt_style = _normalize_prompt_style(prompt_style)
         self.profiles = profiles
+        self.routing = None
+        if routing is not None:
+            from .adaptive_execution import Routing
+            policy = Routing(profiles, **routing)
+            if policy.mode != "off":
+                self.routing = policy
         self.project = project
         self.path = Path(path).resolve()
         self.board = CodexMessageBoard(db_path=self.path / "message_board.sqlite3")
@@ -130,6 +138,9 @@ class Operator:
             db.executescript(DB)
             db.execute("BEGIN IMMEDIATE")
             migrate_runs(db)
+            if self.routing:
+                from .adaptive_execution import SCHEMA
+                db.executescript(forum.SCHEMA + SCHEMA)
         if project not in self.read()["projects"]:
             self.write("create", members=list(profiles), key="create-" + project)
 
@@ -152,7 +163,8 @@ class Operator:
             if row and row[0] in self.profiles:
                 kw["mentions"] = [row[0]]
         return forum.call(
-            self.board, self.roles["moderator"], dict(project=self.project, action=action, **kw), True
+            self.board, self.roles["moderator"], dict(project=self.project, action=action, **kw), True,
+            choose_worker=self.routing.choose if self.routing else None,
         )
 
     def open(self, topic, title, cap, skills, blind=False, budget=None):

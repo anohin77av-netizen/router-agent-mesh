@@ -1149,6 +1149,18 @@ class GatewayContractHook:
             raise ContractHookRejection(-32002, "STAGE_KIT_DISABLED", "Stage policy is disabled")
         return self.stage_kit_policy
 
+    def stage_slot(self, *, principal_role, hop_depth, agent_id):
+        self._require_stage_operator(principal_role, hop_depth)
+        policy = self._stage_policy()
+        return dict(rev=policy.board.revision(agent_id), epoch=self.stage_authority_epoch(),
+                    current=self.get_stage_kit(agent_id=agent_id, principal_role=principal_role, hop_depth=hop_depth))
+
+    def request_stage_capability(self, *, agent_id, principal_role, hop_depth, **params):
+        try:
+            return self._stage_policy().request_capability(agent_id, actor=agent_id, **params)
+        except StageKitTransitionError as exc:
+            raise ContractHookRejection(-32002, exc.code, exc.message) from exc
+
     def assign_stage_kit(
         self, *, principal_role: str, hop_depth: int = 0, agent_id: str, task_id: str,
         kit: str, session_id: str = "", authority_epoch: int = 1, ttl_s: float | None = None,

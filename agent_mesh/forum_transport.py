@@ -1,6 +1,7 @@
 """Bounded top-level Mesh transports. Do not call from a delegated client."""
 
 import sys
+import threading
 import hashlib
 import json
 import os
@@ -24,6 +25,16 @@ def uses_acp(name):
     return name in ACP or (
         name == "dsh" and os.environ.get("MESH_FORUM_DSH_ACP", "").strip().lower() in {"1", "true", "yes"}
     )
+
+
+class TaskStillRunningError(RuntimeError):
+    pass
+
+
+class TaskTerminalFailureError(RuntimeError):
+    def __init__(self, state, detail=""):
+        self.task_state = state
+        super().__init__(with_reason("task " + state, detail))
 
 
 class TaskNotFoundError(RuntimeError):
@@ -370,9 +381,24 @@ if(!$placeholder){exit 2}"""
             raise PreSendError("desktop unavailable or busy")
         return state
 
+    @property
+    def _turn(self):
+        if "_turn_data" not in self.__dict__:
+            self.__dict__.setdefault("_turn_data", threading.local())
+        return self._turn_data
+
+    def set_lease(self, params):
+        """Limits for the next ACP run only. Cleared at the start of every run."""
+        self._turn.lease = params
+
+    def take_activity(self):
+        activity, self._turn.activity = getattr(self._turn, "activity", None), None
+        return activity
+
     def run(self, name, task, prompt, session=None):
         if name not in PROFILES or is_leaf_context():
             raise PermissionError("top-level operator only")
+        lease, self._turn.lease, self._turn.activity = getattr(self._turn, "lease", None), None, None
         self.save(task + "-request", {"agent": name, "prompt": prompt, "resume": bool(session)})
         if name in DESKTOP:
             try:
@@ -413,13 +439,19 @@ if(!$placeholder){exit 2}"""
                 data["model_id"] = model_override
             if session:
                 data.update(operation="resume", session_id=session)
+        if lease:
+            data.update(deadline_s=lease["deadline_s"], watchdog=lease["watchdog"])
         r = self.rpc("tasks/send", dict(id=task, data=data), task, 145)
-        deadline = time.monotonic() + 150
+        if r.get("id", task) != task:
+            raise RuntimeError("unexpected task")
+        if isinstance(r.get("activity"), dict):
+            self._turn.activity = r["activity"]
+        deadline = time.monotonic() + (lease["deadline_s"] + 30 if lease else 150)
         while r.get("status", {}).get("state") not in {
             "completed",
             "failed",
             "canceled",
-            "cancel_unconfirmed",
+            "cancel_unconfirmed", "cancelled",
             "rejected",
             "expired",
         }:
@@ -427,6 +459,10 @@ if(!$placeholder){exit 2}"""
                 raise TimeoutError("task unresolved")
             time.sleep(2)
             r = self.rpc("tasks/get", dict(id=task), task)
+            if r.get("id", task) != task:
+                raise RuntimeError("unexpected task")
+            if isinstance(r.get("activity"), dict):
+                self._turn.activity = r["activity"]
         return self._acp_result(name, task, r, session)
 
     def recover_acp(self, name, task):
@@ -442,7 +478,12 @@ if(!$placeholder){exit 2}"""
         if r["status"]["state"] != "completed":
             if session and expired([r["status"], r.get("error_cause"), r.get("error")]):
                 raise SessionExpiredError("session expired")
-            raise RuntimeError(with_reason("task " + r["status"]["state"], failure_reason(r)))
+            state = r["status"]["state"]
+            if state in {"submitted", "working", "running", "input-required"}:
+                raise TaskStillRunningError(state)
+            if state in {"failed", "canceled", "cancelled", "rejected", "expired"}:
+                raise TaskTerminalFailureError(state, failure_reason({"message": r.get("error_cause")}, r))
+            raise RuntimeError("unconfirmed task state")
         item = r["artifacts"][0]["parts"][0]["data"]
         if item.get("exitCode", 0) != 0 or item.get("status") in (
             "error",

@@ -524,6 +524,15 @@ class AgentCircuitState:
     consecutive_failures: int = 0
     opened_until_monotonic: float = 0.0
 
+    def observe(self, success: bool, stamp: float, threshold: int, cooldown: float) -> None:
+        if success:
+            self.consecutive_failures = 0
+            self.opened_until_monotonic = 0.0
+        else:
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= threshold:
+                self.opened_until_monotonic = stamp + cooldown
+
     def is_open(self) -> bool:
         return time.monotonic() < self.opened_until_monotonic
 
@@ -586,13 +595,7 @@ class DeterministicDispatcher:
     def _record_agent_result(self, agent: str, success: bool) -> None:
         with self._lock:
             st = self._circuits.setdefault(agent, AgentCircuitState())
-            if success:
-                st.consecutive_failures = 0
-                st.opened_until_monotonic = 0.0
-            else:
-                st.consecutive_failures += 1
-                if st.consecutive_failures >= self.failure_threshold:
-                    st.opened_until_monotonic = time.monotonic() + self.cooldown_s
+            st.observe(success, time.monotonic(), self.failure_threshold, self.cooldown_s)
 
     def is_agent_available(self, agent: str) -> bool:
         with self._lock:

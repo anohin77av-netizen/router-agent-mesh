@@ -219,8 +219,20 @@ class TurnWatchdogConfig:
     max_repeat_tool_calls: int = 4
     poll_interval_s: float = 2.0
     thought_counts_as_first_token: bool = True
+    suppress_repeated_status: bool = False
+    # Identical repeated tool-call/plan updates (machine keepalives). None: they count as progress
+    # (historical behaviour). A number: they are not progress, but keep the turn open for at most
+    # that many extra seconds after its last distinct progress. 0 is the strict mode.
+    # Repeated message/thought text is governed only by suppress_repeated_status.
+    keepalive_grace_s: float | None = None
 
     def __post_init__(self) -> None:
+        grace = self.keepalive_grace_s
+        if grace is not None and (
+            isinstance(grace, bool) or not isinstance(grace, (int, float))
+            or not math.isfinite(grace) or not 0 <= grace <= 3600
+        ):
+            raise ValueError("keepalive grace must be between 0 and 3600 seconds")
         for value in (self.ttft_timeout_s, self.idle_timeout_s, self.poll_interval_s):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("watchdog intervals must be finite and positive")
@@ -234,14 +246,42 @@ class TurnTelemetryTracker:
         self.clock = clock
         self.started_at = self.last_progress_at = clock()
         self.first_token_at: float | None = None
+        self.max_gap_s = 0.0
+        self.progress_events = 0
+        self.last_keepalive_at = self.started_at
+        self._grace = config.keepalive_grace_s
+        self._last_status: bytes | None = None
         self.signatures: deque[tuple[str, str]] = deque(maxlen=6)
         self._max_usage_used: int = 0
+        self._updates: dict[tuple[str, str], bytes] = {}
+
+    def _duplicate(self, kind: str, key: str, payload: Any) -> bool:
+        # Keep only fingerprints, bounded per turn. Stream chunks can legitimately repeat.
+        fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).digest()
+        slot = (kind, key)
+        previous = self._updates.pop(slot, None)
+        if len(self._updates) >= 128:
+            del self._updates[next(iter(self._updates))]
+        self._updates[slot] = fingerprint
+        return previous == fingerprint
 
     def record_update(self, upd: dict[str, Any]) -> None:
         update = upd.get("update", upd)
         if not isinstance(update, dict):
             return
         kind = update.get("sessionUpdate")
+        call_id = update.get("toolCallId") or update.get("tool_call_id")
+        if self._grace is not None:
+            if kind == "plan" and self._duplicate("plan", "", update.get("entries", update)):
+                return  # A repeated plan provides no evidence of an active tool.
+            identified = isinstance(call_id, str) and bool(call_id)
+            if kind == "tool_call_update" or (kind == "tool_call" and identified):
+                # Ignore envelope clocks, never timestamps inside actual input or output.
+                payload = {k: v for k, v in update.items() if k not in ("timestamp", "updatedAt", "updated_at")}
+                if self._duplicate(kind, call_id if identified else "", payload):
+                    if update.get("status") in ("in_progress", "running", "working"):
+                        self.last_keepalive_at = self.clock()
+                    return
         if kind == "tool_call":
             name = update.get("name") or update.get("title") or update.get("kind")
             args = update.get("rawInput", update.get("args"))
@@ -250,31 +290,62 @@ class TurnTelemetryTracker:
             if name and (has_identity_payload or update.get("status") != "pending"):
                 sig_payload = args if args is not None else locations
                 digest = hashlib.sha256(json.dumps(sig_payload, sort_keys=True).encode()).hexdigest()
-                self.signatures.append((str(name), digest))
+                if not (isinstance(call_id, str) and call_id
+                        and self._duplicate("signature", call_id, [name, digest])):
+                    self.signatures.append((str(name), digest))
         elif kind in ("agent_message_chunk", "agent_thought_chunk"):
             content = update.get("content")
-            if not (content.get("text") if isinstance(content, dict) else content):
+            text = content.get("text") if isinstance(content, dict) else content
+            if not text:
                 return
+            if self.config.suppress_repeated_status and isinstance(text, str) and len(text.strip()) >= 8:
+                status = hashlib.sha256(text.strip().encode()).digest()
+                if status == self._last_status:
+                    return  # repeated chatter never holds the turn open: a looping model sounds like this
+                self._last_status = status
         elif kind == "usage_update":
             used = update.get("used")
             if isinstance(used, int) and not isinstance(used, bool) and used > self._max_usage_used:
                 self._max_usage_used = used
-                self.last_progress_at = self.clock()
+                self._mark_progress()
             return
         elif kind not in ("tool_call_update", "plan"):
             return
-        self.last_progress_at = self.clock()
+        if kind not in ("agent_message_chunk", "agent_thought_chunk"):
+            self._last_status = None
+        self._mark_progress()
         if self.first_token_at is None and (
             kind in ("tool_call", "agent_message_chunk")
             or (self.config.thought_counts_as_first_token and kind == "agent_thought_chunk")
         ):
             self.first_token_at = self.last_progress_at
 
+    def _mark_progress(self) -> None:
+        now = self.clock()
+        if self.progress_events:
+            self.max_gap_s = max(self.max_gap_s, now - self.last_progress_at)
+        self.progress_events += 1
+        self.last_progress_at = now
+
+    def snapshot(self, now: float) -> dict[str, Any]:
+        """Observation only: durations in seconds, no raw updates."""
+        return {
+            "first_token_s": None if self.first_token_at is None else round(self.first_token_at - self.started_at, 3),
+            "idle_s": round(max(0.0, now - self.last_progress_at), 3),
+            "max_gap_s": round(max(self.max_gap_s, now - self.last_progress_at if self.progress_events else 0.0), 3),
+            "events": self.progress_events,
+        }
+
     def check_breach(self, now: float) -> StallReason | None:
         if self.first_token_at is None and now - self.started_at > self.config.ttft_timeout_s:
             return "STOP_STALL_TTFT"
         if self.first_token_at is not None and now - self.last_progress_at > self.config.idle_timeout_s:
-            return "STOP_STALL_IDLE"
+            grace = self._grace or 0.0
+            # Identical keepalives hold the turn open, but only for a bounded time without real progress.
+            held = (grace > 0 and now - self.last_keepalive_at <= self.config.idle_timeout_s
+                    and now - self.last_progress_at <= self.config.idle_timeout_s + grace)
+            if not held:
+                return "STOP_STALL_IDLE"
         tail = list(self.signatures)[-self.config.max_repeat_tool_calls:]
         if len(tail) == self.config.max_repeat_tool_calls and len(set(tail)) == 1:
             return "STOP_LOOP"
@@ -1071,7 +1142,8 @@ class AcpContractGuard:
                 with tracker_lock:
                     check_locked()
                     heartbeat = {"started_at": tracker.started_at, "first_token_at": tracker.first_token_at,
-                                 "last_progress_at": tracker.last_progress_at, "reason": breach}
+                                 "last_progress_at": tracker.last_progress_at, "reason": breach,
+                                 **tracker.snapshot(time.monotonic())}
                 if on_heartbeat is not None:
                     try:
                         on_heartbeat(heartbeat)
@@ -1311,6 +1383,14 @@ class AcpContractGuard:
                             monitor_thread.join()
                             with tracker_lock:
                                 check_locked()
+                            if tracker is not None and on_heartbeat is not None:
+                                try:
+                                    on_heartbeat({**tracker.snapshot(time.monotonic()), "reason": breach,
+                                                  "started_at": tracker.started_at,
+                                                  "first_token_at": tracker.first_token_at,
+                                                  "last_progress_at": tracker.last_progress_at})
+                                except Exception:
+                                    pass
                 finally:
                     if has_fs_read_setter:
                         client_tools.set_allow_fs_read(prev_allow_fs_read)

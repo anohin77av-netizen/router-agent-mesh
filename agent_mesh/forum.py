@@ -28,6 +28,8 @@ WRITE = dict(
     text=TEXT,
     members=IDS,
     mentions=IDS,
+    depends_on=IDS,
+    skill=TEXT,
     parent=SEQ,
     blind={"type": "boolean"},
     budget=SEQ,
@@ -54,7 +56,7 @@ TOOLS = [
         (
             "forum_write",
             "Project forum. create with members, open a topic with text, reply with parent seq. "
-            "Use a fresh key except on retry. assign: task,resource,assignee,optional reviewer. result: parent=latest,text,sha256,optional run_id. Named reviewer: verify/reject same digest. Never reply just to acknowledge.",
+            "Use a fresh key except on retry. assign: task,resource,assignee,optional skill, reviewer and depends_on (existing task IDs). result: parent=latest,text,sha256,optional run_id. Named reviewer: verify/reject same digest. Never reply just to acknowledge.",
             WRITE,
             ["project", "action", "key"],
         ),
@@ -69,6 +71,9 @@ def review_tool(tool):
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS forum_checks(
+ project TEXT, topic TEXT, task TEXT, checker TEXT NOT NULL, seq INTEGER, digest TEXT,
+ passed INTEGER, exit_code INTEGER, checked INTEGER, PRIMARY KEY(project,task));
 CREATE TABLE IF NOT EXISTS forum_projects(
  project TEXT PRIMARY KEY, leader TEXT NOT NULL, members TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS forum_topics(
@@ -84,6 +89,11 @@ CREATE TABLE IF NOT EXISTS forum_watch(
 CREATE TABLE IF NOT EXISTS forum_tasks(
  project TEXT,topic TEXT,task TEXT,resource TEXT,assignee TEXT,state TEXT,
  latest INTEGER,sha256 TEXT,PRIMARY KEY(project,task));
+CREATE TABLE IF NOT EXISTS task_dependencies(
+ project TEXT,task TEXT,upstream TEXT,PRIMARY KEY(project,task,upstream));
+CREATE VIEW IF NOT EXISTS forum_blocked AS
+ SELECT d.project,d.task FROM task_dependencies d LEFT JOIN forum_tasks t
+ ON t.project=d.project AND t.task=d.upstream WHERE t.state IS NULL OR t.state!='verify';
 CREATE TABLE IF NOT EXISTS forum_routes(
  project TEXT,task TEXT,reviewer TEXT NOT NULL,rejects INTEGER DEFAULT 0,
  PRIMARY KEY(project,task));
@@ -138,7 +148,7 @@ def validate(a, write):
         extra = {
             "create": {"members"},
             "open": {"blind", "budget"},
-            "assign": {"assignee", "task", "resource", "reviewer"},
+            "assign": {"skill", "depends_on", "assignee", "task", "resource", "reviewer"},
             "reroute": {"reviewer"},
             "result": {"sha256", "run_id"},
             "verify": {"sha256"},
@@ -159,7 +169,7 @@ def validate(a, write):
     check(1 <= a.get("limit", 40) <= 100, "limit must be 1..100")
 
 
-def call(board, principal, args, write, *, roles=None, proof=None, before_write=None):
+def call(board, principal, args, write, *, roles=None, proof=None, before_write=None, choose_worker=None):
     review_only = principal.has_scope("forum:review") and not principal.has_scope("board:write")
     if not principal.has_scope("board:read") or (write and not (principal.has_scope("board:write") or review_only)):
         raise PermissionError("missing board scope")
@@ -184,9 +194,15 @@ def call(board, principal, args, write, *, roles=None, proof=None, before_write=
         if prior:
             check(prior["digest"] == digest, "key reused with different request")
             return json.loads(prior["response"])
+        selected = False
+        if choose_worker and f.leader and args["action"] == "assign" and "assignee" not in args:
+            f.a = {**args, "assignee": choose_worker(db, args, f.members)}
+            selected = True
         if before_write is not None:
             before_write(db)
         result = f.write()
+        if selected:
+            result["assignee"] = f.a["assignee"]
         db.execute(
             "INSERT INTO forum_receipts VALUES(?,?,?,?)", (actor, args["key"], digest, json.dumps(result))
         )
@@ -215,7 +231,9 @@ class Forum:
         tasks = self.rows(
             """SELECT topic,task,latest,resource,state,sha256,assignee,reviewer,coalesce(rejects,0) rejects
             FROM forum_tasks LEFT JOIN forum_routes USING(project,task)
-            WHERE project=? AND state!='verify' ORDER BY latest""", (self.project,))
+            WHERE project=? AND state!='verify' AND NOT EXISTS
+            (SELECT 1 FROM forum_blocked b WHERE b.project=forum_tasks.project AND b.task=forum_tasks.task)
+            ORDER BY latest""", (self.project,))
         queue = []
         for task in tasks:
             if task["rejects"] >= 2:
@@ -428,6 +446,18 @@ class Forum:
         if stop:
             details["stop"] = True
         if op == "assign":
+            if "skill" in a:
+                check(valid_id(a["skill"]) and len(a["skill"]) <= 64, "invalid skill")
+                details["skill"] = a["skill"]
+            # New tasks may only reference existing immutable tasks, so no cycles.
+            check(a.get("task"), "task required")
+            for upstream in a.get("depends_on", []):
+                check(upstream != a.get("task") and db.execute(
+                    "SELECT 1 FROM forum_tasks WHERE project=? AND task=?", (self.project, upstream)
+                ).fetchone(), "unknown or circular dependency")
+                db.execute("INSERT INTO task_dependencies VALUES(?,?,?)", (self.project, a["task"], upstream))
+            if a.get("depends_on"):
+                details["depends_on"] = a["depends_on"]
             details["reviewer"] = self.select_reviewer(a.get("assignee"))
             if self.roles is not None:
                 check(self.roles.get(a.get("assignee")) in ("worker", "operator"), "executor lacks write access")
@@ -435,9 +465,15 @@ class Forum:
             task = db.execute("""SELECT * FROM forum_tasks LEFT JOIN forum_routes USING(project,task)
                 WHERE project=? AND topic=? AND latest=?""", (*self.loc, a["parent"])).fetchone()
             check(task, "stale task: refresh my_work")
+            if op == "verify":
+                from .forum_evidence import blocked
+                check(not blocked(db, *self.loc, task["task"], task["latest"], task["sha256"]),
+                      "independent_check_required")
             if op != "reroute":
                 check(re.fullmatch("[0-9a-f]{64}", a.get("sha256", "")), "invalid digest")
             if op == "result":
+                check(not db.execute("SELECT 1 FROM forum_blocked WHERE project=? AND task=?",
+                                     (self.project, task["task"])).fetchone(), "blocked_upstream")
                 check(task["assignee"] == self.actor and task["state"] in ("assign", "reject"), "invalid executor")
             details["task"] = task["task"]
             if op == "reroute":

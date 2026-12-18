@@ -71,6 +71,7 @@ _MODULAR_CALL_METHODS = frozenset({"mesh.invoke", "mesh/invoke", "tools/call"})
 _STAGE_CONTROL_METHODS = {
     alias: handler
     for action, handler in (
+        ("slot", "stage_slot"), ("request", "request_stage_capability"),
         ("assign", "assign_stage_kit"), ("get", "get_stage_kit"),
         ("history", "stage_kit_history"), ("advise", "advise_stage_budget"),
     )
@@ -1370,6 +1371,11 @@ class MK4A2AGateway:
             task = self._book.get(task_id)
             if task is None:
                 return _rpc_error(req_id, -32001, f"Task not found: {task_id}")
+            from agent_mesh import acp_activity
+
+            activity = acp_activity.get(task_id)
+            if activity is not None:
+                task = {**task, "activity": activity}
             return {"jsonrpc": "2.0", "id": req_id, "result": task}
 
         if method == "tasks/cancel":
@@ -1397,6 +1403,12 @@ class MK4A2AGateway:
             if name == "advise_stage_budget" and (role not in {"operator", "orchestrator"} or depth):
                 return _rpc_error(req_id, -32002, "STAGE_KIT_OPERATOR_ONLY")
             kwargs = {**params, "principal_role": role, "hop_depth": depth}
+            if name == "request_stage_capability":
+                if not stage_actor or set(params) - {"task_id", "session_id", "capability", "reason", "ttl_s"}:
+                    return _rpc_error(req_id, -32602, "Invalid grant request")
+                if root_conversation_id and root_conversation_id != params.get("session_id"):
+                    return _rpc_error(req_id, -32002, "Session mismatch")
+                kwargs["agent_id"] = stage_actor
             if name == "assign_stage_kit":
                 if role not in {"operator", "orchestrator"} or depth:
                     return _rpc_error(req_id, -32002, "STAGE_KIT_OPERATOR_ONLY")

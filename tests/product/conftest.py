@@ -30,7 +30,7 @@ def _tiktoken_skip_reason() -> str | None:
 
             tiktoken.get_encoding("cl100k_base")
             _TIKTOKEN_SKIP_REASON = None
-        except OSError as exc:
+        except (OSError, ImportError) as exc:
             _TIKTOKEN_SKIP_REASON = f"tiktoken cl100k_base encoding unavailable offline ({type(exc).__name__})"
     return _TIKTOKEN_SKIP_REASON
 

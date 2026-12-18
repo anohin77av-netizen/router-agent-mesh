@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .gemini_mcp_ingress import GeminiMcpIngress, MCP_PROTOCOL_VERSION
+from .mcp_view import VALID_VIEWS, bridge_response
 from .mcp_stdio_base import (
     HttpPostFn as HttpPostFn,
     StdioHttpMcpBridge,
@@ -82,6 +83,7 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
         http_post: HttpPostFn | None = None,
         call_timeout_s: float = 300.0,
         control_timeout_s: float = 5.0,
+        mcp_view: str = "full",
     ) -> None:
         super().__init__(
             runtime_config=runtime_config,
@@ -90,14 +92,20 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
             call_timeout_s=call_timeout_s,
             control_timeout_s=control_timeout_s,
         )
+        if mcp_view not in VALID_VIEWS:
+            raise ValueError("invalid MCP view")
+        self.mcp_view = mcp_view
 
     def _post_forward_response(
         self,
         frame: dict[str, Any],
         resp: dict[str, Any] | None,
     ) -> dict[str, Any] | None:
-        if str(frame.get("method") or "") == "tools/list":
+        method = str(frame.get("method") or "")
+        if method == "tools/list":
             return _filter_stdio_tools_list(resp)
+        if method == "tools/call" and self.mcp_view != "full" and isinstance(resp, dict):
+            return bridge_response("tools/call", resp, self.mcp_view, set())
         return resp
 
     def handle_frame(self, frame: dict[str, Any]) -> dict[str, Any] | None:
@@ -164,13 +172,19 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Stdio-to-HTTP bridge for Desktop Gemini MCP (/mcp/gemini)")
     add_runtime_arguments(parser)
+    default_view = os.getenv("GEMINI_MESH_MCP_VIEW", "full").strip().lower() or "full"
+    parser.add_argument(
+        "--mcp-view",
+        choices=("agent", "minimal", "structured", "full"),
+        default=default_view,
+    )
     args, _ = parser.parse_known_args(argv)
     if getattr(args, "workspace", None) is None:
         args.workspace = str(Path(__file__).resolve().parent.parent)
     if getattr(args, "role", None) is None:
         args.role = "operator"
     cfg = config_from_namespace(args)
-    bridge = GeminiMcpStdioBridge(runtime_config=cfg)
+    bridge = GeminiMcpStdioBridge(runtime_config=cfg, mcp_view=args.mcp_view)
     serve_stdio_stream(bridge, sys.stdin, sys.stdout)
     return 0
 

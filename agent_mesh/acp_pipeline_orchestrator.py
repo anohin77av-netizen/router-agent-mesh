@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -43,6 +44,19 @@ def _task_dir(state_dir: Path, task_id: str) -> Path:
     if not directory.is_relative_to(root):
         raise ValueError("Artifact directory escapes state_dir")
     return directory
+
+
+
+def _heartbeat_kwargs(execute: Any, task_id: str) -> dict[str, Any]:
+    """Pass a telemetry sink only to executors that accept one. Never changes execution."""
+    try:
+        if "on_heartbeat" not in inspect.signature(execute).parameters:
+            return {}
+    except (TypeError, ValueError):
+        return {}
+    from . import acp_activity
+
+    return {"on_heartbeat": lambda beat: acp_activity.update(task_id, beat)}
 
 
 class WarmAcpDispatcher:
@@ -245,7 +259,7 @@ class WarmAcpDispatcher:
                 fork_message_id=fork_message_id if attempt == 0 else None,
             )
             try:
-                result = execute(request)
+                result = execute(request, **_heartbeat_kwargs(execute, task_id))
             except AcpStallError as exc:
                 if not exc.stop_confirmed or attempt >= min(retry_budget, len(profiles) - 1):
                     raise

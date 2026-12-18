@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .mcp_view import VALID_VIEWS, bridge_response
 from .events import redact_secrets
 from .gemini_mcp_bridge import HttpPostFn, _KeepAliveHttpPoster
 from .router_bus_mcp import MCP_PROTOCOL_VERSION, _BOARD_INBOX_TOOLS
@@ -47,6 +48,10 @@ class RouterBusMcpStdioBridge:
         call_timeout_s: float = 300.0,
         control_timeout_s: float = 5.0,
         board_only: bool = False,
+        mcp_view: str = "full",
+        pins: tuple[str, ...] = (),
+        hide_operator_only: bool = False,
+        allowed_modules: tuple[str, ...] = (),
     ) -> None:
         self.runtime_config = runtime_config
         self.endpoint_url = f"{runtime_config.gateway_url.rstrip('/')}/mcp"
@@ -54,6 +59,12 @@ class RouterBusMcpStdioBridge:
         self.call_timeout_s = float(call_timeout_s)
         self.control_timeout_s = float(control_timeout_s)
         self.board_only = bool(board_only)
+        if mcp_view not in VALID_VIEWS:
+            raise ValueError("invalid MCP view")
+        self.mcp_view = mcp_view
+        self.pins = set(pins)
+        self.hide_operator_only = bool(hide_operator_only)
+        self.allowed_modules = tuple(m.strip() for m in allowed_modules if isinstance(m, str) and m.strip())
 
     def _is_isolated_worktree(self, path: Path) -> bool:
         try:
@@ -95,6 +106,8 @@ class RouterBusMcpStdioBridge:
             meta["stage_task_id"] = task
         if session and not present("session_id"):
             meta["session_id"] = session
+        if self.allowed_modules and not present("allowed_modules"):
+            meta["allowed_modules"] = list(self.allowed_modules)
         if method == "tools/list":
             if meta == existing_meta or not meta:
                 return frame
@@ -221,6 +234,14 @@ class RouterBusMcpStdioBridge:
                 if "count" in new_result:
                     new_result["count"] = len(filtered)
                 return {**resp, "result": new_result}
+            if self.mcp_view != "full" and isinstance(resp, dict):
+                return bridge_response(
+                    method,
+                    resp,
+                    self.mcp_view,
+                    self.pins,
+                    hide_operator_only=self.hide_operator_only,
+                )
             return resp
 
         if method == "ping":
@@ -318,13 +339,33 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Restrict exposed/callable tools to shared board and inbox tools only.",
     )
+    parser.add_argument("--mcp-view", choices=("agent", "minimal", "structured", "full"), default="full")
+    parser.add_argument("--pin", action="append", default=[], help="Keep a canonical capability in tools/list")
+    parser.add_argument(
+        "--hide-operator-only",
+        action="store_true",
+        help="Also hide operator_only schemas from tools/list (callable via mesh_invoke)",
+    )
+    parser.add_argument(
+        "--module",
+        action="append",
+        default=[],
+        help="Restrict exposed/callable catalog modules (repeatable)",
+    )
     args, _ = parser.parse_known_args(argv)
     if getattr(args, "workspace", None) is None:
         args.workspace = str(Path(__file__).resolve().parent.parent)
     if getattr(args, "role", None) is None:
         args.role = "operator"
     cfg = config_from_namespace(args)
-    bridge = RouterBusMcpStdioBridge(runtime_config=cfg, board_only=bool(args.board_only))
+    bridge = RouterBusMcpStdioBridge(
+        runtime_config=cfg,
+        board_only=bool(args.board_only),
+        mcp_view=args.mcp_view,
+        pins=tuple(args.pin),
+        hide_operator_only=bool(args.hide_operator_only),
+        allowed_modules=tuple(args.module),
+    )
     serve_stdio_stream(bridge, sys.stdin, sys.stdout)
     return 0
 

@@ -10,6 +10,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -132,6 +133,13 @@ class StageKitBoard:
                     agent_id TEXT NOT NULL, rev INTEGER NOT NULL, digest TEXT NOT NULL,
                     PRIMARY KEY (agent_id, rev)
                 );
+                CREATE TABLE IF NOT EXISTS stage_grants (
+                    grant_id TEXT PRIMARY KEY, agent_id TEXT, task_id TEXT, session_id TEXT,
+                    rev INTEGER, capability TEXT, reason TEXT, actor TEXT, created_at REAL,
+                    expires_at REAL, revoked_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_stage_grants_lookup
+                    ON stage_grants(agent_id,task_id,session_id,rev,expires_at);
                 CREATE TABLE IF NOT EXISTS stage_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL,
                     task_id TEXT NOT NULL, session_id TEXT NOT NULL, authority_epoch INTEGER NOT NULL,
@@ -139,6 +147,39 @@ class StageKitBoard:
                     previous_result TEXT NOT NULL, artifact_ref TEXT, created_at REAL NOT NULL
                 );
             """)
+
+    def revision(self, agent_id):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT rev FROM stage_assignments WHERE agent_id=?", (agent_id,)).fetchone()
+            return row[0] if row else 0
+
+    def active_grants(self, agent_id, task_id, session_id, rev, now=None):
+        stamp = time.time() if now is None else now
+        with closing(self._connect()) as db:
+            return frozenset(r[0] for r in db.execute("""
+                SELECT capability FROM stage_grants g JOIN stage_assignments a
+                USING(agent_id,task_id,session_id,rev)
+                WHERE agent_id=? AND task_id=? AND session_id=? AND rev=? AND a.kit!='off'
+                AND g.revoked_at IS NULL AND g.created_at<=? AND g.expires_at>? AND a.expires_at>?""",
+                (agent_id, task_id, session_id, rev, stamp, stamp, stamp)))
+
+    def grant(self, row, capability, reason, ttl, actor):
+        with self._lock, closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            stamp = time.time()
+            if not db.execute("""SELECT 1 FROM stage_assignments WHERE agent_id=? AND task_id=?
+                    AND session_id=? AND rev=? AND kit=? AND authority_epoch=? AND expires_at>?""",
+                    (row.agent_id, row.task_id, row.session_id, row.rev, row.kit, row.authority_epoch, stamp)).fetchone():
+                raise StageKitTransitionError("REVISION_CONFLICT", "Stage changed")
+            end = min(row.expires_at, stamp + ttl)
+            gid = uuid.uuid4().hex
+            db.execute("INSERT INTO stage_grants VALUES(?,?,?,?,?,?,?,?,?,?,NULL)",
+                       (gid, row.agent_id, row.task_id, row.session_id, row.rev, capability, reason, actor, stamp, end))
+            db.execute("""INSERT INTO stage_events(agent_id,task_id,session_id,authority_epoch,kit,rev,actor,
+                previous_result,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (row.agent_id, row.task_id, row.session_id, row.authority_epoch, row.kit, row.rev, actor,
+                 "grant " + gid + " " + capability, stamp))
+        return dict(grant_id=gid, rev=row.rev, expires_at=end, tools_list_refresh_required=True)
 
     def assigned_digest(self, agent_id: str, rev: int) -> str | None:
         """Diagnostic API. Decisions use a single joined read in current()."""
@@ -309,16 +350,41 @@ class StageKitPolicy:
         self, board: StageKitBoard, kits: Mapping[str, Iterable[str]], *,
         governed_modules: Iterable[str] = (), governed_prefixes: Iterable[str] = (),
         exempt_agents: Iterable[str] = (),
+        max_grantable: Mapping[str, Iterable[str]] | None = None, max_grant_ttl_s: float = 300.0,
     ):
         self.board = board
         self.kits = {name: frozenset(names) for name, names in kits.items()}
         self.kits["off"] = frozenset()
         self.kits = MappingProxyType(self.kits)
+        if type(max_grant_ttl_s) not in (int, float) or not 0 < max_grant_ttl_s <= 300:
+            raise ValueError("Invalid grant ceiling")
+        self.max_grant_ttl_s = max_grant_ttl_s
+        grants = {}
+        for kit, names in (max_grantable or {}).items():
+            if kit not in self.kits or kit == "off" or not isinstance(names, (list, tuple, set, frozenset)):
+                raise ValueError("Invalid grant policy")
+            if any(not isinstance(n, str) or not n.strip() or "*" in n or len(n)>256 for n in names):
+                raise ValueError("Explicit tool names required")
+            grants[kit] = frozenset(names)
+        self.max_grantable = MappingProxyType(grants)
         self._kit_digests = {name: kit_digest(tools) for name, tools in self.kits.items()}
         self.current_epoch: Callable[[], int] = lambda: 1
         self.governed_modules = frozenset(str(m).strip() for m in governed_modules if str(m).strip())
         self.governed_prefixes = tuple(str(p) for p in governed_prefixes if str(p))
         self.exempt_agents = frozenset(str(a).strip() for a in (exempt_agents or ()) if str(a).strip())
+
+    def request_capability(self, agent_id, task_id, session_id, capability, reason, ttl_s=120.0, actor="agent"):
+        from .redaction import redact_secrets
+        row = self.board.current(agent_id, task_id=task_id, session_id=session_id,
+                                 require_bound=True, expected_digests=self._kit_digests)
+        if not row or not row.session_id or row.kit == "off" or row.authority_epoch != self.current_epoch():
+            raise StageKitTransitionError("STAGE_NOT_ACTIVE", "Bound assignment required")
+        if not isinstance(capability, str) or capability not in self.max_grantable.get(row.kit, ()):
+            raise StageKitTransitionError("CAPABILITY_NOT_GRANTABLE", "Capability outside stage policy")
+        if (type(ttl_s) not in (float, int) or not 0 < ttl_s < math.inf or
+                not isinstance(reason, str) or not reason.strip() or len(reason) > 256):
+            raise StageKitTransitionError("INVALID_GRANT", "Expected short reason and positive TTL")
+        return self.board.grant(row, capability, redact_secrets(reason), min(ttl_s, self.max_grant_ttl_s), actor)
 
     def is_governed(
         self, tool_name: str, *, module: str | None = None, canonical_id: str | None = None,
@@ -370,6 +436,9 @@ class StageKitPolicy:
                                          require_bound=True, now=now, expected_digests=self._kit_digests)
                 if row and row.kit != "off" and row.authority_epoch == self.current_epoch():
                     allowed = self.kits[row.kit]
+                    ceiling = self.max_grantable.get(row.kit)
+                    if ceiling and row.session_id:
+                        allowed |= ceiling & self.board.active_grants(aid, task_id, session_id, row.rev, now)
             return tool_name in allowed or canonical_id in allowed
 
         return check
@@ -473,4 +542,5 @@ def load_stage_kit_policy_from_env() -> StageKitPolicy | None:
         governed_modules=modules,
         governed_prefixes=prefixes,
         exempt_agents=entries("MESH_STAGE_KITS_EXEMPT_AGENTS"),
+        max_grantable=json.loads(os.getenv("MESH_STAGE_GRANTABLE", "{}")),
     )
