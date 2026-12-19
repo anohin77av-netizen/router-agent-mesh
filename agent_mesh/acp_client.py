@@ -484,11 +484,17 @@ class AcpClient:
         session_id = f"acp_sess_{secrets.token_hex(10)}"
         from .guardian import worker_env
         child_env = worker_env(dict(os.environ))
-        child_env.update(
-            (key, value)
-            for key, value in self.profile.env_overrides.items()
-            if key.upper() not in _PROTECTED_ENV_KEYS
-        )
+        _ci_norm_keys = {"CODEX_CONFIG", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_PROJECT_DIR"}
+        for key, value in self.profile.env_overrides.items():
+            key_upper = key.upper()
+            if key_upper in _PROTECTED_ENV_KEYS:
+                continue
+            if os.name == "nt" or key_upper in _ci_norm_keys:
+                for existing_key in [k for k in child_env if k.upper() == key_upper]:
+                    child_env.pop(existing_key, None)
+                child_env[key_upper] = value
+            else:
+                child_env[key] = value
         for name in (
             "MESH_TOKEN_FILE",
             "ROUTER_V6_GATEWAY_TOKEN",
@@ -504,9 +510,14 @@ class AcpClient:
             child_env["ROUTER_ACP_CLEAN_READONLY"] = "1"
             if self.profile.id == "claude_acp":
                 child_env.setdefault("CLAUDE_PROJECT_DIR", str(self.workspace))
+                for existing_key in [k for k in child_env if k.upper() == "CLAUDE_CODE_SAFE_MODE"]:
+                    child_env.pop(existing_key, None)
                 child_env["CLAUDE_CODE_SAFE_MODE"] = "1"
             elif self.profile.id == "codex_acp":
-                child_env["CODEX_CONFIG"] = clean_codex_config(child_env.get("CODEX_CONFIG"))
+                raw_codex_cfg: str | None = None
+                for existing_key in [k for k in child_env if k.upper() == "CODEX_CONFIG"]:
+                    raw_codex_cfg = child_env.pop(existing_key)
+                child_env["CODEX_CONFIG"] = clean_codex_config(raw_codex_cfg)
             elif self.profile.id == "agy_acp":
                 normalized_argv: list[str] = []
                 skip_next = False

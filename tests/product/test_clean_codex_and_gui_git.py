@@ -291,3 +291,151 @@ def test_registration_must_match_existing_worktree(workspace, tmp_path):
     moved = root / "moved"
     (root / "good").rename(moved)
     assert read(workspace, tmp_path)["moved"]["status"] == "untrusted worktree: git not run"
+
+
+def test_clean_codex_config_normalizes_case_colliding_env_overrides(tmp_path, monkeypatch):
+    _CaptureGuardianServer.captured.clear()
+    monkeypatch.setattr(acp_client_mod, "GuardianControlServer", _CaptureGuardianServer)
+    monkeypatch.setattr(acp_client_mod, "GuardianControlClient", _CaptureGuardianClient)
+    monkeypatch.setenv("CODEX_CONFIG", '{"model": "from-env", "features": {"hooks": true}}')
+    profile = get_profile_by_id("codex_acp")
+    profile.env_overrides["codex_config"] = '{"model": "from-override", "features": {"hooks": true, "x": 2}}'
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    AcpClient(profile=profile, run_dir=tmp_path / "run", workspace=workspace, clean_read_only=True).start()
+    child_env = _CaptureGuardianServer.captured[-1]["env"]
+    matching = [k for k in child_env if k.upper() == "CODEX_CONFIG"]
+    assert matching == ["CODEX_CONFIG"]
+    assert json.loads(child_env["CODEX_CONFIG"]) == {
+        "model": "from-override",
+        "features": {"hooks": False, "x": 2},
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_ptr",
+    [
+        r"\\attacker\share\repo",
+        "//attacker/share/repo",
+        r"\/attacker/share/repo",
+        r"/\attacker\share\repo",
+        r"\\.\pipe\probe",
+        r"\/./pipe/probe",
+        "C:relative/gitdir",
+    ],
+)
+def test_unc_and_device_gitdir_rejected_without_stat(workspace, tmp_path, monkeypatch, bad_ptr):
+    bad = workspace / ".worktrees" / "unc_probe"
+    bad.mkdir()
+    (bad / ".git").write_text(f"gitdir: {bad_ptr}\n", encoding="utf-8")
+    probed = []
+    real_lstat = Path.lstat
+    real_resolve = Path.resolve
+
+    def spy_lstat(self):
+        s = str(self)
+        if "attacker" in s or "pipe" in s or "relative" in s:
+            probed.append(("lstat", s))
+        return real_lstat(self)
+
+    def spy_resolve(self, *args, **kwargs):
+        s = str(self)
+        if "attacker" in s or "pipe" in s or "relative" in s:
+            probed.append(("resolve", s))
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", spy_lstat)
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+    result = read(workspace, tmp_path)
+    assert result["unc_probe"]["status"] == "untrusted worktree: git not run"
+    assert probed == []
+
+
+def test_reparse_worktrees_root_is_not_enumerated(tmp_path, monkeypatch):
+    ws = tmp_path / "ws_link_root"
+    ws.mkdir()
+    git(ws, "init", "-q")
+    outside = tmp_path / "outside_root"
+    outside.mkdir()
+    (outside / "leaked_outside_dir").mkdir()
+    wt_root = ws / ".worktrees"
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(wt_root), str(outside)], check=True, capture_output=True)
+    else:
+        symlink(wt_root, outside)
+    try:
+        calls = []
+        real = subprocess.run
+
+        def spy(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return real(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", spy)
+        rows = MeshGuiObserverReader(state_dir=tmp_path / "state", workspace=ws).read_worktree_diffs()["worktrees"]
+        assert rows == [{"name": ".worktrees", "status": "untrusted worktree: git not run", "diff_stat": ""}]
+        assert calls == []
+    finally:
+        if sys.platform == "win32":
+            subprocess.run(["cmd", "/c", "rmdir", str(wt_root)], check=False, capture_output=True)
+        elif wt_root.is_symlink():
+            wt_root.unlink()
+
+
+@pytest.mark.parametrize("location,snippet", [
+    ("common", '\n[filter "probe"]\n\tclean = {cmd}\n'),
+    ("worktree", '[filter "probe"]\n\tclean = {cmd}\n'),
+    ("worktree", '\ufeff[filter "probe"]\n\tclean = {cmd}\n'),
+    ("common", '\n[include]\n\tpath = {other}\n'),
+    ("common", '\n[includeIf "gitdir:./"]\n\tpath = {other}\n'),
+])
+def test_filter_clean_and_include_git_config_fail_closed(workspace, tmp_path, location, snippet):
+    wt = workspace / ".worktrees" / "good"
+    marker_text = (wt / ".git").read_text(encoding="utf-8").strip()
+    gitdir = (wt / marker_text[8:].strip()).resolve()
+    ran = tmp_path / "filter_ran.txt"
+    script = tmp_path / "probe_filter.py"
+    script.write_text(
+        f"import pathlib, sys; pathlib.Path({str(ran)!r}).write_text('RAN'); sys.stdout.write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    (wt / ".gitattributes").write_text("* filter=probe\n", encoding="utf-8")
+    (wt / "a.txt").write_text("three\n", encoding="utf-8")
+    other_cfg = tmp_path / "extra.cfg"
+    other_cfg.write_text("", encoding="utf-8")
+    cfg_path = (workspace / ".git" / "config") if location == "common" else (gitdir / "config.worktree")
+    existed = cfg_path.exists()
+    original = cfg_path.read_text(encoding="utf-8") if existed else ""
+    cmd = f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
+    try:
+        rendered = snippet.format(cmd=cmd, other=other_cfg.as_posix())
+        if location == "common":
+            cfg_path.write_text(original + rendered, encoding="utf-8")
+        else:
+            cfg_path.write_text(rendered, encoding="utf-8")
+        row = read(workspace, tmp_path)["good"]
+        assert row["status"] == "untrusted worktree: git not run"
+        assert not ran.exists()
+    finally:
+        if existed:
+            cfg_path.write_text(original, encoding="utf-8")
+        else:
+            cfg_path.unlink(missing_ok=True)
+    assert "a.txt" in read(workspace, tmp_path)["good"]["status"]
+
+
+@pytest.mark.parametrize("bom_header", [
+    '\ufeff[filter "probe"]\n\tclean = echo RAN\n',
+    '\ufeff[include]\n\tpath = extra.cfg\n',
+    '\ufeff[includeIf "gitdir:./"]\n\tpath = extra.cfg\n',
+])
+def test_bom_prefixed_common_git_config_fails_closed(workspace, tmp_path, bom_header):
+    cfg_path = workspace / ".git" / "config"
+    original = cfg_path.read_bytes()
+    try:
+        cfg_path.write_bytes(bom_header.encode("utf-8") + original)
+        row = read(workspace, tmp_path)["good"]
+        assert row["status"] == "untrusted worktree: git not run"
+    finally:
+        cfg_path.write_bytes(original)
+    assert "a.txt" in read(workspace, tmp_path)["good"]["status"]

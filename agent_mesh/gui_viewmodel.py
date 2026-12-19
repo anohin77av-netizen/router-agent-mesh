@@ -80,7 +80,20 @@ _VALID_PROVENANCES = frozenset(
 
 
 # Agents can write to their own worktrees, so git must not run anything from repository settings.
-_GIT_FLAGS = ("-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.allow=never")
+_GIT_FLAGS = (
+    "--no-pager",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    f"core.hooksPath={os.devnull}",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    f"core.attributesFile={os.devnull}",
+)
+_WIN_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_UNSAFE_GIT_CONFIG_SECTIONS = frozenset({"filter", "include", "includeif"})
+_MAX_GIT_CONFIG_BYTES = 262144
 
 
 def _git_env() -> dict[str, str]:
@@ -88,6 +101,7 @@ def _git_env() -> dict[str, str]:
         "PATH": os.environ.get("PATH", ""),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
         "LC_ALL": "C",
@@ -95,6 +109,113 @@ def _git_env() -> dict[str, str]:
     if os.environ.get("SYSTEMROOT"):
         env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     return env
+
+
+def _is_unsafe_git_pointer(raw: str) -> bool:
+    """Reject empty, NUL, UNC, Windows device/extended, or drive-relative paths before any stat/resolve."""
+    if not raw or "\x00" in raw:
+        return True
+    if len(raw) >= 2 and raw[0] in "\\/" and raw[1] in "\\/":
+        return True
+    if _WIN_DRIVE_REL_RE.match(raw):
+        return True
+    return False
+
+
+def _git_config_has_unsafe_section(text: str) -> bool:
+    """Return True if git config text defines a filter/include/includeIf section."""
+    text = text.lstrip("\ufeff")
+    in_quote = False
+    escaped = False
+    i = 0
+    n = len(text)
+    at_header_pos = True
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = False
+            elif ch == "\n":
+                in_quote = False
+                at_header_pos = True
+            i += 1
+            continue
+        if ch in ("#", ";"):
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            at_header_pos = True
+            continue
+        if ch == "\n":
+            at_header_pos = True
+            i += 1
+            continue
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch == '"':
+            in_quote = True
+            at_header_pos = False
+            i += 1
+            continue
+        if ch == "[" and at_header_pos:
+            j = i + 1
+            header_in_quote = False
+            header_esc = False
+            while j < n and text[j] != "\n":
+                c = text[j]
+                if header_in_quote:
+                    if header_esc:
+                        header_esc = False
+                    elif c == "\\":
+                        header_esc = True
+                    elif c == '"':
+                        header_in_quote = False
+                elif c == '"':
+                    header_in_quote = True
+                elif c == "]":
+                    break
+                j += 1
+            header = text[i + 1 : j].strip()
+            sec = re.split(r'[\s."]', header, maxsplit=1)[0].lower() if header else ""
+            if sec in _UNSAFE_GIT_CONFIG_SECTIONS:
+                return True
+            i = j + 1 if j < n else n
+            at_header_pos = True
+            continue
+        at_header_pos = False
+        i += 1
+    return False
+
+
+def _has_unsafe_git_config(common_dir: Path, gitdir: Path) -> bool:
+    """Fail closed if repo config or worktree config defines external filter/include directives."""
+    targets = ((common_dir / "config", True), (gitdir / "config.worktree", False))
+    for cfg_path, required in targets:
+        if _is_link_or_reparse(cfg_path):
+            return True
+        if not cfg_path.exists():
+            if required:
+                return True
+            continue
+        if not cfg_path.is_file():
+            return True
+        try:
+            with cfg_path.open("rb") as stream:
+                raw = stream.read(_MAX_GIT_CONFIG_BYTES + 1)
+            if len(raw) > _MAX_GIT_CONFIG_BYTES:
+                return True
+            text = raw.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            return True
+        if _git_config_has_unsafe_section(text):
+            return True
+    return False
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -139,7 +260,13 @@ def _trusted_worktree_root(workspace: Path) -> Path | None:
             text = _git_marker(marker)
             if not text.startswith("gitdir: "):
                 return None
-            gitdir = (workspace / text[8:].strip()).resolve(strict=True)
+            raw_gitdir = text[8:].strip()
+            if _is_unsafe_git_pointer(raw_gitdir):
+                return None
+            target = workspace / raw_gitdir
+            if _is_link_or_reparse(target):
+                return None
+            gitdir = target.resolve(strict=True)
             root = gitdir.parent if gitdir.parent.name == "worktrees" else gitdir / "worktrees"
         return None if _is_link_or_reparse(root) else root.resolve(strict=True)
     except (OSError, ValueError, RuntimeError):
@@ -147,7 +274,7 @@ def _trusted_worktree_root(workspace: Path) -> Path | None:
 
 
 def _worktree_is_trusted(entry: Path, wt_root: Path, trusted: Path | None) -> bool:
-    """Check the worktree marker, repository registration, and commondir."""
+    """Check worktree marker, repository registration, commondir, and config safety."""
     try:
         if trusted is None or _is_link_or_reparse(wt_root) or _is_link_or_reparse(entry):
             return False
@@ -160,19 +287,29 @@ def _worktree_is_trusted(entry: Path, wt_root: Path, trusted: Path | None) -> bo
         text = _git_marker(marker)
         if not text.startswith("gitdir: "):
             return False
-        target = entry / text[8:].strip()
+        raw_gitdir = text[8:].strip()
+        if _is_unsafe_git_pointer(raw_gitdir):
+            return False
+        target = entry / raw_gitdir
         if _is_link_or_reparse(target):
             return False
         gitdir = target.resolve(strict=True)
         if gitdir.parent != trusted:
             return False
         commondir_file = gitdir / "commondir"
-        if commondir_file.exists() or _is_link_or_reparse(commondir_file):
-            common_text = _git_marker(commondir_file)
-            if not common_text or (gitdir / common_text).resolve(strict=True) != trusted.parent:
-                return False
+        common_text = _git_marker(commondir_file)
+        if _is_unsafe_git_pointer(common_text):
+            return False
+        common_target = gitdir / common_text
+        if _is_link_or_reparse(common_target) or common_target.resolve(strict=True) != trusted.parent:
+            return False
         back = _git_marker(gitdir / "gitdir")
-        return bool(back) and (gitdir / back).resolve(strict=True) == marker.resolve(strict=True)
+        if _is_unsafe_git_pointer(back):
+            return False
+        back_target = gitdir / back
+        if _is_link_or_reparse(back_target) or back_target.resolve(strict=True) != marker.resolve(strict=True):
+            return False
+        return not _has_unsafe_git_config(trusted.parent, gitdir)
     except (OSError, ValueError, RuntimeError):
         return False
 
@@ -2171,6 +2308,13 @@ class MeshGuiObserverReader:
         now_wall = time.time()
         wt_root = self.workspace / ".worktrees"
         try:
+            if _is_link_or_reparse(wt_root):
+                return {
+                    "supported": True,
+                    "availability": "available",
+                    "worktrees": [{"name": ".worktrees", "status": "untrusted worktree: git not run", "diff_stat": ""}],
+                    "observed_at": now_wall,
+                }
             if not wt_root.is_dir():
                 return {"supported": True, "availability": "empty", "worktrees": [], "observed_at": now_wall}
             entries = sorted(wt_root.iterdir())
@@ -2181,6 +2325,10 @@ class MeshGuiObserverReader:
         for entry in entries:
             if len(items) >= 24:
                 break
+            safe_name = _scrub_string(entry.name, extra_secrets=self._extra_secrets)
+            if _is_link_or_reparse(entry):
+                items.append({"name": safe_name, "status": "untrusted worktree: git not run", "diff_stat": ""})
+                continue
             try:
                 if not entry.is_dir():
                     continue
@@ -2188,7 +2336,6 @@ class MeshGuiObserverReader:
                 continue
             status_txt = ""
             diff_stat = ""
-            safe_name = _scrub_string(entry.name, extra_secrets=self._extra_secrets)
             if not _worktree_is_trusted(entry, wt_root, trusted):
                 items.append({"name": safe_name, "status": "untrusted worktree: git not run", "diff_stat": ""})
                 continue
