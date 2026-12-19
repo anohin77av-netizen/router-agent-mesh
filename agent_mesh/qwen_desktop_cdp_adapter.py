@@ -198,37 +198,113 @@ _QWEN_READ_STATE_JS = r"""
   const inThink = (el) => Boolean(
     el && (el.closest('.phase-think') || el.closest('[class*="phase-think"]'))
   );
+  const inCodeBlock = (el) => Boolean(
+    el && (
+      el.closest('pre')
+      || el.closest('.qwen-markdown-code')
+      || el.closest('.qwen-markdown-code-header')
+      || el.closest('.qwen-markdown-code-header-actions')
+      || el.closest('[class*="code-block"]')
+    )
+  );
+  const stopBtn = document.querySelector(
+    'button[aria-label*="Остановить"], button[aria-label*="Stop"], button[class*="stop-button"], [class*="stop-generate"], div[class*="stop-button"], [class*="stop-icon"], [class*="send-"][class*="stop"], [data-testid*="stop"]'
+  );
+  const extractLang = (preEl, codeEl) => {
+    const sources = [
+      codeEl ? (codeEl.className || '') : '',
+      codeEl && codeEl.parentElement ? (codeEl.parentElement.className || '') : '',
+      preEl ? (preEl.className || '') : '',
+    ].join(' ');
+    let m = /\blanguage-([A-Za-z0-9_+-]+)\b/i.exec(sources);
+    if (m) return m[1].toLowerCase();
+    m = /\b(python|py|json|bash|sh|shell|javascript|js|typescript|ts|yaml|yml|powershell|ps1|sql|html|css|rust|go|cpp)\b/i.exec(sources);
+    if (m) return m[1].toLowerCase();
+    const hdr = preEl.querySelector('.qwen-markdown-code-header');
+    if (hdr) {
+      const firstWord = ((hdr.innerText || hdr.textContent || '').trim().split(/\s+/)[0] || '').toLowerCase();
+      if (/^[a-z][a-z0-9_+-]{0,19}$/.test(firstWord)) return firstWord;
+    }
+    return '';
+  };
+  const renderNodeText = (node) => {
+    if (!node) return '';
+    if (!node.querySelectorAll || !node.querySelectorAll('pre').length) {
+      return (node.innerText || node.textContent || '').trim();
+    }
+    const parts = [];
+    const walk = (el) => {
+      if (!el) return;
+      if (String(el.tagName || '').toUpperCase() === 'PRE') {
+        const codeEl = el.querySelector ? el.querySelector('code') : null;
+        if (codeEl) {
+          const lang = extractLang(el, codeEl);
+          const rawCode = String(codeEl.textContent || codeEl.innerText || '').replace(/\r\n/g, '\n');
+          const codeStreaming = Boolean(stopBtn) || Boolean(
+            el.querySelector && el.querySelector('.qwen-markdown-code-body-streaming, [class*="code-body-streaming"]')
+          );
+          if (rawCode.trim()) {
+            const fenceEnd = codeStreaming ? '' : '\n```';
+            parts.push('\n```' + lang + '\n' + rawCode.replace(/\n+$/, '') + fenceEnd + '\n');
+          }
+          return;
+        }
+      }
+      const kids = Array.from(el.childNodes || el.children || []);
+      if (!kids.length) {
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t) parts.push(t);
+        return;
+      }
+      const hasPreDescendant = Boolean(el.querySelectorAll && el.querySelectorAll('pre').length);
+      if (!hasPreDescendant) {
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t) parts.push(t);
+        return;
+      }
+      for (const child of kids) {
+        if (child && child.nodeType === 3) {
+          const tt = String(child.textContent || '').trim();
+          if (tt) parts.push(tt);
+        } else {
+          walk(child);
+        }
+      }
+    };
+    walk(node);
+    return parts.join('\n').trim();
+  };
   let reply = '';
   let hasPhaseAnswer = false;
   let thinking = false;
   const hasFooterCopy = Boolean(
-    last && last.querySelector(
+    last && Array.from(last.querySelectorAll(
       'button[aria-label="Копировать"], button[aria-label="Copy"], '
       + '.qwen-chat-package-comp-new-action-control-container-copy, '
       + '.response-message-footer-actions button, '
       + '[data-testid*="copy"], button[class*="copy"], '
       + '[class*="footer-action"] button, [class*="message-action"] button'
-    )
+    )).some((btn) => !inCodeBlock(btn))
+  );
+  const hasStreamingCodeBody = Boolean(
+    last && last.querySelector('.qwen-markdown-code-body-streaming, [class*="code-body-streaming"]')
   );
   if (last) {
     thinking = Boolean(last.querySelector('.phase-think, [class*="phase-think"]'));
     const answers = Array.from(last.querySelectorAll('.response-message-content.phase-answer'));
     if (answers.length) {
       hasPhaseAnswer = true;
-      reply = answers.map(el => (el.innerText || '').trim()).filter(Boolean).join('\n\n').trim();
+      reply = answers.map(renderNodeText).filter(Boolean).join('\n\n').trim();
     } else {
       const mdNodes = Array.from(
         last.querySelectorAll('.custom-qwen-markdown, .qwen-markdown')
       ).filter(el => !inThink(el));
-      if (mdNodes.length) reply = (mdNodes[mdNodes.length - 1].innerText || '').trim();
+      if (mdNodes.length) reply = renderNodeText(mdNodes[mdNodes.length - 1]);
     }
   }
-  const stopBtn = document.querySelector(
-    'button[aria-label*="Остановить"], button[aria-label*="Stop"], button[class*="stop-button"], [class*="stop-generate"], div[class*="stop-button"], [class*="stop-icon"], [class*="send-"][class*="stop"], [data-testid*="stop"]'
-  );
   const ta = document.querySelector('textarea.message-input-textarea, textarea[placeholder*="Qwen"]');
   const hasReadyReply = Boolean(reply) && (hasPhaseAnswer || hasFooterCopy);
-  const thinkingNotReady = thinking && !(hasReadyReply && (hasFooterCopy || (hasPhaseAnswer && !stopBtn)));
+  const thinkingNotReady = thinking && !(hasReadyReply && hasFooterCopy);
   return {
     title: document.title || '',
     url: location.href,
@@ -237,8 +313,9 @@ _QWEN_READ_STATE_JS = r"""
     reply,
     hasPhaseAnswer,
     hasFooterCopy,
-    streamingIncomplete: Boolean(last) && !hasFooterCopy,
-    generating: Boolean(stopBtn) || thinkingNotReady || (Boolean(last) && !hasFooterCopy && !reply),
+    hasStreamingCodeBody,
+    streamingIncomplete: (Boolean(last) && !hasFooterCopy) || hasStreamingCodeBody,
+    generating: Boolean(stopBtn) || thinkingNotReady || hasStreamingCodeBody || (Boolean(last) && !hasFooterCopy && !reply),
   };
 })()
 """.strip()
@@ -316,6 +393,125 @@ def _build_qwen_submit_js(prompt: str, model: str = DEFAULT_QWEN_MODEL) -> str:
 """.strip()
 
 
+def _has_unclosed_code_fence(text: str) -> bool:
+    """Return True if *text* contains an opened markdown ``` fence without a closing fence."""
+    if not text or "```" not in text:
+        return False
+    in_fence = False
+    fence_len = 0
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.lstrip(" ")
+        if len(line) - len(stripped) > 3:
+            continue
+        if not in_fence:
+            if stripped.startswith("```"):
+                ticks = len(stripped) - len(stripped.lstrip("`"))
+                if "`" not in stripped[ticks:]:
+                    in_fence = True
+                    fence_len = ticks
+        else:
+            trimmed = stripped.rstrip()
+            if len(trimmed) >= fence_len and set(trimmed) == {"`"}:
+                in_fence = False
+                fence_len = 0
+    return in_fence
+
+
+def _poll_qwen_ws_reply(
+    ws: Any,
+    *,
+    call_id: int,
+    prev_count: int,
+    prev_reply: str,
+    url: str,
+    title: str,
+    used_model: str,
+    reply_timeout_s: float,
+    stable_ms: int,
+) -> dict[str, Any]:
+    """Shared stabilization poll loop for sync and split-lease Qwen CDP turns."""
+    deadline = time.monotonic() + float(reply_timeout_s)
+    stable_s = max(0.05, float(stable_ms) / 1000.0)
+    last_seen = ""
+    last_change = time.monotonic()
+
+    while time.monotonic() < deadline:
+        state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
+        call_id += 1
+        now = time.monotonic()
+        cur_count = int(state.get("assistantCount") or 0)
+        cur_reply = str(state.get("reply") or "").strip()
+        has_new_turn = cur_count > prev_count or (cur_reply and cur_reply != prev_reply)
+        has_unclosed_fence = _has_unclosed_code_fence(cur_reply)
+        still_generating = (
+            bool(state.get("generating"))
+            or bool(state.get("hasStreamingCodeBody"))
+            or has_unclosed_fence
+            or (has_new_turn and not state.get("hasPhaseAnswer") and not cur_reply)
+        )
+        streaming_incomplete = bool(state.get("streamingIncomplete")) and not bool(
+            state.get("hasFooterCopy")
+        )
+        if streaming_incomplete:
+            required_stable_s = max(
+                stable_s,
+                6.0 if state.get("hasPhaseAnswer") and not still_generating else 10.0,
+            )
+        else:
+            required_stable_s = stable_s
+
+        if has_new_turn and cur_reply and cur_reply != last_seen:
+            last_seen = cur_reply
+            last_change = now
+        elif still_generating:
+            last_change = now
+        elif (
+            last_seen
+            and last_seen != prev_reply
+            and not still_generating
+            and not _has_unclosed_code_fence(last_seen)
+            and (now - last_change) >= required_stable_s
+        ):
+            out: dict[str, Any] = {
+                "ok": True,
+                "app": "qwen",
+                "url": str(state.get("url") or url),
+                "title": str(state.get("title") or title),
+                "reply": last_seen,
+            }
+            if used_model:
+                out["model"] = used_model
+            return redact_secrets(out)
+        time.sleep(min(0.15, stable_s / 3.0))
+
+    state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
+    cur_reply = str(state.get("reply") or "").strip()
+    streaming_incomplete = bool(state.get("streamingIncomplete")) and not bool(
+        state.get("hasFooterCopy")
+    )
+    if (
+        cur_reply
+        and cur_reply != prev_reply
+        and not state.get("generating")
+        and not state.get("hasStreamingCodeBody")
+        and not streaming_incomplete
+        and not _has_unclosed_code_fence(cur_reply)
+    ):
+        out = {
+            "ok": True,
+            "app": "qwen",
+            "url": str(state.get("url") or url),
+            "title": str(state.get("title") or title),
+            "reply": cur_reply,
+            "recovered_on_deadline": True,
+        }
+        if used_model:
+            out["model"] = used_model
+        return redact_secrets(out)
+
+    raise UITimeoutError("UI_REPLY_TIMEOUT: Qwen reply did not stabilize before timeout")
+
+
 class QwenDesktopCdpAdapter:
     """Loopback CDP adapter for Qwen Desktop Electron (<webview>) chat roundtrips."""
 
@@ -381,75 +577,17 @@ class QwenDesktopCdpAdapter:
                     raise CdpProtocolError(str(submit_res.get("error") or "Failed to submit prompt to Qwen DOM"))
                 used_model = str(submit_res.get("selectedModel") or model or "").strip()
 
-                deadline = time.monotonic() + float(reply_timeout_s)
-                stable_s = max(0.05, float(stable_ms) / 1000.0)
-                last_seen = ""
-                last_change = time.monotonic()
-                first_answer_ts: float | None = None
-
-                while time.monotonic() < deadline:
-                    state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
-                    call_id += 1
-                    now = time.monotonic()
-                    cur_count = int(state.get("assistantCount") or 0)
-                    cur_reply = str(state.get("reply") or "").strip()
-                    has_new_turn = cur_count > prev_count or (cur_reply and cur_reply != prev_reply)
-                    if has_new_turn and cur_reply and first_answer_ts is None:
-                        first_answer_ts = now
-                    still_generating = bool(state.get("generating")) or (
-                        has_new_turn and not state.get("hasPhaseAnswer") and not cur_reply
-                    )
-                    streaming_incomplete = bool(state.get("streamingIncomplete")) and not bool(
-                        state.get("hasFooterCopy")
-                    )
-                    if streaming_incomplete:
-                        if state.get("hasPhaseAnswer") and not still_generating:
-                            required_stable_s = max(stable_s, 5.0)
-                        else:
-                            required_stable_s = max(stable_s, 10.0)
-                    else:
-                        required_stable_s = stable_s
-
-                    if has_new_turn and cur_reply and cur_reply != last_seen:
-                        last_seen = cur_reply
-                        last_change = now
-                    elif still_generating:
-                        last_change = now
-                    elif (
-                        last_seen
-                        and last_seen != prev_reply
-                        and not still_generating
-                        and (now - last_change) >= required_stable_s
-                    ):
-                        out = {
-                            "ok": True,
-                            "app": "qwen",
-                            "url": str(state.get("url") or selected.url),
-                            "title": str(state.get("title") or selected.title),
-                            "reply": last_seen,
-                        }
-                        if used_model:
-                            out["model"] = used_model
-                        return redact_secrets(out)
-                    time.sleep(min(0.15, stable_s / 3.0))
-
-                state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
-                call_id += 1
-                cur_reply = str(state.get("reply") or "").strip()
-                if cur_reply and cur_reply != prev_reply and not state.get("generating"):
-                    out = {
-                        "ok": True,
-                        "app": "qwen",
-                        "url": str(state.get("url") or selected.url),
-                        "title": str(state.get("title") or selected.title),
-                        "reply": cur_reply,
-                        "recovered_on_deadline": True,
-                    }
-                    if used_model:
-                        out["model"] = used_model
-                    return redact_secrets(out)
-
-                raise UITimeoutError("UI_REPLY_TIMEOUT: Qwen reply did not stabilize before timeout")
+                return _poll_qwen_ws_reply(
+                    ws,
+                    call_id=call_id,
+                    prev_count=prev_count,
+                    prev_reply=prev_reply,
+                    url=selected.url,
+                    title=selected.title,
+                    used_model=used_model,
+                    reply_timeout_s=reply_timeout_s,
+                    stable_ms=stable_ms,
+                )
         finally:
             self._busy_lock.release()
 
@@ -525,65 +663,17 @@ class QwenDesktopCdpAdapter:
         with ws_connect(
             ws_url, open_timeout=10.0, close_timeout=2.0, proxy=None, max_size=None
         ) as ws:
-            call_id = 1
-            deadline = time.monotonic() + float(reply_timeout_s)
-            stable_s = max(0.05, float(stable_ms) / 1000.0)
-            last_seen = ""
-            last_change = time.monotonic()
-            while time.monotonic() < deadline:
-                state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
-                call_id += 1
-                now = time.monotonic()
-                cur_count = int(state.get("assistantCount") or 0)
-                cur_reply = str(state.get("reply") or "").strip()
-                has_new_turn = cur_count > prev_count or (cur_reply and cur_reply != prev_reply)
-                still_generating = bool(state.get("generating")) or (
-                    has_new_turn and not state.get("hasPhaseAnswer") and not cur_reply
-                )
-                streaming_incomplete = bool(state.get("streamingIncomplete")) and not bool(state.get("hasFooterCopy"))
-                required_stable_s = (
-                    max(stable_s, 5.0 if state.get("hasPhaseAnswer") and not still_generating else 10.0)
-                    if streaming_incomplete
-                    else stable_s
-                )
-                if has_new_turn and cur_reply and cur_reply != last_seen:
-                    last_seen = cur_reply
-                    last_change = now
-                elif still_generating:
-                    last_change = now
-                elif (
-                    last_seen
-                    and last_seen != prev_reply
-                    and not still_generating
-                    and (now - last_change) >= required_stable_s
-                ):
-                    out: dict[str, Any] = {
-                        "ok": True,
-                        "app": "qwen",
-                        "url": str(state.get("url") or url),
-                        "title": str(state.get("title") or title),
-                        "reply": last_seen,
-                    }
-                    if used_model:
-                        out["model"] = used_model
-                    return redact_secrets(out)
-                time.sleep(min(0.2, stable_s / 3.0))
-
-            state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
-            cur_reply = str(state.get("reply") or "").strip()
-            if cur_reply and cur_reply != prev_reply and not state.get("generating"):
-                out = {
-                    "ok": True,
-                    "app": "qwen",
-                    "url": str(state.get("url") or url),
-                    "title": str(state.get("title") or title),
-                    "reply": cur_reply,
-                    "recovered_on_deadline": True,
-                }
-                if used_model:
-                    out["model"] = used_model
-                return redact_secrets(out)
-            raise UITimeoutError("UI_REPLY_TIMEOUT: Qwen reply did not stabilize before timeout")
+            return _poll_qwen_ws_reply(
+                ws,
+                call_id=1,
+                prev_count=prev_count,
+                prev_reply=prev_reply,
+                url=url,
+                title=title,
+                used_model=used_model,
+                reply_timeout_s=reply_timeout_s,
+                stable_ms=stable_ms,
+            )
 
     def read_desktop_chat(self, *, workspace_id: str) -> dict[str, Any]:
         """Read the open Qwen chat via CDP without sending a prompt or starting a chat."""

@@ -159,3 +159,213 @@ def test_desktop_author_blocks_mk1_mk7_and_escapes(tmp_path):
         "prompt": "hi",
     }, token="obs-tok")
     assert obs["error"]["code"] == -32002
+
+
+def test_gemini_new_chat_not_ready_falls_back_with_trailing_space(tmp_path):
+    from agent_mesh.gemini_desktop_ui_adapter import (
+        DesktopSessionProbe,
+        GeminiDesktopUIAdapter,
+        UIAdapterError,
+    )
+
+    class _FakeDriver:
+        def __init__(self) -> None:
+            self.submitted: list[str] = []
+            self.focused: int = 0
+            self.reply_calls = 0
+
+        def probe_session(self) -> DesktopSessionProbe:
+            return DesktopSessionProbe(visible_window_count=1, gemini_hwnd=321)
+
+        def try_activate_gemini(self) -> None:
+            return None
+
+        def focus_window(self, hwnd: int) -> bool:
+            self.focused += 1
+            return True
+
+        def is_window_focused(self, hwnd: int) -> bool:
+            return True
+
+        def read_chat_title(self, hwnd: int) -> str:
+            return "Active Chat"
+
+        def open_or_select_chat(self, hwnd: int, title_prefix: str) -> str:
+            raise UIAdapterError("New chat Edit was not ready within 10s")
+
+        def read_latest_reply(self, hwnd: int, *, use_markers: bool = True) -> str:
+            self.reply_calls += 1
+            return "prev" if self.reply_calls <= 2 else "Fallback OK"
+
+        def submit_prompt(self, hwnd: int, text: str) -> bool:
+            self.submitted.append(text)
+            return True
+
+        def is_reply_generating(self) -> bool:
+            return False
+
+    drv = _FakeDriver()
+    ui = GeminiDesktopUIAdapter(_FakeHandoffAdapter(tmp_path, tmp_path / "state"), tmp_path / "state", driver=drv)
+
+    ask_res = ui.ask_desktop_chat(
+        workspace_id="ws-fallback",
+        prompt="hello",
+        new_chat=True,
+        reply_timeout_s=3.0,
+        stable_ms=50,
+    )
+    assert ask_res["ok"] is True
+    assert ask_res["reply"] == "Fallback OK"
+    assert drv.submitted[-1] == "hello "
+    assert drv.focused >= 2
+
+    sub_res = ui.submit_desktop_chat(
+        workspace_id="ws-fallback",
+        prompt="hello2",
+        new_chat=True,
+    )
+    assert sub_res["chat_title"] == "Active Chat"
+    assert drv.submitted[-1] == "hello2 "
+
+
+def test_qwen_unclosed_fence_and_pre_copy_button_handling(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+    from agent_mesh.qwen_desktop_cdp_adapter import (
+        CdpTarget,
+        QwenDesktopCdpAdapter,
+        UITimeoutError,
+        _QWEN_READ_STATE_JS,
+        _has_unclosed_code_fence,
+    )
+
+    assert _has_unclosed_code_fence("```python\ndef f():\n    return") is True
+    assert _has_unclosed_code_fence("```python\ndef f():\n    return 1\n```") is False
+
+    # Verify _QWEN_READ_STATE_JS ignores code-block Copy button and reconstructs fences once done.
+    if shutil.which("node"):
+        node_probe = r"""
+        const fs = require('fs');
+        const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+        class El {
+          constructor(tag, cls, attrs, text) {
+            this.tagName = tag.toUpperCase();
+            this.className = cls || '';
+            this.attrs = attrs || {};
+            this.textContent = text || '';
+            this.childNodes = [];
+            this.parentElement = null;
+            this.nodeType = 1;
+          }
+          append(c) { c.parentElement = this; this.childNodes.push(c); return c; }
+          get children() { return this.childNodes; }
+          get innerText() { return this.childNodes.length ? this.childNodes.map(c => c.innerText).join('\n') : this.textContent; }
+          getAttribute(name) { return name === 'class' ? this.className : (this.attrs[name] ?? null); }
+          matchesSimple(sel) {
+            let rest = sel.trim();
+            const tag = /^[A-Za-z][\w-]*/.exec(rest);
+            if (tag) { if (this.tagName.toLowerCase() !== tag[0].toLowerCase()) return false; rest = rest.slice(tag[0].length); }
+            const classes = (this.className || '').split(/\s+/);
+            while (rest.startsWith('.')) {
+              const cls = /^\.([A-Za-z0-9_-]+)/.exec(rest);
+              if (!cls || !classes.includes(cls[1])) return false;
+              rest = rest.slice(cls[0].length);
+            }
+            while (rest.startsWith('[')) {
+              const box = /^\[([^\]]+)\]/.exec(rest);
+              if (!box) return false;
+              const b = box[1];
+              let ok = false, m;
+              if ((m = /^([A-Za-z0-9_-]+)="([^"]*)"$/.exec(b))) ok = this.getAttribute(m[1]) === m[2];
+              else if ((m = /^([A-Za-z0-9_-]+)\*="([^"]*)"$/.exec(b))) ok = String(this.getAttribute(m[1]) || '').includes(m[2]);
+              if (!ok) return false;
+              rest = rest.slice(box[0].length);
+            }
+            return rest.length === 0;
+          }
+          closest(sel) {
+            let n = this;
+            while (n) { if (n.matchesSimple(sel)) return n; n = n.parentElement; }
+            return null;
+          }
+          querySelectorAll(sel) {
+            const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+            const out = [];
+            const walk = (n) => { for (const c of n.childNodes) { if (parts.some(p => c.matchesSimple(p))) out.push(c); walk(c); } };
+            walk(this);
+            return out;
+          }
+          querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+        }
+        function evalScenario(streaming) {
+          const root = new El('div');
+          const turn = root.append(new El('div', 'qwen-chat-message-assistant'));
+          const ans = turn.append(new El('div', 'response-message-content phase-answer'));
+          const pre = ans.append(new El('pre', 'qwen-markdown-code'));
+          const hdr = pre.append(new El('div', 'qwen-markdown-code-header'));
+          hdr.append(new El('div', 'qwen-markdown-code-header-actions')).append(new El('button', 'qwen-markdown-code-header-action-item', {'aria-label': 'Копировать'}));
+          const body = pre.append(new El('div', streaming ? 'qwen-markdown-code-body qwen-markdown-code-body-streaming python' : 'qwen-markdown-code-body python'));
+          body.append(new El('code', '', {}, streaming ? 'def f():\n    return' : 'def f():\n    return 1'));
+          if (!streaming) turn.append(new El('button', '', {'aria-label': 'Копировать'}));
+          const document = { title: 'Qwen', querySelector: s => root.querySelector(s), querySelectorAll: s => root.querySelectorAll(s) };
+          const location = { href: 'https://chat.qwen.ai/' };
+          return eval(payload.js);
+        }
+        process.stdout.write(JSON.stringify({ streaming: evalScenario(true), done: evalScenario(false) }));
+        """
+        proc = subprocess.run(
+            ["node", "-e", node_probe],
+            input=json.dumps({"js": _QWEN_READ_STATE_JS}, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["streaming"]["hasFooterCopy"] is False
+        assert res["streaming"]["hasStreamingCodeBody"] is True
+        assert res["streaming"]["generating"] is True
+        assert res["done"]["hasFooterCopy"] is True
+        assert res["done"]["hasStreamingCodeBody"] is False
+        assert res["done"]["generating"] is False
+        assert "```python\ndef f():\n    return 1\n```" in res["done"]["reply"]
+
+    # Also verify Python poll rejects incomplete unclosed fence on deadline.
+    clock = [0.0]
+    monkeypatch.setattr("agent_mesh.qwen_desktop_cdp_adapter.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("agent_mesh.qwen_desktop_cdp_adapter.time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    class _FakeWS:
+        def __init__(self, states):
+            self.states = list(states)
+            self.sent = []
+            self.last = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+        def recv(self, timeout=None):
+            if self.states:
+                self.last = self.states.pop(0)
+            return json.dumps({"id": self.sent[-1]["id"], "result": {"result": {"type": "object", "value": self.last}}})
+
+    target = CdpTarget(id="wv", target_type="webview", title="Qwen", url="https://chat.qwen.ai/", ws_url="ws://127.0.0.1:9229/wv")
+    monkeypatch.setattr("agent_mesh.qwen_desktop_cdp_adapter.discover_cdp_targets", lambda *a, **kw: [target])
+    monkeypatch.setattr("agent_mesh.qwen_desktop_cdp_adapter.select_qwen_cdp_target", lambda ts: ts[0])
+    ws = _FakeWS([
+        {"assistantCount": 0, "reply": "", "generating": False},
+        {"ok": True, "method": "button", "prevTurns": 0},
+        {"assistantCount": 1, "reply": "```python\ndef f():\n    return", "hasPhaseAnswer": True, "hasFooterCopy": False, "hasStreamingCodeBody": True, "streamingIncomplete": True, "generating": False},
+    ])
+    monkeypatch.setattr("agent_mesh.qwen_desktop_cdp_adapter.ws_connect", lambda *a, **kw: ws)
+    try:
+        QwenDesktopCdpAdapter().ask_desktop_chat(workspace_id="ws", prompt="hi", reply_timeout_s=1.0, stable_ms=50)
+        raise AssertionError("Expected UITimeoutError on unclosed fence")
+    except UITimeoutError:
+        pass

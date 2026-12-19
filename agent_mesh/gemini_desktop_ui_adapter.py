@@ -597,6 +597,20 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         }
         elseif ($cmd -eq 'open_chat') {
             $hwnd = [int64]$req.hwnd
+            if (-not ('Win32UiaWin' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Win32UiaWin {
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+'@
+            }
+            if ([Win32UiaWin]::IsIconic([IntPtr]$hwnd)) {
+                [Win32UiaWin]::ShowWindow([IntPtr]$hwnd, 9) | Out-Null
+                Start-Sleep -Milliseconds 150
+            }
             $w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
             $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,
                 (New-Object System.Windows.Automation.PropertyCondition(
@@ -611,7 +625,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             }
             $script:RootCache.Remove([string]$hwnd)
             $script:EditCache.Remove([string]$hwnd)
-            $readyDeadline = [DateTime]::UtcNow.AddSeconds(3)
+            $readyDeadline = [DateTime]::UtcNow.AddSeconds(10)
             $editReady = $false
             do {
                 try {
@@ -621,7 +635,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     Start-Sleep -Milliseconds 100
                 }
             } while ([DateTime]::UtcNow -lt $readyDeadline)
-            if (-not $editReady) { throw 'New chat Edit was not ready within 3s' }
+            if (-not $editReady) { throw 'New chat Edit was not ready within 10s' }
             Write-JsonLine @{ ok = $true; id = $reqId }
         }
         elseif ($cmd -eq 'submit') {
@@ -1196,10 +1210,12 @@ class Win32UIADriver:
         return str(data.get("title") or "").strip()
 
     def open_or_select_chat(self, hwnd: int, title_prefix: str) -> str:
+        if os.name == "nt":
+            _win32_focus_hwnd(int(hwnd))
         cur = self.read_chat_title(hwnd)
         if title_prefix in cur:
             return cur
-        self._worker.call({"cmd": "open_chat", "hwnd": int(hwnd)}, timeout_s=15.0)
+        self._worker.call({"cmd": "open_chat", "hwnd": int(hwnd)}, timeout_s=20.0)
         return self.read_chat_title(hwnd)
 
     def submit_prompt(self, hwnd: int, text: str) -> bool | None:
@@ -1504,6 +1520,38 @@ class GeminiDesktopUIAdapter:
                 "posted_receipt": posted,
             }
 
+    @staticmethod
+    def _is_not_ready_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "not ready" in msg or "edit element not found" in msg
+
+    def _submit_with_new_chat_fallback(
+        self,
+        hwnd: int,
+        *,
+        prompt: str,
+        title_prefix: str,
+        new_chat: bool,
+    ) -> tuple[str, str, str, bool | None]:
+        """Try open/submit once; on 'not ready', retry once on active chat with trailing space."""
+        try:
+            if new_chat:
+                self.driver.focus_window(hwnd)
+                chat_title = self.ensure_test_chat(hwnd, title_prefix)
+            else:
+                chat_title = self.driver.read_chat_title(hwnd)
+            prev_reply = self.driver.read_latest_reply(hwnd)
+            clear_verified = self.submit_prompt_text(hwnd, prompt)
+            return prompt, chat_title, prev_reply, clear_verified
+        except UIAdapterError as exc:
+            if not self._is_not_ready_error(exc):
+                raise
+            retry_prompt = prompt if prompt.endswith(" ") else (prompt + " ")
+            chat_title = self.driver.read_chat_title(hwnd)
+            prev_reply = self.driver.read_latest_reply(hwnd)
+            clear_verified = self.submit_prompt_text(hwnd, retry_prompt)
+            return retry_prompt, chat_title, prev_reply, clear_verified
+
     def ask_desktop_chat(
         self,
         *,
@@ -1520,13 +1568,12 @@ class GeminiDesktopUIAdapter:
         assert_safe_for_ui(prompt)
         with self.acquire_input_lease(owner_tag=workspace_id):
             hwnd = self.ensure_window_ready()
-            chat_title = (
-                self.ensure_test_chat(hwnd, title_prefix)
-                if new_chat
-                else self.driver.read_chat_title(hwnd)
+            used_prompt, chat_title, prev_reply, clear_verified = self._submit_with_new_chat_fallback(
+                hwnd,
+                prompt=prompt,
+                title_prefix=title_prefix,
+                new_chat=new_chat,
             )
-            prev_reply = self.driver.read_latest_reply(hwnd)
-            clear_verified = self.submit_prompt_text(hwnd, prompt)
             stall_s = max(45.0, min(float(reply_timeout_s) * 0.8, 100.0))
             reply = self.poll_reply(
                 hwnd,
@@ -1537,7 +1584,7 @@ class GeminiDesktopUIAdapter:
             )
             retried_on_refusal = False
             if _is_gemini_refusal_reply(reply):
-                retry_prompt = prompt + " "
+                retry_prompt = used_prompt + " "
                 if not self.driver.focus_window(hwnd):
                     raise UIUserInterruptedError("USER_INPUT_INTERRUPTED: unable to focus Gemini window on retry")
                 edit_fn = getattr(self.driver, "edit_and_resubmit_prompt", None)
@@ -1579,13 +1626,12 @@ class GeminiDesktopUIAdapter:
         assert_safe_for_ui(prompt)
         with self.acquire_input_lease(owner_tag=workspace_id):
             hwnd = self.ensure_window_ready()
-            chat_title = (
-                self.ensure_test_chat(hwnd, title_prefix)
-                if new_chat
-                else self.driver.read_chat_title(hwnd)
+            _, chat_title, prev_reply, clear_verified = self._submit_with_new_chat_fallback(
+                hwnd,
+                prompt=prompt,
+                title_prefix=title_prefix,
+                new_chat=new_chat,
             )
-            prev_reply = self.driver.read_latest_reply(hwnd)
-            clear_verified = self.submit_prompt_text(hwnd, prompt)
         return {
             "hwnd": hwnd,
             "chat_title": chat_title,
