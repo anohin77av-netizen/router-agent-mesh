@@ -369,3 +369,25 @@ def test_qwen_unclosed_fence_and_pre_copy_button_handling(monkeypatch, tmp_path)
         raise AssertionError("Expected UITimeoutError on unclosed fence")
     except UITimeoutError:
         pass
+
+
+def test_extract_code_blocks_strips_qwen_dom_line_number_gutter():
+    from agent_mesh.desktop_code_pipeline import extract_code_blocks
+
+    dom_text = (
+        'python\n1\n2\n3\n4\n'
+        '"""Doc."""\n'
+        'from\u00a0__future__\u00a0import\u00a0annotations\n'
+        'def\u00a0f()\u00a0->\u00a0int:\n'
+        '\u00a0\u00a0\u00a0\u00a0return\u00a01'
+    )
+    blocks = extract_code_blocks(dom_text, language="python")
+    assert len(blocks) == 1
+    assert blocks[0] == '"""Doc."""\nfrom __future__ import annotations\ndef f() -> int:\n    return 1'
+    assert "\u00a0" not in blocks[0]
+    assert not blocks[0].startswith("1\n")
+
+    comment_text = "python\n1\n2\n# comment\ndef g():\n    return 2"
+    blocks_comment = extract_code_blocks(comment_text, language="python")
+    assert len(blocks_comment) == 1
+    assert blocks_comment[0] == "# comment\ndef g():\n    return 2"

@@ -87,6 +87,7 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                 "reasoning_effort": {"type": "string", "enum": ["none", "low", "medium", "high", "xhigh", "max"]},
                 "deadline_s": {"type": "number", "minimum": 5, "maximum": 3600, "default": 120},
                 "board_mcp": {"type": "boolean", "default": False},
+                "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                 "feedback_envelope": {"type": "boolean", "default": False},
                 "tasks": {
                     "type": "array",
@@ -105,6 +106,7 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                             "reasoning_effort": {"type": "string"},
                             "deadline_s": {"type": "number"},
                             "board_mcp": {"type": "boolean"},
+                            "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                         },
                         "required": ["profile_id", "prompt"],
                     },
@@ -1074,7 +1076,7 @@ class RouterBusMcpServer:
                     "read_only": bool(item.get("read_only", True)),
                     "mode": mode_val,
                 }
-                for key in ("worktree_path", "operation", "session_id", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles"):
+                for key in ("worktree_path", "operation", "session_id", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles", "allow_fs_read"):
                     if item.get(key) is not None:
                         data_part[key] = item[key]
                 rpc_meta: dict[str, Any] = {"delegationDepth": next_depth, "ownerId": caller_owner}

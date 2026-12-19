@@ -212,8 +212,13 @@ def extract_code_blocks(markdown_text: str, language: str | None = None) -> list
             start_idx += 1
         if start_idx + 1 < len(dom_lines) and dom_lines[start_idx].strip().lower() in {"python", "py"}:
             body_lines = dom_lines[start_idx + 1 :]
+            gutter_n = 0
+            while gutter_n < len(body_lines) and body_lines[gutter_n].strip() == str(gutter_n + 1):
+                gutter_n += 1
+            if gutter_n:
+                body_lines = body_lines[gutter_n:]
             first_code = next((ln.lstrip() for ln in body_lines if ln.strip()), "")
-            if first_code.startswith(("import ", "from ", "def ", "class ", "async def ", "@", '"""')):
+            if first_code.startswith(("import ", "from ", "def ", "class ", "async def ", "@", '"""', "'''", "#")):
                 body = "\n".join(body_lines)
                 if body.strip():
                     blocks.append(body)

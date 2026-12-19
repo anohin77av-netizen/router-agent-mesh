@@ -1248,7 +1248,8 @@ class AcpContractGuard:
                 if self.state_dir is not None:
                     audit_path = self.state_dir / "acp_child_tool_audit.jsonl"
                     audit_path.parent.mkdir(parents=True, exist_ok=True)
-                    audit_path.touch(exist_ok=True)
+                    with open(audit_path, "a", encoding="utf-8"):
+                        pass
                     set_audit_ctx = getattr(client, "set_turn_audit_context", None)
                     if callable(set_audit_ctx):
                         set_audit_ctx(
@@ -1354,6 +1355,11 @@ class AcpContractGuard:
                                 except OSError:
                                     continue
                     turn_receipt = {}
+                    audit_errors_before = (
+                        int(getattr(client, "_audit_write_errors", 0))
+                        if self.state_dir is not None
+                        else 0
+                    )
                     try:
                         turn_receipt = client.prompt(
                             req.prompt,
@@ -1363,6 +1369,13 @@ class AcpContractGuard:
                             cancel_event=cancel_event,
                             **receipt_options,
                         )
+                        if self.state_dir is not None:
+                            audit_errors_after = int(getattr(client, "_audit_write_errors", 0))
+                            if audit_errors_after > audit_errors_before:
+                                raise RuntimeError(
+                                    "ACP child tool audit log write failed during turn "
+                                    f"({audit_errors_after - audit_errors_before} error(s))"
+                                )
                     except Exception:
                         if breach:
                             raise UnconfirmedTurnError() from None

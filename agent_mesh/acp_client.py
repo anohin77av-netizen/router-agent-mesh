@@ -83,6 +83,7 @@ _PROTECTED_ENV_KEYS = frozenset(
         "ROUTER_V6_GATEWAY_TOKEN_FILE",
         "ROUTER_V6_SHARED_MCP_TOKEN",
         "ROUTER_ACP_CLEAN_READONLY",
+        "CLAUDE_CODE_SAFE_MODE",
         AUTO_COMPACT_OVERRIDE_ENV,
     }
 )
@@ -396,6 +397,7 @@ class AcpClient:
         self._native_read_only = self._is_native_acp and not self._allow_write
         self._clean_read_only = bool(clean_read_only)
         self._turn_audit_context: dict[str, Any] | None = None
+        self._audit_write_errors = 0
         eff_permission_policy = dict(self.profile.permissions_policy)
         eff_change_scope = tuple(allowed_change_scope)
         if self._allow_write:
@@ -475,18 +477,35 @@ class AcpClient:
         ):
             child_env.pop(name, None)
         child_env.update(MESH_ROLE="worker", MESH_LEAF="1", ROUTER_V6_DELEGATION_DEPTH="1")
+        effective_argv = list(self.profile.argv)
         if self._clean_read_only:
             child_env["ROUTER_ACP_CLEAN_READONLY"] = "1"
             if self.profile.id == "claude_acp":
                 child_env.setdefault("CLAUDE_PROJECT_DIR", str(self.workspace))
+                child_env["CLAUDE_CODE_SAFE_MODE"] = "1"
             elif self.profile.id == "codex_acp":
                 child_env.setdefault("CODEX_CONFIG", json.dumps({"features": {"hooks": False}}))
+            elif self.profile.id == "agy_acp":
+                normalized_argv: list[str] = []
+                skip_next = False
+                for arg in effective_argv:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if arg == "--include-default-customizations":
+                        skip_next = True
+                        continue
+                    if arg.startswith("--include-default-customizations="):
+                        continue
+                    normalized_argv.append(arg)
+                normalized_argv.append("--include-default-customizations=false")
+                effective_argv = normalized_argv
         if self.auto_compact_override is not None:
             child_env[AUTO_COMPACT_OVERRIDE_ENV] = self.auto_compact_override
         self.server = GuardianControlServer(
             session_id=session_id,
             run_dir=self.run_dir,
-            argv=self.profile.argv,
+            argv=effective_argv,
             cwd=self.workspace,
             env=worker_env(child_env),
             session_budget_s=self.session_budget_s,
@@ -661,6 +680,7 @@ class AcpClient:
             turn_cbs.append(entry)
         run_dir = getattr(self, "run_dir", None)
         if run_dir is not None:
+            log_path: Path | None = None
             try:
                 log_path = Path(run_dir) / "client_callbacks.jsonl"
                 log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -668,10 +688,15 @@ class AcpClient:
                     fh.write(json.dumps(entry, ensure_ascii=True, default=str) + "\n")
                     fh.flush()
             except (OSError, TypeError, ValueError):
-                pass
+                logger.warning(
+                    "Failed to append ACP client callback record to %s",
+                    log_path or run_dir,
+                    exc_info=True,
+                )
         audit_ctx = getattr(self, "_turn_audit_context", None)
         audit_log_path = audit_ctx.get("audit_log_path") if isinstance(audit_ctx, dict) else None
         if audit_log_path is not None:
+            audit_path: Path | None = None
             try:
                 decision = (
                     "allow"
@@ -698,7 +723,12 @@ class AcpClient:
                     fh.write(json.dumps(audit_row, ensure_ascii=True, default=str) + "\n")
                     fh.flush()
             except (OSError, TypeError, ValueError):
-                pass
+                self._audit_write_errors += 1
+                logger.warning(
+                    "Failed to append ACP child tool audit record to %s",
+                    audit_path or audit_log_path,
+                    exc_info=True,
+                )
 
     def _handle_callback(self, request: dict[str, Any]) -> dict[str, Any]:
         if self._native_read_only and request.get("method") == "fs/write_text_file":
