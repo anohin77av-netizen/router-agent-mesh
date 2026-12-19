@@ -9,7 +9,6 @@ from typing import Any
 from agent_mesh.acp_contract_guard import AcpContractGuard
 from agent_mesh.acp_pipeline_orchestrator import WarmAcpDispatcher
 from agent_mesh.authority_bridge import MeshV7AuthorityBridge
-from agent_mesh.contracts.capability_catalog import CapabilityCatalog
 from agent_mesh.contracts.execution_contracts import AuthorityMode
 from agent_mesh.gateway_contract_hook import GatewayContractHook
 from agent_mesh.session_pool import AcpSessionPool
