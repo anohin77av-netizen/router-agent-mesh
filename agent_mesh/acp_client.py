@@ -355,6 +355,12 @@ class AcpSessionNotFoundError(AcpClientError):
     """Raised when ACP reports a nonexistent sessionId (-32002 agy/qwen, or -32603 FS_NOT_FOUND grok)."""
 
 
+_CODEX_HOOK_FEATURE_KEYS = frozenset({"hooks", "codex_hooks"})
+_CODEX_TOP_LEVEL_STRIP_KEYS = frozenset(
+    {"features", "hooks", "codex_hooks", "features.hooks", "features.codex_hooks"}
+)
+
+
 def clean_codex_config(ambient: str | None) -> str:
     """CODEX_CONFIG for clean read-only mode: keep the operator's other settings, force hooks off.
 
@@ -369,8 +375,22 @@ def clean_codex_config(ambient: str | None) -> str:
         if isinstance(parsed, dict):
             base = parsed
     features = base.get("features")
-    merged = {k: v for k, v in base.items() if k not in ("features", "features.hooks", "hooks")}
-    merged["features"] = {**(features if isinstance(features, dict) else {}), "hooks": False}
+    merged = {
+        k: v
+        for k, v in base.items()
+        if k.lower() not in _CODEX_TOP_LEVEL_STRIP_KEYS
+    }
+    clean_features = (
+        {
+            k: v
+            for k, v in features.items()
+            if k.lower() not in _CODEX_HOOK_FEATURE_KEYS
+        }
+        if isinstance(features, dict)
+        else {}
+    )
+    clean_features["hooks"] = False
+    merged["features"] = clean_features
     try:
         return json.dumps(merged, allow_nan=False)
     except (ValueError, RecursionError):
@@ -514,9 +534,15 @@ class AcpClient:
                     child_env.pop(existing_key, None)
                 child_env["CLAUDE_CODE_SAFE_MODE"] = "1"
             elif self.profile.id == "codex_acp":
-                raw_codex_cfg: str | None = None
-                for existing_key in [k for k in child_env if k.upper() == "CODEX_CONFIG"]:
-                    raw_codex_cfg = child_env.pop(existing_key)
+                exact_codex_cfg = child_env.pop("CODEX_CONFIG", None)
+                fallback_codex_cfg: str | None = None
+                for existing_key in sorted(k for k in child_env if k.upper() == "CODEX_CONFIG"):
+                    val = child_env.pop(existing_key)
+                    if fallback_codex_cfg is None:
+                        fallback_codex_cfg = val
+                raw_codex_cfg = (
+                    exact_codex_cfg if exact_codex_cfg is not None else fallback_codex_cfg
+                )
                 child_env["CODEX_CONFIG"] = clean_codex_config(raw_codex_cfg)
             elif self.profile.id == "agy_acp":
                 normalized_argv: list[str] = []

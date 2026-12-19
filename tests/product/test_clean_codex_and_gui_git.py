@@ -313,6 +313,70 @@ def test_clean_codex_config_normalizes_case_colliding_env_overrides(tmp_path, mo
 
 
 @pytest.mark.parametrize(
+    "ambient",
+    [
+        '{"model": "x", "features": {"codex_hooks": true, "other": 1}}',
+        '{"model": "x", "features": {"CODEX_HOOKS": true, "hooks": true, "other": 1}}',
+        '{"model": "x", "features.codex_hooks": true, "codex_hooks": true, "features": {"other": 1}}',
+        '{"model": "x", "FEATURES": {"hooks": true}, "features": {"other": 1}}',
+    ],
+)
+def test_codex_hooks_alias_and_case_variants_are_stripped(ambient):
+    result = merged(ambient)
+    assert result == {"model": "x", "features": {"hooks": False, "other": 1}}
+    blocked_top = {"codex_hooks", "features.codex_hooks", "hooks", "features.hooks"}
+    assert not any(k.lower() in blocked_top for k in result)
+    assert "codex_hooks" not in {k.lower() for k in result["features"]}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX case-sensitive environment keys")
+def test_exact_uppercase_codex_config_wins_over_lowercase_ambient_key(tmp_path, monkeypatch):
+    _CaptureGuardianServer.captured.clear()
+    monkeypatch.setattr(acp_client_mod, "GuardianControlServer", _CaptureGuardianServer)
+    monkeypatch.setattr(acp_client_mod, "GuardianControlClient", _CaptureGuardianClient)
+    monkeypatch.delenv("CODEX_CONFIG", raising=False)
+    monkeypatch.delenv("codex_config", raising=False)
+    monkeypatch.setenv("CODEX_CONFIG", '{"model": "canonical", "features": {"codex_hooks": true}}')
+    monkeypatch.setenv("codex_config", '{"model": "shadow", "features": {"hooks": true}}')
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    AcpClient(
+        profile=get_profile_by_id("codex_acp"),
+        run_dir=tmp_path / "run",
+        workspace=workspace,
+        clean_read_only=True,
+    ).start()
+    child_env = _CaptureGuardianServer.captured[-1]["env"]
+    assert [k for k in child_env if k.upper() == "CODEX_CONFIG"] == ["CODEX_CONFIG"]
+    assert json.loads(child_env["CODEX_CONFIG"]) == {
+        "model": "canonical",
+        "features": {"hooks": False},
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX case-sensitive environment keys")
+def test_empty_exact_codex_config_does_not_fall_back_to_lowercase(tmp_path, monkeypatch):
+    _CaptureGuardianServer.captured.clear()
+    monkeypatch.setattr(acp_client_mod, "GuardianControlServer", _CaptureGuardianServer)
+    monkeypatch.setattr(acp_client_mod, "GuardianControlClient", _CaptureGuardianClient)
+    monkeypatch.delenv("CODEX_CONFIG", raising=False)
+    monkeypatch.delenv("codex_config", raising=False)
+    monkeypatch.setenv("CODEX_CONFIG", "")
+    monkeypatch.setenv("codex_config", '{"model": "shadow", "features": {"hooks": true}}')
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    AcpClient(
+        profile=get_profile_by_id("codex_acp"),
+        run_dir=tmp_path / "run",
+        workspace=workspace,
+        clean_read_only=True,
+    ).start()
+    child_env = _CaptureGuardianServer.captured[-1]["env"]
+    assert [k for k in child_env if k.upper() == "CODEX_CONFIG"] == ["CODEX_CONFIG"]
+    assert json.loads(child_env["CODEX_CONFIG"]) == {"features": {"hooks": False}}
+
+
+@pytest.mark.parametrize(
     "bad_ptr",
     [
         r"\\attacker\share\repo",
