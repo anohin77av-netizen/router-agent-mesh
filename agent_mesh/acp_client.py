@@ -355,6 +355,28 @@ class AcpSessionNotFoundError(AcpClientError):
     """Raised when ACP reports a nonexistent sessionId (-32002 agy/qwen, or -32603 FS_NOT_FOUND grok)."""
 
 
+def clean_codex_config(ambient: str | None) -> str:
+    """CODEX_CONFIG for clean read-only mode: keep the operator's other settings, force hooks off.
+
+    The adapter reads this JSON at startup, so an ambient value must never leave hooks enabled.
+    """
+    base: dict[str, Any] = {}
+    if ambient:
+        try:
+            parsed = json.loads(ambient)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            base = parsed
+    features = base.get("features")
+    merged = {k: v for k, v in base.items() if k not in ("features", "features.hooks", "hooks")}
+    merged["features"] = {**(features if isinstance(features, dict) else {}), "hooks": False}
+    try:
+        return json.dumps(merged, allow_nan=False)
+    except (ValueError, RecursionError):
+        return '{"features":{"hooks":false}}'
+
+
 class AcpClient:
     """Client driving an external ACP CLI under GuardianControl supervision."""
 
@@ -484,7 +506,7 @@ class AcpClient:
                 child_env.setdefault("CLAUDE_PROJECT_DIR", str(self.workspace))
                 child_env["CLAUDE_CODE_SAFE_MODE"] = "1"
             elif self.profile.id == "codex_acp":
-                child_env.setdefault("CODEX_CONFIG", json.dumps({"features": {"hooks": False}}))
+                child_env["CODEX_CONFIG"] = clean_codex_config(child_env.get("CODEX_CONFIG"))
             elif self.profile.id == "agy_acp":
                 normalized_argv: list[str] = []
                 skip_next = False

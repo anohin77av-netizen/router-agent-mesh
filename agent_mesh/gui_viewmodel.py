@@ -15,9 +15,11 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any, Sequence
@@ -75,6 +77,104 @@ _VALID_PROVENANCES = frozenset(
         "independently_verified",
     }
 )
+
+
+# Agents can write to their own worktrees, so git must not run anything from repository settings.
+_GIT_FLAGS = ("-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.allow=never")
+
+
+def _git_env() -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C",
+    }
+    if os.environ.get("SYSTEMROOT"):
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    return env
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """Return True for POSIX symlinks and Windows symlinks/junctions/reparse points."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if path.is_symlink():
+            return True
+        is_junction_fn = getattr(path, "is_junction", None)
+        if callable(is_junction_fn) and bool(is_junction_fn()):
+            return True
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag))
+
+
+def _git_marker(path: Path) -> str:
+    """Read a bounded (<=16 KiB) UTF-8 git pointer file; callers catch ValueError/OSError."""
+    if _is_link_or_reparse(path) or not path.is_file():
+        return ""
+    with path.open("rb") as stream:
+        raw = stream.read(16385)
+    return raw.decode("utf-8").strip() if len(raw) <= 16384 else ""
+
+
+def _trusted_worktree_root(workspace: Path) -> Path | None:
+    marker = workspace / ".git"
+    try:
+        if _is_link_or_reparse(marker):
+            return None
+        if marker.is_dir():
+            root = marker / "worktrees"
+        else:
+            text = _git_marker(marker)
+            if not text.startswith("gitdir: "):
+                return None
+            gitdir = (workspace / text[8:].strip()).resolve(strict=True)
+            root = gitdir.parent if gitdir.parent.name == "worktrees" else gitdir / "worktrees"
+        return None if _is_link_or_reparse(root) else root.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _worktree_is_trusted(entry: Path, wt_root: Path, trusted: Path | None) -> bool:
+    """Check the worktree marker, repository registration, and commondir."""
+    try:
+        if trusted is None or _is_link_or_reparse(wt_root) or _is_link_or_reparse(entry):
+            return False
+        resolved_entry = entry.resolve(strict=True)
+        if resolved_entry.parent != wt_root.resolve(strict=True):
+            return False
+        if resolved_entry.name != entry.name:
+            return False
+        marker = entry / ".git"
+        text = _git_marker(marker)
+        if not text.startswith("gitdir: "):
+            return False
+        target = entry / text[8:].strip()
+        if _is_link_or_reparse(target):
+            return False
+        gitdir = target.resolve(strict=True)
+        if gitdir.parent != trusted:
+            return False
+        commondir_file = gitdir / "commondir"
+        if commondir_file.exists() or _is_link_or_reparse(commondir_file):
+            common_text = _git_marker(commondir_file)
+            if not common_text or (gitdir / common_text).resolve(strict=True) != trusted.parent:
+                return False
+        back = _git_marker(gitdir / "gitdir")
+        return bool(back) and (gitdir / back).resolve(strict=True) == marker.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 class PaginationError(ValueError):
@@ -2070,20 +2170,54 @@ class MeshGuiObserverReader:
 
         now_wall = time.time()
         wt_root = self.workspace / ".worktrees"
-        if not wt_root.is_dir():
+        try:
+            if not wt_root.is_dir():
+                return {"supported": True, "availability": "empty", "worktrees": [], "observed_at": now_wall}
+            entries = sorted(wt_root.iterdir())
+        except OSError:
             return {"supported": True, "availability": "empty", "worktrees": [], "observed_at": now_wall}
         items: list[dict[str, Any]] = []
-        for entry in sorted(wt_root.iterdir()):
-            if not entry.is_dir() or len(items) >= 24:
+        trusted = _trusted_worktree_root(self.workspace)
+        for entry in entries:
+            if len(items) >= 24:
+                break
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
                 continue
             status_txt = ""
             diff_stat = ""
+            safe_name = _scrub_string(entry.name, extra_secrets=self._extra_secrets)
+            if not _worktree_is_trusted(entry, wt_root, trusted):
+                items.append({"name": safe_name, "status": "untrusted worktree: git not run", "diff_stat": ""})
+                continue
             try:
-                st = subprocess.run(["git", "-C", str(entry), "status", "--short"], capture_output=True, text=True, timeout=3, check=False)
-                df = subprocess.run(["git", "-C", str(entry), "diff", "--stat"], capture_output=True, text=True, timeout=3, check=False)
-                status_txt = _scrub_string((st.stdout or "").strip()[:1024], extra_secrets=self._extra_secrets)
-                diff_stat = _scrub_string((df.stdout or "").strip()[:1024], extra_secrets=self._extra_secrets)
+                st = subprocess.run(
+                    ["git", *_GIT_FLAGS, "-C", str(entry), "status", "--short"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3,
+                    check=False,
+                    env=_git_env(),
+                )
+                df = subprocess.run(
+                    ["git", *_GIT_FLAGS, "-C", str(entry), "diff", "--stat", "--no-ext-diff", "--no-textconv"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3,
+                    check=False,
+                    env=_git_env(),
+                )
+                if st.returncode or df.returncode:
+                    raise RuntimeError("git read failed")
+                status_txt = _scrub_string((st.stdout or "").strip(), extra_secrets=self._extra_secrets)[:1024]
+                diff_stat = _scrub_string((df.stdout or "").strip(), extra_secrets=self._extra_secrets)[:1024]
             except Exception:
-                pass
-            items.append({"name": entry.name, "status": status_txt, "diff_stat": diff_stat})
+                status_txt = "git status or diff unavailable"
+            items.append({"name": safe_name, "status": status_txt, "diff_stat": diff_stat})
         return {"supported": True, "availability": "available" if items else "empty", "worktrees": items, "observed_at": now_wall}
