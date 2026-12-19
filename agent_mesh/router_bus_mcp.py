@@ -528,7 +528,7 @@ class RouterBusMcpServer:
     ) -> None:
         self._view = os.getenv("MESH_MCP_VIEW", "full").strip().lower()
         if self._view not in mcp_view.VALID_VIEWS:
-            raise ValueError("MESH_MCP_VIEW must be agent, minimal, structured or full")
+            raise ValueError("invalid MESH_MCP_VIEW")
         self._hide_operator_only = os.getenv("MESH_MCP_HIDE_OPERATOR_ONLY", "").strip().lower() in {
             "1",
             "true",
@@ -1204,13 +1204,18 @@ class RouterBusMcpServer:
             calls = arguments.get("calls")
             if not isinstance(calls, list) or not 1 <= len(calls) <= 16:
                 raise ValueError("calls must be a non-empty list of 1..16 call objects")
-            results: list[dict[str, Any]] = []
-            ok_count = 0
-            err_count = 0
-            call_metadata = {k: v for k, v in (meta or {}).items() if k != "authorization"}
+            from .batch_outcome import classify
+
+            # Validate the entire envelope before the first potentially mutating call.
             for idx, entry in enumerate(calls):
-                if not isinstance(entry, dict) or not isinstance(entry.get("canonical_id"), str) or not isinstance(entry.get("arguments"), dict):
-                    raise ValueError(f"calls[{idx}] requires canonical_id and arguments object")
+                if (not isinstance(entry, dict) or not isinstance(entry.get("canonical_id"), str)
+                        or not entry["canonical_id"].strip() or not isinstance(entry.get("arguments"), dict)
+                        or not isinstance(entry.get("metadata", {}), dict)):
+                    raise ValueError(f"calls[{idx}] requires canonical_id, arguments and optional metadata object")
+            results: list[dict[str, Any]] = []
+            counts = {"ok": 0, "error": 0, "pending": 0, "unknown": 0}
+            call_metadata = {k: v for k, v in (meta or {}).items() if k != "authorization"}
+            for entry in calls:
                 item_meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
                 rpc = {
                     "jsonrpc": "2.0",
@@ -1222,20 +1227,26 @@ class RouterBusMcpServer:
                         "metadata": {**call_metadata, **item_meta},
                     },
                 }
-                gw_res = self._post_gateway(
-                    rpc,
-                    extra_headers=extra_headers,
-                    authorization_header=caller_auth_header,
-                    hop_header=hop_token,
-                )
-                if isinstance(gw_res, dict) and gw_res.get("error"):
-                    err_count += 1
-                    results.append({"canonical_id": entry["canonical_id"], "ok": False, "error": gw_res["error"]})
+                try:
+                    gw_res = self._post_gateway(
+                        rpc, extra_headers=extra_headers,
+                        authorization_header=caller_auth_header, hop_header=hop_token,
+                    )
+                except (OSError, ValueError) as exc:
+                    gw_res = None
+                    detail = {"error": {"code": type(exc).__name__}}
                 else:
-                    ok_count += 1
-                    res_body = gw_res.get("result") if isinstance(gw_res, dict) else gw_res
-                    results.append({"canonical_id": entry["canonical_id"], "ok": True, "result": res_body})
-            return {"ok_count": ok_count, "error_count": err_count, "results": results}
+                    detail = {"error": {"code": "INVALID_RESPONSE"}}
+                outcome = "unknown"
+                if isinstance(gw_res, dict) and gw_res.get("error") is not None:
+                    outcome, detail = "error", {"error": gw_res["error"]}
+                elif isinstance(gw_res, dict) and "result" in gw_res:
+                    body = gw_res["result"]
+                    outcome, detail = classify(body), {"result": body}
+                counts[outcome] += 1
+                results.append({"canonical_id": entry["canonical_id"], "ok": outcome == "ok",
+                                "outcome": outcome, **detail})
+            return {**{k + "_count": v for k, v in counts.items()}, "results": results}
 
         if name == "isolated_worktree_task":
             next_depth = self._check_recursion_guard(principal=principal, hop_token=hop_token)
@@ -1504,7 +1515,7 @@ class RouterBusMcpServer:
                     tools,
                     self._pins,
                     hide_operator_only=(self._hide_operator_only or self._view in {"minimal", "orchestrator"}),
-                    preserve_tools=mcp_view._ORCHESTRATOR_CORE_TOOLS if self._view == "orchestrator" else frozenset(),
+                    view=self._view,
                 )
             )
             updated = {**result, "tools": listed}

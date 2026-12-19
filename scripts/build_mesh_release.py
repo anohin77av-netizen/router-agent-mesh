@@ -1,9 +1,9 @@
 """Build script for Router Agent Mesh standalone release.
 
 Builds:
-1. Pure Python wheel (`router_agent_mesh-0.4.1-py3-none-any.whl`)
-2. Source distribution (`router_agent_mesh-0.4.1.tar.gz`)
-3. Allowlisted standalone source archive (`router-agent-mesh-0.4.1-source.zip`)
+1. Pure Python wheel (`router_agent_mesh-0.4.2-py3-none-any.whl`)
+2. Source distribution (`router_agent_mesh-0.4.2.tar.gz`)
+3. Allowlisted standalone source archive (`router-agent-mesh-0.4.2-source.zip`)
 
 Verifies:
 - Wheel contains ONLY `agent_mesh` files and `.dist-info` metadata.
@@ -230,8 +230,8 @@ def build_wheel_and_sdist(repo_root: Path, dist_dir: Path, no_isolation: bool = 
         if result.returncode != 0:
             raise RuntimeError(f"Build failed (exit {result.returncode}):\n{result.stderr}\n{result.stdout}")
 
-    wheels = list(dist_dir.glob("router_agent_mesh-0.4.1-*.whl"))
-    sdists = list(dist_dir.glob("router_agent_mesh-0.4.1*.tar.gz"))
+    wheels = list(dist_dir.glob("router_agent_mesh-0.4.2-*.whl"))
+    sdists = list(dist_dir.glob("router_agent_mesh-0.4.2*.tar.gz"))
 
     if not wheels:
         raise FileNotFoundError(f"Expected wheel not found in {dist_dir}")
@@ -252,7 +252,7 @@ def verify_wheel_contents(wheel_path: Path) -> list[str]:
     # 1. Check all files belong to agent_mesh or dist-info
     for name in names:
         norm = name.replace("\\", "/")
-        if not (norm.startswith("agent_mesh/") or norm.startswith("router_agent_mesh-0.4.1.dist-info/")):
+        if not (norm.startswith("agent_mesh/") or norm.startswith("router_agent_mesh-0.4.2.dist-info/")):
             raise ValueError(f"Wheel contains disallowed root entry: {name}")
 
         if norm.startswith("agent_mesh/") and not is_path_allowlisted(norm):
@@ -454,7 +454,7 @@ def build_mesh_release(repo_root: Path, out_dir: Path, no_isolation: bool = True
     wheel_files = verify_wheel_contents(wheel_path)
     print(f"  [OK] Verified wheel contents: {len(wheel_files)} entries (clean agent_mesh package)")
 
-    source_archive = out_dir / "router-agent-mesh-0.4.1-source.zip"
+    source_archive = out_dir / "router-agent-mesh-0.4.2-source.zip"
     create_source_archive(repo_root, source_archive)
     print(f"  [OK] Created source proposal archive: {source_archive.name}")
 

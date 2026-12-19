@@ -27,7 +27,13 @@ _ORCHESTRATOR_CORE_TOOLS = frozenset({
     "forum_read",
     "forum_write",
 })
-VALID_VIEWS = frozenset({"agent", "minimal", "orchestrator", "structured", "full"})
+_PROFILES = {
+    "minimal": _DISCOVERY | {"board_summary", "tasks_wait_any"},
+    "worker": _DISCOVERY | {"board_summary", "forum_read", "forum_write", "inbox_lease", "inbox_ack"},
+    "reviewer": _DISCOVERY | {"board_summary", "board_read", "forum_read", "forum_write", "get_task"},
+    "orchestrator": _ORCHESTRATOR_CORE_TOOLS - {"inbox_send", "inbox_lease", "inbox_ack", "board_claim_task"},
+}
+VALID_VIEWS = frozenset({"agent", "structured", "full", *_PROFILES})
 
 
 def selected_tools(
@@ -35,6 +41,7 @@ def selected_tools(
     pins: set[str],
     *,
     hide_operator_only: bool = False,
+    view: str = "agent",
     preserve_tools: frozenset[str] | set[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     if not _DISCOVERY.issubset(tools):
@@ -42,6 +49,10 @@ def selected_tools(
     hidden_exposures = {"eager", "operator_only"} if hide_operator_only else {"eager"}
     result = []
     for name, tool in tools.items():
+        if view in _PROFILES:
+            if name in _PROFILES[view] or name in pins or tool.get("canonical_id") in pins:
+                result.append(tool)
+            continue
         if name in preserve_tools:
             result.append(tool)
             continue
@@ -62,7 +73,7 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def single_copy(payload: dict[str, Any]) -> dict[str, Any]:
+def single_copy(payload: dict[str, Any], path: str = "#") -> dict[str, Any]:
     """Only collapse an exact MK4 data mirror. Other parts and proof fields survive."""
     artifacts = payload.get("artifacts")
     value = payload.get("tool_result")
@@ -83,13 +94,31 @@ def single_copy(payload: dict[str, Any]) -> dict[str, Any]:
             data = part.get("data")
             if not isinstance(data, dict):
                 continue
-            ref = {"$ref": "#/tool_result"}
+            ref = {"$ref": path + "/tool_result"}
             if _json(data) == encoded:
                 updated[j] = {**part, "data": ref}
             elif "tool_result" in data and _json(data["tool_result"]) == encoded:
                 updated[j] = {**part, "data": {**data, "tool_result": ref}}
         output[i] = {**artifact, "parts": updated}
     return {**payload, "artifacts": output}
+
+
+def _nested(payload: dict[str, Any], path: str = "#", depth: int = 0) -> dict[str, Any]:
+    """Visit known batch envelopes only. Never rewrite arbitrary user data in tool_result."""
+    if depth >= 16:
+        return payload
+    for key, marker in (("results", "ok_count"), ("tasks", "pending_ids")):
+        rows = payload.get(key)
+        if marker not in payload or not isinstance(rows, list):
+            continue
+        updated = list(rows)
+        for i, row in enumerate(rows):
+            if isinstance(row, dict) and isinstance(row.get("result"), dict):
+                child = row["result"]
+                pointer = f"{path}/{key}/{i}/result"
+                updated[i] = {**row, "result": _nested(single_copy(child, pointer), pointer, depth + 1)}
+        payload = {**payload, key: updated}
+    return payload
 
 
 def success(payload: dict[str, Any], view: str, *, task: bool = False) -> dict[str, Any]:
@@ -101,6 +130,7 @@ def success(payload: dict[str, Any], view: str, *, task: bool = False) -> dict[s
         }
     if task:
         payload = single_copy(payload)
+    payload = _nested(payload)
     if view == "structured":
         return {"content": [], "structuredContent": payload, "isError": False}
     return {"content": [{"type": "text", "text": _json(payload)}], "isError": False}
@@ -128,7 +158,7 @@ def bridge_response(
             {t["name"]: t for t in tools},
             pins,
             hide_operator_only=(hide_operator_only or view in {"minimal", "orchestrator"}),
-            preserve_tools=_ORCHESTRATOR_CORE_TOOLS if view == "orchestrator" else frozenset(),
+            view=view,
         )
         updated = {**result, "tools": listed}
         if "count" in updated:
@@ -142,6 +172,6 @@ def bridge_response(
     if content != [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]:
         return response
     updated = {**result, **success(payload, view, task=True)}
-    if view in {"agent", "minimal", "orchestrator"}:
+    if view != "structured":
         updated.pop("structuredContent", None)
     return {**response, "result": updated}

@@ -1109,7 +1109,7 @@ class MK4A2AGateway:
             raise QwenTransportError("artifact path escapes the state directory")
         return target / "acp_output.md"
 
-    def execute_acp_session_skill(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def execute_acp_session_skill(self, payload: dict[str, Any], *, review: bool = False) -> dict[str, Any]:
         """Run one ACP session turn and return a compact MK6-compatible result.
 
         Override in tests or subclasses. The full output goes to
@@ -1245,6 +1245,15 @@ class MK4A2AGateway:
             "elapsed_s": round(elapsed, 4),
             "execution": {"complete_tree": complete_tree, "cleanup_state": cleanup_state, "outcome": outcome},
         }
+        if review:
+            from .review_outcome import parse_feedback
+            # Parse the full redacted response before the inline summary loses its tail.
+            if (raw.get("status", "ok") not in ("ok", "completed", "success")
+                    or profile_used != norm["profile_id"]
+                    or raw_exec.get("outcome", "completed") != "completed"
+                    or any(key in raw and _as_int(raw[key]) != 0 for key in ("exitCode", "exit_code"))):
+                raise ValueError("reviewer failed or returned a different profile")
+            res_payload["feedback"] = parse_feedback(text if exit_code == 0 else "")
         if raw.get("restore_method") is not None:
             res_payload["restore_method"] = raw["restore_method"]
         if raw.get("last_message_id") is not None:
@@ -1415,24 +1424,25 @@ class MK4A2AGateway:
             prompt = str(payload.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("acp_feedback_review requires non-empty 'prompt'")
-            raw_profiles = payload.get("profiles") or ["qwen_acp", "codex_acp", "claude_acp", "grok_acp"]
-            if not isinstance(raw_profiles, list) or not raw_profiles:
-                raise ValueError("profiles must be a non-empty list")
-            profiles = [str(p).strip() for p in raw_profiles if str(p).strip() in _ACP_PROFILES][:4]
-            if not profiles:
-                raise ValueError("No valid ACP profiles specified")
+            from .review_outcome import REQUEST, aggregate
+            profiles = payload.get("profiles", ["qwen_acp", "codex_acp", "claude_acp", "grok_acp"])
+            if (not isinstance(profiles, list) or not 1 <= len(profiles) <= 4
+                    or any(not isinstance(p, str) or p not in _ACP_PROFILES for p in profiles)
+                    or len(set(profiles)) != len(profiles)):
+                raise ValueError("expected 1..4 distinct supported ACP profiles")
 
             def _run_one(prof: str) -> dict[str, Any]:
                 sub_id = f"{task_id}-{prof}"
                 try:
                     res = self.execute_acp_session_skill({
                         "profile_id": prof,
-                        "prompt": prompt,
+                        "prompt": prompt + REQUEST,
+                        "fallback_profiles": [],
                         "read_only": True,
                         "worktree_path": str(work_dir),
                         "deadline_s": min(deadline_s, 180.0),
                         "_task_id": sub_id,
-                    })
+                    }, review=True)
                     return {"profile_id": prof, **res}
                 except Exception as exc:
                     return {"profile_id": prof, "status": "error", "exitCode": 1, "summary": redact_secrets(str(exc))}
@@ -1440,26 +1450,30 @@ class MK4A2AGateway:
             with ThreadPoolExecutor(max_workers=len(profiles), thread_name_prefix="acp-review") as pool:
                 reviews = list(pool.map(_run_one, profiles))
 
+            decision = aggregate(reviews)
             checks_run = [
-                {"profile_id": r["profile_id"], "status": r.get("status"), "exitCode": r.get("exitCode"), "artifact_uri": r.get("artifact_uri")}
+                {"profile_id": r["profile_id"], "status": r.get("status"),
+                 "verdict": (r.get("feedback") or {}).get("verdict", "inconclusive"),
+                 "exitCode": r.get("exitCode"), "artifact_uri": r.get("artifact_uri")}
                 for r in reviews
             ]
+            # Transport success is distinct from approval. wait_any also needs the verdict in summary.
             any_ok = any(r.get("status") == "ok" for r in reviews)
             out_path = self._acp_artifact_path(task_id)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json.dumps({"reviews": reviews}, ensure_ascii=False, indent=2), encoding="utf-8")
+            out_path.write_text(json.dumps({"reviews": reviews, **decision}, ensure_ascii=False, indent=2), encoding="utf-8")
             compact_notes = [
                 f"[{r['profile_id']}={r.get('status')}] {_trim_utf8(str(r.get('summary') or ''), 220)}"
                 for r in reviews
             ]
             return {
                 "status": "ok" if any_ok else "error",
-                "verdict": "pass" if all(r.get("status") == "ok" for r in reviews) else ("changes_requested" if any_ok else "fail"),
                 "exitCode": 0 if any_ok else 1,
                 "pipeline": pipeline,
                 "checks_run": checks_run,
-                "defects": [],
-                "summary": _trim_utf8(" | ".join(compact_notes), _ACP_SUMMARY_MAX_BYTES),
+                **decision,
+                "summary": _trim_utf8(f"verdict={decision['verdict']} | " + " | ".join(compact_notes),
+                                      _ACP_SUMMARY_MAX_BYTES),
                 "files_modified": [],
                 "action_items": [],
                 "artifact_uri": out_path.as_uri(),

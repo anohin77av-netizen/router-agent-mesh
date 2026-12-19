@@ -341,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mcp-view",
-        choices=("agent", "minimal", "orchestrator", "structured", "full"),
+        choices=sorted(VALID_VIEWS),
         default="full",
     )
     parser.add_argument("--pin", action="append", default=[], help="Keep a canonical capability in tools/list")
