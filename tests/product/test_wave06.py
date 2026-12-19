@@ -260,3 +260,35 @@ def test_reviewer_does_not_gain_operator_rights(tmp_path):
     names = {item["name"] for item in resp["result"]["tools"]}
     assert "board_summary" in names
     assert not names & {"mesh_batch_invoke", "acp_dispatch", "mesh_pipeline_run", "cancel_task"}
+
+
+def test_acp_turn_failed_includes_timeout_and_telemetry_diagnostics(tmp_path):
+    from types import SimpleNamespace
+    from agent_mesh.acp_pipeline_orchestrator import WarmAcpDispatcher
+
+    fake_result = SimpleNamespace(
+        ok=False,
+        session_id="sess-timeout-1",
+        stop_reason="error",
+        elapsed_s=179.8,
+        updates_count=56,
+        tool_call_errors=[{"title": "Bash", "error": "SECRET_SENTINEL_12345"}],
+    )
+    fake_guard = SimpleNamespace(execute_turn=lambda req, **kw: fake_result)
+    disp = WarmAcpDispatcher(guard=fake_guard, workspace=tmp_path, state_dir=tmp_path / "state")
+    with pytest.raises(RuntimeError) as exc_info:
+        disp.dispatch(
+            task_id="diag-timeout-1",
+            prompt="review",
+            profile="claude_acp",
+            read_only=True,
+            fallback_profiles=[],
+            deadline_s=180.0,
+        )
+    msg = str(exc_info.value)
+    assert msg.startswith("ACP turn failed (error) [")
+    assert "elapsed=179.8s/180s" in msg
+    assert "updates=56" in msg
+    assert "near_deadline" in msg
+    assert "tool_errors=1" in msg
+    assert "SECRET_SENTINEL_12345" not in msg

@@ -313,6 +313,8 @@ _QWEN_READ_STATE_JS = r"""
     reply,
     hasPhaseAnswer,
     hasFooterCopy,
+    hasStopBtn: Boolean(stopBtn),
+    thinking,
     hasStreamingCodeBody,
     streamingIncomplete: (Boolean(last) && !hasFooterCopy) || hasStreamingCodeBody,
     generating: Boolean(stopBtn) || thinkingNotReady || hasStreamingCodeBody || (Boolean(last) && !hasFooterCopy && !reply),
@@ -441,12 +443,16 @@ def _poll_qwen_ws_reply(
     stable_ms: int,
     requested_model: str = "",
     model_matched: bool | None = None,
+    stream_stall_s: float = 45.0,
 ) -> dict[str, Any]:
     """Shared stabilization poll loop for sync and split-lease Qwen CDP turns."""
     deadline = time.monotonic() + float(reply_timeout_s)
     stable_s = max(0.05, float(stable_ms) / 1000.0)
     last_seen = ""
     last_change = time.monotonic()
+    last_nonempty_reply = ""
+    last_content_change = time.monotonic()
+    inactive_since: float | None = None
 
     while time.monotonic() < deadline:
         state = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
@@ -454,6 +460,14 @@ def _poll_qwen_ws_reply(
         now = time.monotonic()
         cur_count = int(state.get("assistantCount") or 0)
         cur_reply = str(state.get("reply") or "").strip()
+        if cur_reply and cur_reply != last_nonempty_reply:
+            last_nonempty_reply = cur_reply
+            last_content_change = now
+        is_active = bool(state.get("hasStopBtn")) or bool(state.get("thinking"))
+        if is_active:
+            inactive_since = None
+        elif inactive_since is None:
+            inactive_since = now
         has_new_turn = cur_count > prev_count or (cur_reply and cur_reply != prev_reply)
         has_unclosed_fence = _has_unclosed_code_fence(cur_reply)
         still_generating = (
@@ -462,6 +476,22 @@ def _poll_qwen_ws_reply(
             or has_unclosed_fence
             or (has_new_turn and not state.get("hasPhaseAnswer") and not cur_reply)
         )
+        if (
+            has_new_turn
+            and cur_reply
+            and cur_reply != prev_reply
+            and not state.get("hasFooterCopy")
+            and not is_active
+            and inactive_since is not None
+            and (has_unclosed_fence or bool(state.get("hasStreamingCodeBody")) or bool(state.get("generating")))
+            and (now - max(last_content_change, inactive_since)) >= float(stream_stall_s)
+        ):
+            stalled_for = now - max(last_content_change, inactive_since)
+            raise UITimeoutError(
+                f"UI_STREAM_STALLED: Qwen stream stalled for {stalled_for:.1f}s "
+                f"without completing (reply_len={len(cur_reply)}, hasFooterCopy=False, "
+                f"hasStopBtn=False, unclosed_fence={has_unclosed_fence})"
+            )
         streaming_incomplete = bool(state.get("streamingIncomplete")) and not bool(
             state.get("hasFooterCopy")
         )
@@ -530,7 +560,11 @@ def _poll_qwen_ws_reply(
             out["model_matched"] = model_matched
         return redact_secrets(out)
 
-    raise UITimeoutError("UI_REPLY_TIMEOUT: Qwen reply did not stabilize before timeout")
+    raise UITimeoutError(
+        "UI_REPLY_TIMEOUT: Qwen reply did not stabilize before timeout "
+        f"(reply_len={len(cur_reply)}, hasFooterCopy={bool(state.get('hasFooterCopy'))}, "
+        f"hasStopBtn={bool(state.get('hasStopBtn'))}, generating={bool(state.get('generating'))})"
+    )
 
 
 class QwenDesktopCdpAdapter:
@@ -737,6 +771,7 @@ class QwenDesktopCdpAdapter:
                     "generating": bool(state.get("generating")),
                     "hasPhaseAnswer": bool(state.get("hasPhaseAnswer")),
                     "hasFooterCopy": bool(state.get("hasFooterCopy")),
+                    "hasStopBtn": bool(state.get("hasStopBtn")),
                     "streamingIncomplete": bool(state.get("streamingIncomplete")),
                 }
             )

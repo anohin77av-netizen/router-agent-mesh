@@ -285,7 +285,15 @@ class WarmAcpDispatcher:
                 if self.pool_publisher is not None:
                     self.pool_publisher.publish_once()
             if not result.ok or not result.session_id:
-                raise RuntimeError(f"ACP turn failed ({result.stop_reason})")
+                parts = [f"elapsed={result.elapsed_s:.1f}s/{deadline_s:.0f}s", f"updates={result.updates_count}"]
+                if result.stop_reason == "timeout" or result.elapsed_s >= float(deadline_s):
+                    parts.append("deadline_exceeded")
+                elif result.elapsed_s >= max(1.0, float(deadline_s) - 1.0):
+                    parts.append("near_deadline")
+                tool_errors = getattr(result, "tool_call_errors", None)
+                if tool_errors:
+                    parts.append(f"tool_errors={len(tool_errors)}")
+                raise RuntimeError(f"ACP turn failed ({result.stop_reason}) [{', '.join(parts)}]")
             output = result.reply_text.encode("utf-8")
             if result.stored_as_artifact:
                 meta = result.artifact or {}

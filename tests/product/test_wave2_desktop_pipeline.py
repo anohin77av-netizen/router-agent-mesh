@@ -471,3 +471,215 @@ def test_qwen_submit_js_switches_mms_trigger_and_reports_mismatch():
     assert data["miss"]["selectedModel"] == "Qwen3.7-Plus"
     assert data["miss"]["modelMatched"] is False
     assert "Qwen4-Max" in data["miss"]["availableModels"]
+
+
+def test_qwen_poll_detects_stalled_unclosed_fence_stream(monkeypatch):
+    import json
+    from agent_mesh.qwen_desktop_cdp_adapter import _poll_qwen_ws_reply
+    from agent_mesh.gemini_desktop_ui_adapter import UITimeoutError
+
+    stalled_state = {
+        "assistantCount": 2,
+        "reply": "```python\ndef broken():\n    pass",
+        "hasPhaseAnswer": True,
+        "hasFooterCopy": False,
+        "hasStopBtn": False,
+        "thinking": False,
+        "hasStreamingCodeBody": False,
+        "streamingIncomplete": True,
+        "generating": False,
+    }
+
+    class _StallWS:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+        def recv(self, timeout=None):
+            return json.dumps(
+                {"id": self.sent[-1]["id"], "result": {"result": {"type": "object", "value": stalled_state}}}
+            )
+
+    try:
+        _poll_qwen_ws_reply(
+            _StallWS(),
+            call_id=1,
+            prev_count=1,
+            prev_reply="",
+            url="https://chat.qwen.ai/c/stalled",
+            title="Qwen",
+            used_model="Qwen4-Max",
+            reply_timeout_s=5.0,
+            stable_ms=50,
+            stream_stall_s=0.15,
+        )
+        raise AssertionError("Expected UITimeoutError(UI_STREAM_STALLED)")
+    except UITimeoutError as exc:
+        msg = str(exc)
+        assert "UI_STREAM_STALLED" in msg
+        assert "hasFooterCopy=False" in msg
+        assert "hasStopBtn=False" in msg
+        assert "unclosed_fence=True" in msg
+
+
+def test_qwen_poll_does_not_stall_while_stop_btn_active_or_growing():
+    import json
+    from agent_mesh.qwen_desktop_cdp_adapter import _poll_qwen_ws_reply
+
+    states = [
+        {
+            "assistantCount": 2,
+            "reply": "```python\ndef ok():",
+            "hasPhaseAnswer": True,
+            "hasFooterCopy": False,
+            "hasStopBtn": True,
+            "thinking": False,
+            "hasStreamingCodeBody": True,
+            "streamingIncomplete": True,
+            "generating": True,
+        },
+        {
+            "assistantCount": 2,
+            "reply": "```python\ndef ok():\n    return 42",
+            "hasPhaseAnswer": True,
+            "hasFooterCopy": False,
+            "hasStopBtn": True,
+            "thinking": False,
+            "hasStreamingCodeBody": True,
+            "streamingIncomplete": True,
+            "generating": True,
+        },
+        {
+            "assistantCount": 2,
+            "reply": "```python\ndef ok():\n    return 42\n```",
+            "hasPhaseAnswer": True,
+            "hasFooterCopy": True,
+            "hasStopBtn": False,
+            "thinking": False,
+            "hasStreamingCodeBody": False,
+            "streamingIncomplete": False,
+            "generating": False,
+        },
+    ]
+
+    class _GrowWS:
+        def __init__(self):
+            self.sent = []
+            self.idx = 0
+
+        def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+        def recv(self, timeout=None):
+            val = states[min(self.idx, len(states) - 1)]
+            self.idx += 1
+            return json.dumps(
+                {"id": self.sent[-1]["id"], "result": {"result": {"type": "object", "value": val}}}
+            )
+
+    res = _poll_qwen_ws_reply(
+        _GrowWS(),
+        call_id=1,
+        prev_count=1,
+        prev_reply="",
+        url="https://chat.qwen.ai/c/growing",
+        title="Qwen",
+        used_model="Qwen4-Max",
+        reply_timeout_s=2.0,
+        stable_ms=50,
+        stream_stall_s=0.1,
+    )
+    assert res["ok"] is True
+    assert "return 42" in res["reply"]
+    assert res["model"] == "Qwen4-Max"
+
+
+def test_qwen_poll_gives_grace_period_after_active_indicator_clears(monkeypatch):
+    import json
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+    from agent_mesh.gemini_desktop_ui_adapter import UITimeoutError
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(mod.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+
+    active_state = {
+        "assistantCount": 2,
+        "reply": "```python\ndef slow():",
+        "hasPhaseAnswer": True,
+        "hasFooterCopy": False,
+        "hasStopBtn": True,
+        "thinking": False,
+        "hasStreamingCodeBody": True,
+        "streamingIncomplete": True,
+        "generating": True,
+    }
+    inactive_state = {
+        **active_state,
+        "hasStopBtn": False,
+        "hasStreamingCodeBody": False,
+        "generating": False,
+    }
+    complete_state = {
+        **inactive_state,
+        "reply": "```python\ndef slow():\n    return 7\n```",
+        "hasFooterCopy": True,
+        "streamingIncomplete": False,
+    }
+
+    class _TransWS:
+        def __init__(self, mode):
+            self.sent = []
+            self.mode = mode
+
+        def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+        def recv(self, timeout=None):
+            t = clock["t"]
+            if t < 50.0:
+                val = active_state
+            elif self.mode == "finish" and t >= 52.0:
+                val = complete_state
+            else:
+                val = inactive_state
+            return json.dumps(
+                {"id": self.sent[-1]["id"], "result": {"result": {"type": "object", "value": val}}}
+            )
+
+    # Case 1: finishes 2s after stop button clears (>45s elapsed, must NOT false-stall!)
+    res = mod._poll_qwen_ws_reply(
+        _TransWS("finish"),
+        call_id=1,
+        prev_count=1,
+        prev_reply="",
+        url="https://chat.qwen.ai/c/grace",
+        title="Qwen",
+        used_model="Qwen4-Max",
+        reply_timeout_s=120.0,
+        stable_ms=100,
+        stream_stall_s=45.0,
+    )
+    assert res["ok"] is True and "return 7" in res["reply"]
+
+    # Case 2: stays stalled 45s AFTER stop button clears -> raises UI_STREAM_STALLED at ~95s
+    clock["t"] = 0.0
+    try:
+        mod._poll_qwen_ws_reply(
+            _TransWS("stall"),
+            call_id=1,
+            prev_count=1,
+            prev_reply="",
+            url="https://chat.qwen.ai/c/grace-stall",
+            title="Qwen",
+            used_model="Qwen4-Max",
+            reply_timeout_s=120.0,
+            stable_ms=100,
+            stream_stall_s=45.0,
+        )
+        raise AssertionError("Expected UI_STREAM_STALLED after grace period")
+    except UITimeoutError as exc:
+        assert "UI_STREAM_STALLED" in str(exc)
+        assert clock["t"] >= 95.0
