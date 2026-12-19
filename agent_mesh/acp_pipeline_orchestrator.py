@@ -20,6 +20,7 @@ from .acp_contract_guard import (
     _atomic_write_bytes,
     resolve_acp_native_allowlist,
 )
+from .observer_runtime import PoolObservationPublisher
 from .runtime_config import is_leaf_context
 from .session_modes import PROFILE_SESSION_CAPABILITIES
 from .session_pool import AcpSessionPool, SessionPoolKey
@@ -92,9 +93,21 @@ class WarmAcpDispatcher:
         )
         self.write_turn = write_turn
         self.watchdog = watchdog
+        pool_obj = getattr(self.guard, "pool", None)
+        self.pool_publisher: PoolObservationPublisher | None = (
+            PoolObservationPublisher(pool=pool_obj, state_dir=self.state_dir)
+            if pool_obj is not None and callable(getattr(pool_obj, "observer_snapshot", None))
+            else None
+        )
+        if self.pool_publisher is not None:
+            self.pool_publisher.start()
 
     def shutdown(self, grace_s: float = 5.0) -> dict[str, Any]:
-        return self.guard.shutdown(grace_s=grace_s)
+        try:
+            return self.guard.shutdown(grace_s=grace_s)
+        finally:
+            if self.pool_publisher is not None:
+                self.pool_publisher.stop()
 
     def dispatch_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Dict-request adapter for MK4A2AGateway `delegate_acp_session`."""
@@ -264,6 +277,9 @@ class WarmAcpDispatcher:
                 if not exc.stop_confirmed or attempt >= min(retry_budget, len(profiles) - 1):
                     raise
                 continue
+            finally:
+                if self.pool_publisher is not None:
+                    self.pool_publisher.publish_once()
             if not result.ok or not result.session_id:
                 raise RuntimeError(f"ACP turn failed ({result.stop_reason})")
             output = result.reply_text.encode("utf-8")
