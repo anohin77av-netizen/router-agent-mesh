@@ -2250,6 +2250,7 @@ class GatewayContractHook:
                 bool(record.get("cleanup_state")),
             ),
         )
+        raw_cleanup_str = str(evidence.get("cleanup_state") or "").strip().lower()
         cleanup_state = _parse_cleanup_state(evidence.get("cleanup_state"))
         stop_confirmed = evidence.get("stop_confirmed") is True
         complete_tree = evidence.get("complete_tree") is True
@@ -2266,6 +2267,17 @@ class GatewayContractHook:
         require_cleanup_proof = bool(
             ctx.capability is not None and ctx.capability.evidence_profile.require_cleanup_proof
         )
+        if (
+            raw_cleanup_str == "session_open"
+            and ctx.canonical_id
+            in frozenset({"legacy.gateway.delegate_acp_session", "legacy.gateway.mesh_pipeline_run"})
+            and not require_cleanup_proof
+            and not cancel_requested
+            and not timed_out
+            and error is None
+            and raw_exit_code == 0
+        ):
+            cleanup_state = CleanupState.NOT_APPLICABLE
         require_independent_verifier = bool(
             ctx.modular_adapters_enabled and ctx.capability is not None
             and ctx.capability.evidence_profile.require_independent_verifier

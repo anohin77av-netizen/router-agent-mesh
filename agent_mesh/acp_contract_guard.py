@@ -1276,7 +1276,7 @@ class AcpContractGuard:
                                 **mcp_kwargs,
                                 **session_meta_kwargs,
                             )
-                    elif clean_target_sid is None and client.session_id is None:
+                    elif norm_op == "start" and clean_target_sid is None:
                         client.new_session(
                             cwd=workspace,
                             timeout_s=rpc_timeout(),
