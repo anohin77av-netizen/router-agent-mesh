@@ -173,7 +173,11 @@ def _compute_display_status(
     cleanup_state: str,
     stop_confirmed: bool,
 ) -> tuple[str, str, str]:
-    """Return (display_severity, display_status_label, cleanup_label)."""
+    """Return (display_severity, display_status_label, cleanup_label).
+
+    Guarantees G03: error/input-required/UNKNOWN never map to 'success';
+    completed + unknown cleanup is surfaced as 'warning' with both facts visible.
+    """
     cleanup_norm = (cleanup_state or "unknown").lower()
     if cleanup_norm == "verified" and stop_confirmed:
         cleanup_label = "Очистка подтверждена (verified, stop_confirmed=true)"
@@ -414,6 +418,7 @@ def _extract_artifact_refs(
         if isinstance(item.get("sha256"), str):
             ref_entry["sha256"] = item["sha256"][:64]
         if isinstance(item.get("uri"), str):
+            # Expose only basename/label, never open or proxy arbitrary paths.
             uri_clean = _scrub_string(item["uri"], extra_secrets=extra_secrets)
             ref_entry["reference_label"] = (
                 Path(uri_clean).name if ("/" in uri_clean or "\\" in uri_clean) else uri_clean
@@ -493,6 +498,7 @@ def _normalize_task_record(
             }
         )
 
+    # Derive task-level effective budget from authoritative task record or latest attempt.
     task_budget_s = raw.get("effective_budget_s")
     if task_budget_s is None:
         task_budget_s = raw.get("execution_budget_s")
@@ -674,6 +680,7 @@ def _read_sessions_from_db(
             rec = {}
         if not isinstance(rec, dict):
             rec = {}
+        # Never infer health from mere presence of a session row (§4.3).
         health_verified = bool(rec.get("health_verified") is True)
         items.append(
             {

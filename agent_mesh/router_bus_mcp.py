@@ -1031,7 +1031,9 @@ class RouterBusMcpServer:
                         raise ValueError(f"{key} must be a number")
                     fval = float(val)
                     if key == "timeout_s":
-                        fval = max(0.0, min(fval, 120.0))
+                        if fval < 0:
+                            raise ValueError("timeout_s must be >= 0")
+                        fval = min(fval, 120.0)
                     wait_params[key] = fval
             rpc = {
                 "jsonrpc": "2.0",

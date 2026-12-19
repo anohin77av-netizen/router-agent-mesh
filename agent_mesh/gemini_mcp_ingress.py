@@ -1130,7 +1130,8 @@ class GeminiMcpIngress:
                 submit_meta = submit_fn(workspace_id=workspace_id, prompt=prompt, new_chat=new_chat, model=model)
                 use_split_lease = True
         elif app == "chatgpt":
-            if self.chatgpt_ui_adapter is None:
+            chatgpt_adapter = self._chatgpt_adapter()
+            if chatgpt_adapter is None:
                 err = UIAdapterError("ChatGPT Desktop UI adapter is not configured")
                 err.code = "CHATGPT_UNAVAILABLE"
                 raise err
@@ -1179,7 +1180,7 @@ class GeminiMcpIngress:
                             model=model,
                         )
                 elif app == "chatgpt":
-                    res = self.chatgpt_ui_adapter.ask_desktop_chat(
+                    res = chatgpt_adapter.ask_desktop_chat(
                         workspace_id=workspace_id,
                         prompt=prompt,
                         new_chat=new_chat,
@@ -1384,11 +1385,12 @@ class GeminiMcpIngress:
                     model=model,
                 )
             elif app == "chatgpt":
-                if self.chatgpt_ui_adapter is None:
+                chatgpt_adapter = self._chatgpt_adapter()
+                if chatgpt_adapter is None:
                     err = UIAdapterError("ChatGPT Desktop UI adapter is not configured")
                     err.code = "CHATGPT_UNAVAILABLE"
                     raise err
-                chat_res = self.chatgpt_ui_adapter.ask_desktop_chat(
+                chat_res = chatgpt_adapter.ask_desktop_chat(
                     workspace_id=ws_id,
                     prompt=prepared_prompt,
                     new_chat=new_chat,

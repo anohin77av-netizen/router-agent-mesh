@@ -18,6 +18,50 @@ DEFAULT_ALLOWED_ROOTS_FILE = (
 )
 
 
+def is_forbidden_system_root(path: Path) -> bool:
+    """Reject filesystem roots and OS system directories (matching router_v6)."""
+    try:
+        resolved = path.expanduser().resolve()
+    except (OSError, RuntimeError):
+        return True
+    if resolved == resolved.parent:
+        return True
+    low = str(resolved).rstrip("\\/").lower()
+    if os.name == "nt":
+        prefix_blocked = (
+            os.getenv("WINDIR", r"C:\Windows"),
+            os.getenv("ProgramFiles", r"C:\Program Files"),
+            os.getenv("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            os.getenv("ProgramData", r"C:\ProgramData"),
+        )
+        for root_str in prefix_blocked:
+            norm = root_str.rstrip("\\/").lower()
+            if norm and (low == norm or low.startswith(norm + "\\")):
+                return True
+        users_root = (os.getenv("SystemDrive", "C:").rstrip("\\/") + "\\users").lower()
+        if low == users_root:
+            return True
+    else:
+        posix_blocked = (
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/var",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/boot",
+            "/root",
+        )
+        for root_str in posix_blocked:
+            if low == root_str or low.startswith(root_str + "/"):
+                return True
+    return False
+
+
 def get_allowed_roots_file() -> Path:
     override = os.getenv("ROUTER_ALLOWED_ROOTS_FILE", "").strip()
     return Path(override) if override else DEFAULT_ALLOWED_ROOTS_FILE
@@ -53,7 +97,9 @@ def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
     for item in entries:
         try:
             resolved = Path(item).expanduser().resolve()
-        except OSError:
+        except (OSError, RuntimeError):
+            continue
+        if is_forbidden_system_root(resolved):
             continue
         if resolved.is_dir() and resolved not in roots:
             roots.append(resolved)
@@ -71,8 +117,10 @@ def resolve_extra_allowed_roots(primary_root: Path) -> tuple[Path, ...]:
         if not clean:
             continue
         try:
-            extra = Path(clean).resolve()
-        except OSError:
+            extra = Path(clean).expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if is_forbidden_system_root(extra):
             continue
         if extra.is_dir() and extra != primary and extra not in extras:
             extras.append(extra)
@@ -82,9 +130,10 @@ def resolve_extra_allowed_roots(primary_root: Path) -> tuple[Path, ...]:
     if (
         not os.getenv("PYTEST_CURRENT_TEST")
         and os.getenv("ROUTER_DISABLE_DEFAULT_PROJECTS_ROOT") != "1"
-        and not (env_present and env_val == "")
+        and not (env_present and env_val.strip() == "")
         and primary.parent.name.lower() == "projects"
         and primary.parent.is_dir()
+        and not is_forbidden_system_root(primary.parent)
         and primary.parent != primary
         and primary.parent not in extras
     ):

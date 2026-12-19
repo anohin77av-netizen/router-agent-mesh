@@ -31,17 +31,36 @@ from tests.product.test_hooks_scope_discovery import _make_catalog
 
 
 def test_allowed_roots_reads_env_override_file(tmp_path, monkeypatch):
+    import os
+
+    from agent_mesh.allowed_roots import is_forbidden_system_root
+
     ws = tmp_path / "ws_main"
     extra = tmp_path / "ws_extra"
     ws.mkdir()
     extra.mkdir()
+    bad_entries = [str(Path(tmp_path.anchor)), "~nonexistent_router_user_999999", str(extra)]
+    if os.name == "nt":
+        bad_entries.append(os.getenv("WINDIR", r"C:\Windows"))
+        bad_entries.append(os.getenv("ProgramFiles", r"C:\Program Files"))
+        bad_entries.append(os.getenv("SystemDrive", "C:").rstrip("\\/") + "\\Users")
+        assert is_forbidden_system_root(Path(os.getenv("ProgramFiles", r"C:\Program Files")))
+        assert not is_forbidden_system_root(extra)
     cfg = tmp_path / "allowed_roots.json"
-    cfg.write_text(json.dumps({"allowed_roots": [str(extra)]}), encoding="utf-8")
+    cfg.write_text(json.dumps({"allowed_roots": bad_entries}), encoding="utf-8")
     monkeypatch.setenv("ADDITIONAL_PROJECT_ROOTS", "")
     monkeypatch.setenv("ROUTER_ALLOWED_ROOTS_FILE", str(cfg))
 
     assert load_allowed_roots_file() == (extra.resolve(),)
     assert extra.resolve() in resolve_extra_allowed_roots(ws)
+
+    # Whitespace ADDITIONAL_PROJECT_ROOTS suppresses parent Projects/ auto-allow
+    projects_dir = tmp_path / "Projects"
+    primary = projects_dir / "repo_a"
+    primary.mkdir(parents=True)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("ADDITIONAL_PROJECT_ROOTS", "   ")
+    assert projects_dir.resolve() not in resolve_extra_allowed_roots(primary)
 
 
 def test_tasks_wait_any_clamps_timeout_to_120(tmp_path):
@@ -77,8 +96,23 @@ def test_tasks_wait_any_clamps_timeout_to_120(tmp_path):
     )
     assert seen_rpcs[0]["params"]["timeout_s"] == 120.0
 
+    neg_resp = bus.handle_rpc(
+        {
+            "method": "tools/call",
+            "id": 3,
+            "params": {
+                "name": "tasks_wait_any",
+                "arguments": {"task_ids": ["t1"], "timeout_s": -1},
+            },
+        },
+        authorization="Bearer op",
+    )
+    assert neg_resp["result"]["isError"] is True
+    assert "timeout_s must be >= 0" in neg_resp["result"]["structuredContent"]["message"]
+    assert len(seen_rpcs) == 1
 
-def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path):
+
+def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path, monkeypatch):
     ws = tmp_path / "ws"
     wt = ws / ".worktrees" / "T_gpt"
     ws.mkdir()
@@ -86,8 +120,9 @@ def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path):
     adapter = HandoffAdapter(workspace=ws, state_dir=tmp_path / "state")
     reg = ScopedTokenRegistry({"operator": "op"})
 
-    # 1. Missing adapter fails closed cleanly
+    # 1. Unavailable adapter fails closed cleanly
     ingress_none = GeminiMcpIngress(adapter, token_registry=reg, chatgpt_ui_adapter=None)
+    monkeypatch.setattr(ingress_none, "_chatgpt_adapter", lambda: None)
     resp_err = ingress_none.handle_rpc(
         {
             "jsonrpc": "2.0",
@@ -108,10 +143,12 @@ def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path):
     )
     assert resp_err["error"]["data"]["error_code"] == "CHATGPT_UNAVAILABLE"
 
-    # 2. Live mock adapter stages code and passes repair_feedback
+    # 2. Fresh ingress lazily builds ChatGPT adapter, stages code, and passes repair_feedback
     mock_gpt = MagicMock()
     mock_gpt.ask_desktop_chat.return_value = {"reply": "```python\ndef add(a, b):\n    return a + b\n```"}
-    ingress_ok = GeminiMcpIngress(adapter, token_registry=reg, chatgpt_ui_adapter=mock_gpt)
+    monkeypatch.setattr("agent_mesh.gemini_mcp_ingress.ChatGptDesktopUIAdapter", lambda: mock_gpt)
+    ingress_ok = GeminiMcpIngress(adapter, token_registry=reg)
+    assert ingress_ok.chatgpt_ui_adapter is None
     tools = ingress_ok.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, authorization="Bearer op")
     dt_tool = next(t for t in tools["result"]["tools"] if t["name"] == "desktop_author_to_worktree")
     assert "chatgpt" in dt_tool["inputSchema"]["properties"]["app"]["enum"]
@@ -138,6 +175,7 @@ def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path):
     payload = json.loads(resp_ok["result"]["content"][0]["text"])
     assert payload["ok"] is True
     assert payload["app"] == "chatgpt"
+    assert ingress_ok.chatgpt_ui_adapter is mock_gpt
     assert (wt / "mod.py").read_text(encoding="utf-8").strip() == "def add(a, b):\n    return a + b"
     sent_prompt = mock_gpt.ask_desktop_chat.call_args.kwargs["prompt"]
     assert "Handle ints" in sent_prompt
