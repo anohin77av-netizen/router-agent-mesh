@@ -60,6 +60,7 @@ def _is_pooled_client_alive(client: Any, *, timeout_s: float | None = None) -> b
 class PooledSessionState(str, Enum):
     STARTING = "STARTING"
     IDLE = "IDLE"
+    CHECKING = "CHECKING"
     BUSY = "BUSY"
     WAITING_PERMISSION = "WAITING_PERMISSION"
     DRAINING = "DRAINING"
@@ -311,17 +312,34 @@ class AcpSessionPool:
             reaper.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def observer_snapshot(self) -> dict[str, Any]:
-        """Capture an immutable allowlisted snapshot of slots under lock."""
+        """Capture an immutable allowlisted read-only snapshot of slots under lock.
+
+        Telemetry only: a snapshot never grants admission or slot ownership
+        (only ``acquire()`` under ``_lock`` and ``turn_lock`` owns a turn).
+        """
         with self._lock:
             slots_data = []
             for key, slot in self._slots.items():
                 owner_label = hashlib.sha256(key.owner_key.encode("utf-8")).hexdigest()[:8]
+                turn_lock_busy = slot.turn_lock.locked()
+                in_use = bool(
+                    slot.state in (
+                        PooledSessionState.STARTING,
+                        PooledSessionState.CHECKING,
+                        PooledSessionState.BUSY,
+                        PooledSessionState.WAITING_PERMISSION,
+                    )
+                    or slot.queue_size > 0
+                    or turn_lock_busy
+                )
                 slots_data.append({
                     "profile_id": key.profile_id,
                     "role": key.role,
                     "owner_label": owner_label,
                     "state": slot.state.value,
                     "queue_size": slot.queue_size,
+                    "turn_lock_busy": turn_lock_busy,
+                    "in_use": in_use,
                     "created_at": slot.created_at,
                     "last_idle_at": slot.last_idle_at,
                     "current_task_id": None,
@@ -351,6 +369,7 @@ class AcpSessionPool:
             slot: PooledSessionSlot
             rec: OwnedClientRecord | None = None
             should_start = False
+            queue_held = False
 
             with self._lock:
                 if self._closed:
@@ -397,6 +416,7 @@ class AcpSessionPool:
                         f"Turn queue limit ({self.max_queue_size}) exceeded for session key: {key}"
                     )
                 slot.queue_size += 1
+                queue_held = True
 
             if should_start:
                 rec = slot.ownership_record
@@ -478,7 +498,9 @@ class AcpSessionPool:
                         slot.start_error = (
                             ex if isinstance(ex, Exception) else RuntimeError(f"{type(ex).__name__}: {ex}")
                         )
-                        slot.queue_size = max(0, slot.queue_size - 1)
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
                         if self._slots.get(key) is slot:
                             del self._slots[key]
                         if rec is not None:
@@ -497,19 +519,25 @@ class AcpSessionPool:
                 remaining = max(0.0, deadline - time.monotonic())
                 if not slot.start_event.wait(timeout=remaining):
                     with self._lock:
-                        slot.queue_size = max(0, slot.queue_size - 1)
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
                     raise TimeoutError(f"Timed out waiting for session slot start: {key}")
 
                 with self._lock:
                     if slot.start_error is not None:
-                        slot.queue_size = max(0, slot.queue_size - 1)
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
                         raise RuntimeError(f"Session slot failed during start: {slot.start_error}")
                     if self._closed or slot.state in (
                         PooledSessionState.DEAD,
                         PooledSessionState.QUARANTINED,
                         PooledSessionState.DRAINING,
                     ):
-                        slot.queue_size = max(0, slot.queue_size - 1)
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
                         raise RuntimeError(
                             "Session pool is shut down"
                             if self._closed
@@ -521,8 +549,9 @@ class AcpSessionPool:
             acquired = remaining > 0.0 and slot.turn_lock.acquire(timeout=remaining)
             if not acquired:
                 with self._lock:
-                    if slot.queue_size > 0:
-                        slot.queue_size -= 1
+                    if queue_held:
+                        slot.queue_size = max(0, slot.queue_size - 1)
+                        queue_held = False
                         slot.last_idle_at = time.time()
                 raise TimeoutError(f"Timed out waiting for turn turn_lock on session: {key}")
 
@@ -532,14 +561,18 @@ class AcpSessionPool:
             try:
                 with self._lock:
                     if time.monotonic() >= deadline:
-                        slot.queue_size = max(0, slot.queue_size - 1)
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
                         raise TimeoutError("Session acquisition deadline expired before entering turn")
                     if self._closed or slot.state in (
                         PooledSessionState.DEAD,
                         PooledSessionState.QUARANTINED,
                         PooledSessionState.DRAINING,
                     ):
-                        slot.queue_size = max(0, slot.queue_size - 1)
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
                         raise RuntimeError(
                             "Session pool is shut down"
                             if self._closed
@@ -547,9 +580,13 @@ class AcpSessionPool:
                         )
                     check_liveness = (not should_start and slot.state == PooledSessionState.IDLE)
                     client_to_check = slot.client
-                    if not check_liveness:
+                    if check_liveness:
+                        slot.state = PooledSessionState.CHECKING
+                    else:
                         slot.state = PooledSessionState.BUSY
-                        slot.queue_size = max(0, slot.queue_size - 1)
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
                         entered_turn = True
 
                 if check_liveness:
@@ -557,21 +594,27 @@ class AcpSessionPool:
                     if _is_pooled_client_alive(client_to_check, timeout_s=inspect_timeout):
                         with self._lock:
                             if time.monotonic() >= deadline:
-                                slot.queue_size = max(0, slot.queue_size - 1)
+                                if queue_held:
+                                    slot.queue_size = max(0, slot.queue_size - 1)
+                                    queue_held = False
                                 raise TimeoutError("Session acquisition deadline expired before entering turn")
                             if self._closed or slot.state in (
                                 PooledSessionState.DEAD,
                                 PooledSessionState.QUARANTINED,
                                 PooledSessionState.DRAINING,
                             ):
-                                slot.queue_size = max(0, slot.queue_size - 1)
+                                if queue_held:
+                                    slot.queue_size = max(0, slot.queue_size - 1)
+                                    queue_held = False
                                 raise RuntimeError(
                                     "Session pool is shut down"
                                     if self._closed
                                     else f"Session slot is no longer active: {slot.state}"
                                 )
                             slot.state = PooledSessionState.BUSY
-                            slot.queue_size = max(0, slot.queue_size - 1)
+                            if queue_held:
+                                slot.queue_size = max(0, slot.queue_size - 1)
+                                queue_held = False
                             entered_turn = True
                     else:
                         should_close_dead = False
@@ -582,14 +625,18 @@ class AcpSessionPool:
                                 PooledSessionState.QUARANTINED,
                                 PooledSessionState.DRAINING,
                             ):
-                                slot.queue_size = max(0, slot.queue_size - 1)
+                                if queue_held:
+                                    slot.queue_size = max(0, slot.queue_size - 1)
+                                    queue_held = False
                                 raise RuntimeError(
                                     "Session pool is shut down"
                                     if self._closed
                                     else f"Session slot is no longer active: {slot.state}"
                                 )
                             slot.state = PooledSessionState.DRAINING
-                            slot.queue_size = max(0, slot.queue_size - 1)
+                            if queue_held:
+                                slot.queue_size = max(0, slot.queue_size - 1)
+                                queue_held = False
                             if self._slots.get(key) is slot:
                                 del self._slots[key]
                             rec_dead = slot.ownership_record
@@ -640,6 +687,17 @@ class AcpSessionPool:
                             PooledSessionState.BUSY,
                             PooledSessionState.WAITING_PERMISSION,
                         ):
+                            if self._closed:
+                                slot.state = PooledSessionState.DRAINING
+                            else:
+                                slot.state = PooledSessionState.IDLE
+                                slot.last_idle_at = time.time()
+                else:
+                    with self._lock:
+                        if queue_held:
+                            slot.queue_size = max(0, slot.queue_size - 1)
+                            queue_held = False
+                        if slot.state == PooledSessionState.CHECKING:
                             if self._closed:
                                 slot.state = PooledSessionState.DRAINING
                             else:
@@ -731,7 +789,11 @@ class AcpSessionPool:
                     deferred.append(("closing", rec))
                     inflight_record_ids.add(rec.record_id)
                 elif (
-                    rec.slot.state in (PooledSessionState.BUSY, PooledSessionState.WAITING_PERMISSION)
+                    rec.slot.state in (
+                        PooledSessionState.CHECKING,
+                        PooledSessionState.BUSY,
+                        PooledSessionState.WAITING_PERMISSION,
+                    )
                     or rec.slot.turn_lock.locked()
                     or rec.slot.queue_size > 0
                 ):
@@ -762,6 +824,7 @@ class AcpSessionPool:
                     continue
                 with self._lock:
                     busy = reason == "busy" or rec.slot.state in (
+                        PooledSessionState.CHECKING,
                         PooledSessionState.BUSY,
                         PooledSessionState.WAITING_PERMISSION,
                     )

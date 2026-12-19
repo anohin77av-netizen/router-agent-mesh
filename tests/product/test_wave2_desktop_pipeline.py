@@ -683,3 +683,273 @@ def test_qwen_poll_gives_grace_period_after_active_indicator_clears(monkeypatch)
     except UITimeoutError as exc:
         assert "UI_STREAM_STALLED" in str(exc)
         assert clock["t"] >= 95.0
+
+
+def test_qwen_poll_rejects_dropped_or_stale_sample_after_streaming(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+
+    for drop in ({}, {"assistantCount": 1, "reply": "old"}):
+        now = [0.0]
+        monkeypatch.setattr(
+            mod,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: now[0],
+                sleep=lambda delta: now.__setitem__(0, now[0] + delta),
+            ),
+        )
+        first = {
+            "assistantCount": 2,
+            "reply": "partial",
+            "generating": True,
+            "streamingIncomplete": True,
+        }
+        monkeypatch.setattr(
+            mod,
+            "_cdp_eval_on_ws",
+            lambda *a, **k: first if now[0] == 0.0 else drop,
+        )
+        with pytest.raises(mod.UITimeoutError):
+            mod._poll_qwen_ws_reply(
+                None,
+                call_id=1,
+                prev_count=1,
+                prev_reply="old",
+                url="",
+                title="",
+                used_model="",
+                reply_timeout_s=2.0,
+                stable_ms=300,
+            )
+
+
+def test_qwen_poll_recovers_complete_reply_after_empty_sample(monkeypatch):
+    from types import SimpleNamespace
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+
+    now = [0.0]
+    monkeypatch.setattr(
+        mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delta: now.__setitem__(0, now[0] + delta),
+        ),
+    )
+
+    def read(*args, **kwargs):
+        if now[0] == 0.0:
+            return {
+                "assistantCount": 2,
+                "reply": "partial",
+                "generating": True,
+                "streamingIncomplete": True,
+            }
+        if now[0] < 0.6:
+            return {}
+        return {
+            "assistantCount": 2,
+            "reply": "complete",
+            "hasFooterCopy": True,
+            "hasPhaseAnswer": True,
+        }
+
+    monkeypatch.setattr(mod, "_cdp_eval_on_ws", read)
+    result = mod._poll_qwen_ws_reply(
+        None,
+        call_id=1,
+        prev_count=1,
+        prev_reply="old",
+        url="",
+        title="",
+        used_model="",
+        reply_timeout_s=2.0,
+        stable_ms=300,
+    )
+    assert result["reply"] == "complete"
+
+
+def test_qwen_poll_detects_stall_when_phase_think_persists_in_dom(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+
+    now = [0.0]
+    monkeypatch.setattr(
+        mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delta: now.__setitem__(0, now[0] + delta),
+        ),
+    )
+    stalled = {
+        "assistantCount": 2,
+        "reply": "```python\ndef broken():\n    pass",
+        "thinking": True,
+        "hasPhaseAnswer": True,
+        "hasStopBtn": False,
+        "hasFooterCopy": False,
+        "generating": True,
+        "streamingIncomplete": True,
+    }
+    monkeypatch.setattr(mod, "_cdp_eval_on_ws", lambda *a, **k: stalled)
+    with pytest.raises(mod.UIStreamStalledError) as exc_info:
+        mod._poll_qwen_ws_reply(
+            None,
+            call_id=1,
+            prev_count=1,
+            prev_reply="",
+            url="https://chat.qwen.ai/c/think",
+            title="Qwen",
+            used_model="Qwen4-Max",
+            reply_timeout_s=10.0,
+            stable_ms=100,
+            stream_stall_s=1.0,
+        )
+    exc = exc_info.value
+    assert isinstance(exc, mod.UITimeoutError)
+    assert exc.code == "UI_STREAM_STALLED"
+    assert "UI_STREAM_STALLED" in str(exc)
+
+
+def test_qwen_poll_deadline_does_not_recover_while_stop_btn_active(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+
+    now = [0.0]
+    monkeypatch.setattr(
+        mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delta: now.__setitem__(0, now[0] + delta),
+        ),
+    )
+    final_state = {
+        "assistantCount": 2,
+        "reply": "almost done",
+        "hasStopBtn": True,
+        "generating": False,
+        "streamingIncomplete": False,
+        "hasFooterCopy": False,
+        "hasPhaseAnswer": True,
+    }
+    monkeypatch.setattr(mod, "_cdp_eval_on_ws", lambda *a, **k: final_state)
+    with pytest.raises(mod.UITimeoutError):
+        mod._poll_qwen_ws_reply(
+            None,
+            call_id=1,
+            prev_count=1,
+            prev_reply="",
+            url="https://chat.qwen.ai/c/stop",
+            title="Qwen",
+            used_model="Qwen4-Max",
+            reply_timeout_s=0.0,
+            stable_ms=100,
+        )
+
+
+def test_qwen_poll_missing_samples_do_not_count_as_confirmed_stall(monkeypatch):
+    from types import SimpleNamespace
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+
+    now = [0.0]
+    monkeypatch.setattr(
+        mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delta: now.__setitem__(0, now[0] + delta),
+        ),
+    )
+
+    partial = {
+        "assistantCount": 2,
+        "reply": "```python\ndef x():",
+        "hasPhaseAnswer": True,
+        "hasFooterCopy": False,
+        "hasStopBtn": False,
+        "thinking": False,
+        "generating": True,
+        "streamingIncomplete": True,
+    }
+    complete = {
+        "assistantCount": 2,
+        "reply": "```python\ndef x():\n    return 1\n```",
+        "hasPhaseAnswer": True,
+        "hasFooterCopy": True,
+        "hasStopBtn": False,
+        "thinking": False,
+        "generating": False,
+        "streamingIncomplete": False,
+    }
+
+    def read(*args, **kwargs):
+        t = now[0]
+        if t < 0.2:
+            return partial
+        if t < 2.0:
+            return {}
+        if t < 2.3:
+            return partial
+        return complete
+
+    monkeypatch.setattr(mod, "_cdp_eval_on_ws", read)
+    result = mod._poll_qwen_ws_reply(
+        None,
+        call_id=1,
+        prev_count=1,
+        prev_reply="",
+        url="https://chat.qwen.ai/c/gap",
+        title="Qwen",
+        used_model="Qwen4-Max",
+        reply_timeout_s=5.0,
+        stable_ms=100,
+        stream_stall_s=1.0,
+    )
+    assert result["ok"] is True
+    assert "return 1" in result["reply"]
+
+
+def test_qwen_poll_deadline_recovers_fallback_markdown_with_persistent_thinking(monkeypatch):
+    from types import SimpleNamespace
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+
+    now = [0.0]
+    monkeypatch.setattr(
+        mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delta: now.__setitem__(0, now[0] + delta),
+        ),
+    )
+    final_state = {
+        "assistantCount": 2,
+        "reply": "fallback markdown answer",
+        "thinking": True,
+        "hasPhaseAnswer": False,
+        "hasFooterCopy": True,
+        "hasStopBtn": False,
+        "generating": False,
+        "streamingIncomplete": False,
+    }
+    monkeypatch.setattr(mod, "_cdp_eval_on_ws", lambda *a, **k: final_state)
+    res = mod._poll_qwen_ws_reply(
+        None,
+        call_id=1,
+        prev_count=1,
+        prev_reply="",
+        url="https://chat.qwen.ai/c/fallback",
+        title="Qwen",
+        used_model="Qwen4-Max",
+        reply_timeout_s=0.0,
+        stable_ms=100,
+    )
+    assert res["ok"] is True
+    assert res["reply"] == "fallback markdown answer"
+    assert res["recovered_on_deadline"] is True

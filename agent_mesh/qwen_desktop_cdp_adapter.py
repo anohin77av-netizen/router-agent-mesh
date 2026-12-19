@@ -16,6 +16,12 @@ from websockets.sync.client import connect as ws_connect
 from .events import redact_secrets
 from .gemini_desktop_ui_adapter import UIAdapterError, UILeaseBusyError, UITimeoutError, assert_safe_for_ui
 
+
+class UIStreamStalledError(UITimeoutError):
+    """Raised when Qwen stops generating mid-stream without closing/completing."""
+
+    code = "UI_STREAM_STALLED"
+
 DEFAULT_QWEN_CDP_ENDPOINT = "http://127.0.0.1:9229"
 DEFAULT_QWEN_MODEL = "Qwen4-Max"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -463,15 +469,25 @@ def _poll_qwen_ws_reply(
         if cur_reply and cur_reply != last_nonempty_reply:
             last_nonempty_reply = cur_reply
             last_content_change = now
-        is_active = bool(state.get("hasStopBtn")) or bool(state.get("thinking"))
-        if is_active:
+        if state:
+            is_thinking_only = (
+                bool(state.get("thinking"))
+                and not bool(state.get("hasPhaseAnswer"))
+                and not cur_reply
+            )
+            is_active = bool(state.get("hasStopBtn")) or is_thinking_only
+            if is_active:
+                inactive_since = None
+            elif inactive_since is None:
+                inactive_since = now
+        else:
+            is_active = False
             inactive_since = None
-        elif inactive_since is None:
-            inactive_since = now
         has_new_turn = cur_count > prev_count or (cur_reply and cur_reply != prev_reply)
         has_unclosed_fence = _has_unclosed_code_fence(cur_reply)
         still_generating = (
             bool(state.get("generating"))
+            or bool(state.get("hasStopBtn"))
             or bool(state.get("hasStreamingCodeBody"))
             or has_unclosed_fence
             or (has_new_turn and not state.get("hasPhaseAnswer") and not cur_reply)
@@ -487,7 +503,7 @@ def _poll_qwen_ws_reply(
             and (now - max(last_content_change, inactive_since)) >= float(stream_stall_s)
         ):
             stalled_for = now - max(last_content_change, inactive_since)
-            raise UITimeoutError(
+            raise UIStreamStalledError(
                 f"UI_STREAM_STALLED: Qwen stream stalled for {stalled_for:.1f}s "
                 f"without completing (reply_len={len(cur_reply)}, hasFooterCopy=False, "
                 f"hasStopBtn=False, unclosed_fence={has_unclosed_fence})"
@@ -503,7 +519,11 @@ def _poll_qwen_ws_reply(
         else:
             required_stable_s = stable_s
 
-        if has_new_turn and cur_reply and cur_reply != last_seen:
+        # Lost or stale CDP samples cannot confirm a previously streaming fragment.
+        if not cur_reply or cur_reply == prev_reply:
+            last_seen = ""
+            last_change = now
+        elif has_new_turn and cur_reply != last_seen:
             last_seen = cur_reply
             last_change = now
         elif still_generating:
@@ -536,10 +556,17 @@ def _poll_qwen_ws_reply(
     streaming_incomplete = bool(state.get("streamingIncomplete")) and not bool(
         state.get("hasFooterCopy")
     )
+    deadline_thinking_only = (
+        bool(state.get("thinking"))
+        and not bool(state.get("hasPhaseAnswer"))
+        and not bool(state.get("hasFooterCopy"))
+    )
     if (
         cur_reply
         and cur_reply != prev_reply
         and not state.get("generating")
+        and not state.get("hasStopBtn")
+        and not deadline_thinking_only
         and not state.get("hasStreamingCodeBody")
         and not streaming_incomplete
         and not _has_unclosed_code_fence(cur_reply)

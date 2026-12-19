@@ -164,3 +164,224 @@ def test_ancestor_symlink_guard(tmp_path: Path):
     # 2. Path escaping workspace via relative traversal
     with pytest.raises(PermissionError, match="outside workspace"):
         tools._resolve_safe_path("../outside_dir/escaped.txt")
+
+
+def test_session_pool_checking_state_and_turn_lock_during_inspection(tmp_path: Path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class InspectableClient:
+        def __init__(self, key: SessionPoolKey):
+            self.key = key
+            self.guardian_client = self
+
+        def start(self):
+            pass
+
+        def close(self):
+            return {"cleanup_state": "verified", "complete_tree": True}
+
+        def inspect(self, **kwargs):
+            started.set()
+            assert release.wait(5.0)
+            return {"status": "ok", "active_processes": 1}
+
+    pool = AcpSessionPool(
+        state_dir=tmp_path,
+        client_factory=InspectableClient,
+        idle_timeout_s=0.05,
+    )
+    key = SessionPoolKey(
+        owner_key="owner_check",
+        role="worker",
+        profile_id="codex_acp",
+        profile_revision="v1",
+        canonical_workspace=str(tmp_path / "ws"),
+        model_config_digest="cfg",
+        policy_digest="pol",
+    )
+
+    def run_turn() -> bool:
+        with pool.acquire(key, timeout_s=6.0):
+            return True
+
+    try:
+        assert run_turn() is True
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            try:
+                fut_a = ex.submit(run_turn)
+                assert started.wait(2.0)
+                fut_b = ex.submit(run_turn)
+                deadline = time.monotonic() + 2.0
+                entry = None
+                while time.monotonic() < deadline:
+                    entry = pool.observer_snapshot()["slots"][0]
+                    if entry["queue_size"] == 2:
+                        break
+                    time.sleep(0.005)
+                assert entry is not None
+                assert entry["state"] == "CHECKING"
+                assert entry["queue_size"] == 2
+                assert entry["turn_lock_busy"] is True
+                assert entry["in_use"] is True
+                assert pool.evict_idle(now=time.time() + 1000.0) == []
+                assert not fut_a.done() and not fut_b.done()
+            finally:
+                release.set()
+            assert fut_a.result() and fut_b.result()
+
+        settled = pool.observer_snapshot()["slots"][0]
+        assert settled["state"] == "IDLE"
+        assert settled["queue_size"] == 0
+        assert settled["turn_lock_busy"] is False
+        assert settled["in_use"] is False
+    finally:
+        pool.shutdown()
+
+
+def test_session_pool_checking_deadline_expiry_restores_idle(tmp_path: Path):
+    started = threading.Event()
+    release = threading.Event()
+    hold_inspect = True
+
+    class SlowInspectClient:
+        def __init__(self, key: SessionPoolKey):
+            self.key = key
+            self.guardian_client = self
+
+        def start(self):
+            pass
+
+        def close(self):
+            return {"cleanup_state": "verified", "complete_tree": True}
+
+        def inspect(self, **kwargs):
+            if hold_inspect:
+                started.set()
+                release.wait(5.0)
+            return {"status": "ok", "active_processes": 1}
+
+    pool = AcpSessionPool(state_dir=tmp_path, client_factory=SlowInspectClient)
+    key = SessionPoolKey(
+        owner_key="owner_timeout",
+        role="worker",
+        profile_id="codex_acp",
+        profile_revision="v1",
+        canonical_workspace=str(tmp_path / "ws"),
+        model_config_digest="cfg",
+        policy_digest="pol",
+    )
+
+    try:
+        hold_inspect = False
+        with pool.acquire(key, timeout_s=2.0):
+            pass
+
+        hold_inspect = True
+        timer = threading.Timer(0.3, release.set)
+        timer.start()
+        try:
+            with pytest.raises(TimeoutError):
+                with pool.acquire(key, timeout_s=0.15):
+                    pass
+        finally:
+            release.set()
+            timer.cancel()
+
+        settled = pool.observer_snapshot()["slots"][0]
+        assert settled["state"] == "IDLE"
+        assert settled["queue_size"] == 0
+        assert settled["turn_lock_busy"] is False
+        assert settled["in_use"] is False
+
+        hold_inspect = False
+        with pool.acquire(key, timeout_s=2.0):
+            pass
+    finally:
+        pool.shutdown()
+
+
+def test_session_pool_checking_shutdown_waits_for_inspect(tmp_path: Path):
+    started = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+
+    class ShutdownInspectClient:
+        def __init__(self, key: SessionPoolKey):
+            self.key = key
+            self.guardian_client = self
+            self.inspect_calls = 0
+
+        def start(self):
+            pass
+
+        def close(self):
+            events.append("close")
+            return {"cleanup_state": "verified", "complete_tree": True}
+
+        def inspect(self, **kwargs):
+            self.inspect_calls += 1
+            if self.inspect_calls >= 1:
+                events.append("inspect_start")
+                started.set()
+                assert release.wait(5.0)
+                events.append("inspect_end")
+            return {"status": "ok", "active_processes": 1}
+
+    pool = AcpSessionPool(state_dir=tmp_path, client_factory=ShutdownInspectClient)
+    key = SessionPoolKey(
+        owner_key="owner_shut",
+        role="worker",
+        profile_id="codex_acp",
+        profile_revision="v1",
+        canonical_workspace=str(tmp_path / "ws"),
+        model_config_digest="cfg",
+        policy_digest="pol",
+    )
+
+    with pool.acquire(key, timeout_s=2.0):
+        pass
+
+    caller_error: list[BaseException] = []
+    shutdown_result: list[dict] = []
+
+    def caller_worker():
+        try:
+            with pool.acquire(key, timeout_s=5.0):
+                pass
+        except BaseException as exc:
+            caller_error.append(exc)
+
+    def shutdown_worker():
+        shutdown_result.append(pool.shutdown(grace_s=3.0))
+
+    t_caller = threading.Thread(target=caller_worker)
+    t_caller.start()
+    assert started.wait(2.0)
+
+    t_shut = threading.Thread(target=shutdown_worker)
+    t_shut.start()
+    shut_deadline = time.monotonic() + 2.0
+    while time.monotonic() < shut_deadline:
+        with pool._lock:
+            if pool._closed:
+                break
+        time.sleep(0.005)
+    with pool._lock:
+        assert pool._closed is True
+    assert t_shut.is_alive()
+    assert "close" not in events
+
+    release.set()
+    t_caller.join(timeout=5.0)
+    t_shut.join(timeout=5.0)
+
+    assert len(caller_error) == 1
+    assert isinstance(caller_error[0], RuntimeError)
+    assert "Session pool is shut down" in str(caller_error[0])
+    assert len(shutdown_result) == 1
+    assert shutdown_result[0]["cleanup_state"] == "verified"
+    assert shutdown_result[0]["unclosed_sessions_count"] == 0
+    assert events == ["inspect_start", "inspect_end", "close"]

@@ -51,6 +51,27 @@ def test_pool_observer_snapshot_immutability(tmp_path: Path):
     assert slot_info["state"] == "IDLE"
     assert "secret-owner-123" not in slot_info["owner_label"]
     assert len(slot_info["owner_label"]) == 8
+    assert slot_info["turn_lock_busy"] is False
+    assert slot_info["in_use"] is False
+
+    # IDLE with queued waiter -> in_use is True without lock held
+    slot.queue_size = 1
+    snap_queued = pool.observer_snapshot()["slots"][0]
+    assert snap_queued["state"] == "IDLE"
+    assert snap_queued["turn_lock_busy"] is False
+    assert snap_queued["in_use"] is True
+    slot.queue_size = 0
+
+    # CHECKING with turn_lock held -> snapshot must not block on turn_lock
+    slot.state = PooledSessionState.CHECKING
+    assert slot.turn_lock.acquire(blocking=False) is True
+    try:
+        snap_checking = pool.observer_snapshot()["slots"][0]
+        assert snap_checking["state"] == "CHECKING"
+        assert snap_checking["turn_lock_busy"] is True
+        assert snap_checking["in_use"] is True
+    finally:
+        slot.turn_lock.release()
 
 
 def test_pool_observation_publisher_and_reader_lifecycle(tmp_path: Path):
