@@ -341,34 +341,45 @@ def _build_qwen_submit_js(prompt: str, model: str = DEFAULT_QWEN_MODEL) -> str:
   const text = {prompt_lit};
   const desiredModel = {model_lit};
   let selectedModel = '';
-  const trigger = document.querySelector('.wms-trigger, [aria-label="Select Model"]');
+  let modelMatched = false;
+  let availableModels = [];
+  const trigger = document.querySelector(
+    '.mms-trigger, .wms-trigger, [aria-label="Select Model"], [aria-label^="Модели"], [aria-label^="Select Model"], [aria-label^="Models"]'
+  );
   if (trigger) {{
     selectedModel = (trigger.innerText || '').trim();
-    if (desiredModel && selectedModel.toLowerCase() !== desiredModel.toLowerCase()) {{
+    const wantLower = desiredModel.toLowerCase();
+    if (!desiredModel || selectedModel.toLowerCase() === wantLower) {{
+      modelMatched = Boolean(selectedModel);
+    }} else {{
       trigger.click();
-      await new Promise(r => setTimeout(r, 250));
-      const wantLower = desiredModel.toLowerCase();
-      const candidates = Array.from(document.querySelectorAll('.wms-list__item, [role="menuitem"], [role="option"]'));
+      await new Promise(r => setTimeout(r, 300));
+      const candidates = Array.from(document.querySelectorAll('.mms-list__item, .wms-list__item, [role="menuitem"], [role="option"]'));
       let matched = null;
       for (const item of candidates) {{
-        const nameEl = item.querySelector ? item.querySelector('.wms-list__name-text') : null;
+        const nameEl = item.querySelector ? item.querySelector('.mms-list__name-text, .wms-list__name-text') : null;
         const label = ((nameEl ? nameEl.innerText : item.innerText) || '').trim();
-        if (label.toLowerCase() === wantLower || label.toLowerCase().includes(wantLower)) {{
+        if (label) availableModels.push(label);
+        if (!matched && (label.toLowerCase() === wantLower || label.toLowerCase().includes(wantLower))) {{
           matched = item;
-          break;
         }}
       }}
       if (matched) {{
         matched.click();
-        await new Promise(r => setTimeout(r, 150));
-        selectedModel = (trigger.innerText || '').trim() || desiredModel;
-      }} else if (document.body && typeof document.body.click === 'function') {{
-        document.body.click();
+        await new Promise(r => setTimeout(r, 200));
+        selectedModel = (trigger.innerText || '').trim();
+        modelMatched = selectedModel.toLowerCase() === wantLower || selectedModel.toLowerCase().includes(wantLower);
+      }} else {{
+        document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
+        if (document.body && typeof document.body.click === 'function') {{
+          document.body.click();
+        }}
+        selectedModel = (trigger.innerText || '').trim();
       }}
     }}
   }}
   const ta = document.querySelector('textarea.message-input-textarea, textarea[placeholder*="Qwen"]');
-  if (!ta) return {{ ok: false, error: 'QWEN_INPUT_NOT_FOUND' }};
+  if (!ta) return {{ ok: false, error: 'QWEN_INPUT_NOT_FOUND', selectedModel, modelMatched, availableModels }};
   const prevTurns = document.querySelectorAll('.qwen-chat-message-assistant').length;
   ta.focus();
   const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
@@ -383,12 +394,12 @@ def _build_qwen_submit_js(prompt: str, model: str = DEFAULT_QWEN_MODEL) -> str:
   const sendBtn = document.querySelector('button.send-button');
   if (sendBtn && !sendBtn.disabled) {{
     sendBtn.click();
-    return {{ ok: true, method: 'button', prevTurns, selectedModel }};
+    return {{ ok: true, method: 'button', prevTurns, selectedModel, requestedModel: desiredModel, modelMatched, availableModels }};
   }}
   ta.dispatchEvent(new KeyboardEvent('keydown', {{
     key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
   }}));
-  return {{ ok: true, method: 'enter', prevTurns, selectedModel }};
+  return {{ ok: true, method: 'enter', prevTurns, selectedModel, requestedModel: desiredModel, modelMatched, availableModels }};
 }})()
 """.strip()
 
@@ -428,6 +439,8 @@ def _poll_qwen_ws_reply(
     used_model: str,
     reply_timeout_s: float,
     stable_ms: int,
+    requested_model: str = "",
+    model_matched: bool | None = None,
 ) -> dict[str, Any]:
     """Shared stabilization poll loop for sync and split-lease Qwen CDP turns."""
     deadline = time.monotonic() + float(reply_timeout_s)
@@ -481,6 +494,10 @@ def _poll_qwen_ws_reply(
             }
             if used_model:
                 out["model"] = used_model
+            if requested_model:
+                out["requested_model"] = requested_model
+            if model_matched is not None:
+                out["model_matched"] = model_matched
             return redact_secrets(out)
         time.sleep(min(0.15, stable_s / 3.0))
 
@@ -507,6 +524,10 @@ def _poll_qwen_ws_reply(
         }
         if used_model:
             out["model"] = used_model
+        if requested_model:
+            out["requested_model"] = requested_model
+        if model_matched is not None:
+            out["model_matched"] = model_matched
         return redact_secrets(out)
 
     raise UITimeoutError("UI_REPLY_TIMEOUT: Qwen reply did not stabilize before timeout")
@@ -575,7 +596,9 @@ class QwenDesktopCdpAdapter:
                 call_id += 1
                 if not submit_res.get("ok"):
                     raise CdpProtocolError(str(submit_res.get("error") or "Failed to submit prompt to Qwen DOM"))
-                used_model = str(submit_res.get("selectedModel") or model or "").strip()
+                used_model = str(submit_res.get("selectedModel") or "").strip()
+                raw_matched = submit_res.get("modelMatched")
+                model_matched = bool(raw_matched) if isinstance(raw_matched, bool) else None
 
                 return _poll_qwen_ws_reply(
                     ws,
@@ -587,6 +610,8 @@ class QwenDesktopCdpAdapter:
                     used_model=used_model,
                     reply_timeout_s=reply_timeout_s,
                     stable_ms=stable_ms,
+                    requested_model=model,
+                    model_matched=model_matched,
                 )
         finally:
             self._busy_lock.release()
@@ -635,7 +660,9 @@ class QwenDesktopCdpAdapter:
                 ) or {}
                 if not submit_res.get("ok"):
                     raise CdpProtocolError(str(submit_res.get("error") or "Failed to submit prompt to Qwen DOM"))
-                used_model = str(submit_res.get("selectedModel") or model or "").strip()
+                used_model = str(submit_res.get("selectedModel") or "").strip()
+                raw_matched = submit_res.get("modelMatched")
+                model_matched = bool(raw_matched) if isinstance(raw_matched, bool) else None
             return {
                 "ws_url": selected.ws_url,
                 "url": selected.url,
@@ -643,6 +670,8 @@ class QwenDesktopCdpAdapter:
                 "prev_count": prev_count,
                 "prev_reply": prev_reply,
                 "used_model": used_model,
+                "requested_model": model,
+                "model_matched": model_matched,
             }
         finally:
             self._busy_lock.release()

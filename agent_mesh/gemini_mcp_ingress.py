@@ -1402,17 +1402,21 @@ class GeminiMcpIngress:
                 )
             except Exception:
                 pass
-            return self._tool_result(
-                req_id,
-                {
-                    "ok": True,
-                    "app": app,
-                    "worktree_path": str(wt_root),
-                    **staged_info,
-                    "reply_chars": len(reply_txt),
-                    "reply_preview": preview,
-                },
-            )
+            payload: dict[str, Any] = {
+                "ok": True,
+                "app": app,
+                "worktree_path": str(wt_root),
+                **staged_info,
+                "reply_chars": len(reply_txt),
+                "reply_preview": preview,
+            }
+            if chat_res.get("model"):
+                payload["model"] = chat_res["model"]
+            if chat_res.get("requested_model"):
+                payload["requested_model"] = chat_res["requested_model"]
+            if "model_matched" in chat_res:
+                payload["model_matched"] = chat_res["model_matched"]
+            return self._tool_result(req_id, payload)
         except DesktopCodePipelineError as exc:
             return self._rpc_err(req_id, -32602, str(exc), data={"error_code": exc.code})
         except UISecretBlockedError as exc:

@@ -391,3 +391,83 @@ def test_extract_code_blocks_strips_qwen_dom_line_number_gutter():
     blocks_comment = extract_code_blocks(comment_text, language="python")
     assert len(blocks_comment) == 1
     assert blocks_comment[0] == "# comment\ndef g():\n    return 2"
+
+
+def test_qwen_submit_js_switches_mms_trigger_and_reports_mismatch():
+    import json
+    import shutil
+    import subprocess
+    from agent_mesh.qwen_desktop_cdp_adapter import _build_qwen_submit_js
+
+    if not shutil.which("node"):
+        return
+
+    probe = r"""
+    const payload = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+    async function runCase(desired) {
+      let currentModel = 'Qwen3.7-Plus';
+      let menuOpen = false;
+      const items = [
+        { label: 'Qwen3.7-Plus', click() { currentModel = 'Qwen3.7-Plus'; menuOpen = false; } },
+        { label: 'Qwen4-Max', click() { currentModel = 'Qwen4-Max'; menuOpen = false; } },
+        { label: 'Qwen3.8-Max', click() { currentModel = 'Qwen3.8-Max'; menuOpen = false; } },
+      ].map(m => ({
+        querySelector: s => (s.includes('name-text') ? { innerText: m.label } : null),
+        innerText: m.label,
+        click: m.click,
+      }));
+      const trigger = {
+        get innerText() { return currentModel; },
+        click() { menuOpen = !menuOpen; },
+      };
+      const ta = {
+        value: '',
+        focus() {},
+        dispatchEvent() {},
+      };
+      const sendBtn = { disabled: false, clicked: false, click() { this.clicked = true; } };
+      const document = {
+        body: { click() { menuOpen = false; } },
+        dispatchEvent() { menuOpen = false; },
+        querySelector(s) {
+          if (s.includes('.mms-trigger')) return trigger;
+          if (s.includes('textarea')) return ta;
+          if (s.includes('send-button')) return sendBtn;
+          return null;
+        },
+        querySelectorAll(s) {
+          if (s.includes('.mms-list__item')) return menuOpen ? items : [];
+          return [];
+        },
+      };
+      const window = { HTMLTextAreaElement: { prototype: {} } };
+      class Event { constructor(t, o) { this.t = t; this.o = o; } }
+      class KeyboardEvent { constructor(t, o) { this.t = t; this.o = o; } }
+      return await eval(desired === 'Qwen4-Max' ? payload.jsMatch : payload.jsMiss);
+    }
+    Promise.all([runCase('Qwen4-Max'), runCase('NonExistent-99')]).then(([match, miss]) => {
+      process.stdout.write(JSON.stringify({ match, miss }));
+    });
+    """
+    proc = subprocess.run(
+        ["node", "-e", probe],
+        input=json.dumps(
+            {
+                "jsMatch": _build_qwen_submit_js("hi", model="Qwen4-Max"),
+                "jsMiss": _build_qwen_submit_js("hi", model="NonExistent-99"),
+            },
+            ensure_ascii=False,
+        ),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    assert data["match"]["ok"] is True
+    assert data["match"]["selectedModel"] == "Qwen4-Max"
+    assert data["match"]["modelMatched"] is True
+    assert data["miss"]["ok"] is True
+    assert data["miss"]["selectedModel"] == "Qwen3.7-Plus"
+    assert data["miss"]["modelMatched"] is False
+    assert "Qwen4-Max" in data["miss"]["availableModels"]
