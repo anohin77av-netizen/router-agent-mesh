@@ -219,6 +219,22 @@ class TaskService:
                 pass
         return self._book.all()
 
+    def _try_commit_verified_result(
+        self, task_id: str, attempt: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        try:
+            res = self.execution_manager.collect(attempt, wait_s=0.0)
+        except RuntimeError as exc:
+            return None, str(exc)
+        ex = res.execution or {}
+        if ex.get("complete_tree") is True and ex.get("cleanup_state") == "verified":
+            if ex.get("outcome") in ("completed", "failed", "timed_out", "canceled"):
+                committed = self._commit_collected(task_id, attempt, res)
+                if committed.get("outcome") is not None:
+                    return committed, None
+            return None, "unknown execution outcome"
+        return None, ex.get("reason")
+
     def cancel_task(
         self,
         task_id: str,
@@ -243,12 +259,15 @@ class TaskService:
             # establish that the verification process has stopped.
             attempt = task.get("attempt")
             if evidence is None and attempt and self.execution_manager.has_result(attempt):
-                current = self.reconcile_task(task_id)
-                if current.get("outcome") is not None:
-                    return current
+                committed, _ = self._try_commit_verified_result(task_id, attempt)
+                if committed is not None:
+                    return committed
 
             already_started = self._book.request_cancel(task_id)
             if not already_started:
+                current = self.get_task(task_id)
+                if current is not None and current.get("outcome") not in (None, "canceled"):
+                    return current
                 rec = self._book.mark_canceled(
                     task_id, evidence={"complete_tree": True, "cleanup_state": "verified"}
                 )
@@ -271,15 +290,15 @@ class TaskService:
             unconfirmed_reason = "process identity not published"
             if attempt:
                 self.execution_manager.request_cancel(attempt)
-                res = self.execution_manager.collect(attempt, wait_s=0.0)
-                ex = res.execution or {}
-                if ex.get("complete_tree") is True and ex.get("cleanup_state") == "verified":
-                    # The guardian may have committed a natural exit during cancellation.
-                    if ex.get("outcome") in ("completed", "failed", "timed_out", "canceled"):
-                        return self._commit_collected(task_id, attempt, res)
-                    return self._book.mark_stop_unconfirmed(task_id, "unknown execution outcome")
-                if ex.get("reason"):
-                    unconfirmed_reason = ex["reason"]
+                committed, reason = self._try_commit_verified_result(task_id, attempt)
+                if committed is not None:
+                    return committed
+                if reason == "unknown execution outcome":
+                    rec = self._book.mark_stop_unconfirmed(task_id, reason)
+                    self.record_event(task_id, "cancel_stop_unconfirmed", rec)
+                    return rec
+                if reason:
+                    unconfirmed_reason = reason
 
             pid = task.get("pid")
             create_time = task.get("create_time")
@@ -337,16 +356,18 @@ class TaskService:
                     return rec
 
                 if attempt and self.execution_manager.has_result(attempt):
-                    current = self.reconcile_task(task_id)
-                    if current.get("outcome") is not None:
-                        return current
+                    committed, _ = self._try_commit_verified_result(task_id, attempt)
+                    if committed is not None:
+                        return committed
                 rec = self._book.mark_canceled(
                     task_id, evidence={"complete_tree": True, "cleanup_state": "verified"}
                 )
                 self.record_event(task_id, "cancel_verified", rec)
                 return rec
 
-            return self._book.mark_stop_unconfirmed(task_id, unconfirmed_reason)
+            rec = self._book.mark_stop_unconfirmed(task_id, unconfirmed_reason)
+            self.record_event(task_id, "cancel_stop_unconfirmed", rec)
+            return rec
 
     def finish_task(
         self,
