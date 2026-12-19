@@ -15,6 +15,7 @@ from .bus_config import PrincipalIdentity, ScopedTokenRegistry
 from .codex_message_board_mcp import CodexMessageBoard
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION, negotiate_mcp_protocol_version
 from . import mcp_view
+from .events import redact_secrets
 from .mcp_stdio_base import extract_bearer as _extract_bearer
 from .runtime_config import is_leaf_context, RuntimeConfig, add_runtime_arguments, config_from_namespace
 
@@ -1588,9 +1589,11 @@ class RouterBusMcpServer:
                 task_result = gateway.get("result")
                 status_obj = task_result.get("status") if isinstance(task_result, dict) else None
                 state = status_obj.get("state") if isinstance(status_obj, dict) else None
-                execution_failed = state in {"failed", "canceled", "rejected"} and (
-                    self.modular_mcp_tools
-                    or params.get("name") in {"delegate_cli_agent", "isolated_worktree_task"}
+                name = params.get("name")
+                execution_failed = (
+                    name not in {"get_task", "cancel_task"}
+                    and state in {"failed", "canceled", "rejected"}
+                    and (self.modular_mcp_tools or name in {"delegate_cli_agent", "isolated_worktree_task"})
                 )
 
                 if error_obj is not None:
@@ -1599,8 +1602,9 @@ class RouterBusMcpServer:
                     if raw_code is None or raw_code == "":
                         raw_code = error_obj.get("code") if error_obj.get("code") is not None else "ERROR"
                     code_str = str(raw_code)
-                    message = str(error_obj.get("message") or "Gateway error")
-                    structured = {"code": code_str, "message": message, "data": data_dict}
+                    message = redact_secrets(str(error_obj.get("message") or "Gateway error"))
+                    safe_data = redact_secrets(data_dict)
+                    structured = {"code": code_str, "message": message, "data": safe_data}
                     text = f"{code_str}: {message}"
                     return {
                         "jsonrpc": "2.0",
@@ -1643,12 +1647,13 @@ class RouterBusMcpServer:
                     "result": mcp_view.success(payload, self._view, task=True),
                 }
             except Exception as exc:
+                safe_msg = redact_secrets(str(exc))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
-                        "structuredContent": {"code": type(exc).__name__, "message": str(exc), "data": {}},
+                        "content": [{"type": "text", "text": f"{type(exc).__name__}: {safe_msg}"}],
+                        "structuredContent": {"code": type(exc).__name__, "message": safe_msg, "data": {}},
                         "isError": True,
                     },
                 }

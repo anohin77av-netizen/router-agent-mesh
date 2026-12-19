@@ -770,6 +770,7 @@ class AcpDispatchMixin:
         exec_error: Exception | None = None
         record: dict[str, Any] | None = None
         run = WorkerRun(AGENT_ARGV_TEMPLATES)
+        skill = _ACP_SESSION_SKILL
         try:
             skill = str(payload.get("skill") or _ACP_SESSION_SKILL)
             if skill == _PIPELINE_SKILL:
@@ -781,16 +782,39 @@ class AcpDispatchMixin:
             record = self._finish_acp_result(task_id, result_data, stop_lock)
         except Exception as exc:  # worker must always settle the task
             exec_error = exc
+            cause = str(exc)
+            prompt = payload.get("prompt")
+            if isinstance(prompt, str) and len(prompt) >= 6:
+                cause = cause.replace(prompt, "<redacted>")
+                escaped = repr(prompt)[1:-1]
+                if escaped != prompt:
+                    cause = cause.replace(escaped, "<redacted>")
+            cause = _trim_utf8(redact_secrets(cause).encode("utf-8", "replace").decode("utf-8"), _ACP_SUMMARY_MAX_BYTES)
+            artifact = redact_secrets({
+                "status": "error",
+                "profile_id": payload.get("profile_id") or payload.get("agent") or payload.get("pipeline") or skill,
+                "error_cause": cause,
+                "elapsed_s": round(time.monotonic() - run.start, 4),
+                "exitCode": 1, "files_modified": [], "action_items": [],
+                **({"worktree_path": str(payload["worktree_path"])} if payload.get("worktree_path") else {}),
+            })
+            try:
+                path = self._acp_artifact_path(task_id)
+                blob = json.dumps(artifact, ensure_ascii=False, indent=2).encode("utf-8")
+                write_private_file(path, blob)
+                artifact.update(artifact_uri=path.as_uri(), artifact_sha256=hashlib.sha256(blob).hexdigest())
+            except Exception:
+                artifact["artifact_write_failed"] = True
             try:
                 with stop_lock:
                     record = self.task_service.finish_task(
                         task_id,
                         state="failed",
-                        artifact=None,
+                        artifact=artifact,
                         transport_status="error",
                         cli_exit=None,
                         envelope_valid=False,
-                        error_cause=redact_secrets(str(exc)),
+                        error_cause=cause,
                     )
             except Exception:
                 record = None

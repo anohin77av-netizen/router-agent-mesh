@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import http.client
 import json
 import os
@@ -24,10 +25,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .mcp_view import VALID_VIEWS, bridge_response
+from .mcp_view import VALID_VIEWS, _PROFILES, bridge_response
 from .events import redact_secrets
 from .gemini_mcp_bridge import HttpPostFn, _KeepAliveHttpPoster
-from .router_bus_mcp import MCP_PROTOCOL_VERSION, _BOARD_INBOX_TOOLS
+from .router_bus_mcp import MCP_PROTOCOL_VERSION, RouterBusMcpServer, _BOARD_INBOX_TOOLS
 from .runtime_config import RuntimeConfig, add_runtime_arguments, config_from_namespace
 
 _DEFAULT_HTTP_POSTER = _KeepAliveHttpPoster()
@@ -58,6 +59,8 @@ class RouterBusMcpStdioBridge:
         self.http_post: HttpPostFn = http_post or _default_http_post
         self.call_timeout_s = float(call_timeout_s)
         self.control_timeout_s = float(control_timeout_s)
+        self._cached_tools_list: dict[str, Any] | None = None
+        self._cached_tools_lists: dict[tuple[str, ...], dict[str, Any]] = {}
         self.board_only = bool(board_only)
         if mcp_view not in VALID_VIEWS:
             raise ValueError("invalid MCP view")
@@ -158,6 +161,10 @@ class RouterBusMcpStdioBridge:
             if poster is _default_http_post and frame.get("method") in {"ping", "initialize", "tools/list"}:
                 poster = _CONTROL_POSTER
             status, resp_bytes = poster(self.endpoint_url, headers, payload, timeout_s)
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read() if hasattr(exc, "read") else b""
+            detail = redact_secrets((raw_err or str(exc).encode("utf-8", errors="replace")).decode("utf-8", errors="replace"))
+            return False, None, f"Gateway HTTP {exc.code}: {detail}"
         except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as exc:
             return (
                 False,
@@ -216,32 +223,49 @@ class RouterBusMcpStdioBridge:
 
         timeout_s = self.call_timeout_s if method == "tools/call" else self.control_timeout_s
         enriched = self._inject_session_context(frame)
+        cache_key: tuple[str, ...] = ()
+        if method == "tools/list":
+            raw_params = enriched.get("params") if isinstance(enriched.get("params"), dict) else {}
+            raw_meta = raw_params.get("_meta") if isinstance(raw_params.get("_meta"), dict) else {}
+            raw_mods = raw_meta.get("allowed_modules")
+            if isinstance(raw_mods, (list, tuple)):
+                cache_key = tuple(sorted(str(m).strip() for m in raw_mods if isinstance(m, str) and m.strip()))
         ok, resp, err_msg = self._forward_rpc(enriched, timeout_s=timeout_s)
-        if ok:
-            if (
-                self.board_only
-                and method == "tools/list"
-                and isinstance(resp, dict)
-                and isinstance(resp.get("result"), dict)
-                and isinstance(resp["result"].get("tools"), list)
-            ):
-                filtered = [
-                    t
-                    for t in resp["result"]["tools"]
-                    if isinstance(t, dict) and t.get("name") in _BOARD_INBOX_TOOLS
-                ]
-                new_result = {**resp["result"], "tools": filtered}
-                if "count" in new_result:
-                    new_result["count"] = len(filtered)
-                return {**resp, "result": new_result}
-            if self.mcp_view != "full" and isinstance(resp, dict):
-                return bridge_response(
-                    method,
-                    resp,
-                    self.mcp_view,
-                    self.pins,
-                    hide_operator_only=self.hide_operator_only,
-                )
+        offline_list = method == "tools/list" and not ok and (err_msg or "").startswith(
+            "Agent Mesh Gateway is unreachable"
+        )
+        if offline_list:
+            cached = self._cached_tools_lists.get(cache_key)
+            if cached is not None:
+                return {**deepcopy(cached), "id": req_id}
+            # Static tools lack the discovery trio that activates profile filtering in selected_tools.
+            profile = _PROFILES.get(self.mcp_view)
+            tools = [
+                deepcopy(t) for t in RouterBusMcpServer.TOOLS
+                if t["name"] in self.pins or t.get("canonical_id") in self.pins
+                or ((profile is None or t["name"] in profile)
+                    and not (self.hide_operator_only and t.get("exposure") == "operator_only"))
+            ]
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+        if ok or offline_list:
+            if not isinstance(resp, dict):
+                return resp
+            resp = bridge_response(
+                method, resp, self.mcp_view, self.pins, hide_operator_only=self.hide_operator_only,
+            )
+            result = resp.get("result")
+            if (method == "tools/list" and "error" not in resp and isinstance(result, dict)
+                    and isinstance(result.get("tools"), list)):
+                if self.board_only:
+                    filtered = [t for t in result["tools"]
+                                if isinstance(t, dict) and t.get("name") in _BOARD_INBOX_TOOLS]
+                    result = {**result, "tools": filtered}
+                    if "count" in result:
+                        result["count"] = len(filtered)
+                    resp = {**resp, "result": result}
+                if ok:
+                    self._cached_tools_lists[cache_key] = deepcopy(resp)
+                    self._cached_tools_list = self._cached_tools_lists[cache_key]
             return resp
 
         if method == "ping":

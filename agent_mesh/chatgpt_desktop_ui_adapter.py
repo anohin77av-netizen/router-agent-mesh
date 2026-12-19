@@ -250,6 +250,12 @@ _GENERATING_RE = re.compile(
     r"^(?:Думает|Думаю|Размышля|Генерир|Печатает|Ищет|Ищу|Thinking|Generating|Searching).*",
     re.IGNORECASE,
 )
+_CHAT_STATUS_RE = re.compile(
+    r"(?:\d{2}:\d{2}\s+)?"
+    r"(?:Запуск\s+чата|Starting\s+chat"
+    r"|(?:Запуска(?:ется|ем|ю)|Выполняется|Анализир(?:ует|ую|уем)|Работает)\s*(?:\.{3}|…))",
+    re.IGNORECASE,
+)
 _ASSISTANT_LABEL_RE = re.compile(r"^(?:ChatGPT\s+(?:сказал|said):?)$", re.IGNORECASE)
 _USER_LABEL_RE = re.compile(r"^(?:Вы\s+(?:сказали|said):?)$", re.IGNORECASE)
 _ANSWER_READY_RE = re.compile(r"(?:Ответ\s+готов|Answer\s+ready)", re.IGNORECASE)
@@ -1044,13 +1050,13 @@ class ChatGptDesktopUIAdapter:
                 _GENERATING_RE.match(t.strip()) or _STOP_GENERATING_RE.fullmatch(t.strip())
                 for t in raw_texts
             ) or any(
-                _STOP_GENERATING_RE.fullmatch(str(button.get("n") or "").strip())
+                isinstance(button, dict) and _STOP_GENERATING_RE.fullmatch(str(button.get("n") or "").strip())
                 for button in state.get("buttons") or []
             ):
                 last_change = now
                 continue
             candidate = extract_reply_texts(raw_texts, prompt)
-            if not candidate or candidate == previous:
+            if not candidate or candidate == previous or _CHAT_STATUS_RE.fullmatch(candidate.strip()):
                 last_seen = ""
                 last_change = now
                 preamble_since = None
