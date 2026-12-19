@@ -545,7 +545,7 @@ function Get-TargetEdit([int64]$hwnd) {
     foreach ($e in $edits) {
         if ($e.Current.IsEnabled) {
             $target = $e
-            if ($e.Current.Name -match 'Спросить Gemini|Ask Gemini|Enter a prompt') { break }
+            if ($e.Current.Name -match 'Спросить Gemini|Введите запрос для Gemini|Введите запрос|Ask Gemini|Enter a prompt') { break }
         }
     }
     if (-not $target) { throw 'Input Edit element not found in RootWebArea' }
@@ -577,15 +577,55 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         if ($cmd -eq 'probe') {
             $visible = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' }).Count
             $gpids = @((Get-Process Gemini -ErrorAction SilentlyContinue).Id)
-            $root = [System.Windows.Automation.AutomationElement]::RootElement
-            $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+            if (-not ('Win32UiaProbe' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Win32UiaProbe {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder sb, int maxCount);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLengthW(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int maxCount);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    public sealed class WinInfo {
+        public long Hwnd;
+        public int Pid;
+        public string Title;
+        public string ClassName;
+    }
+    public static List<WinInfo> ListVisible() {
+        var result = new List<WinInfo>();
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLengthW(hWnd);
+            var titleSb = new StringBuilder(Math.Max(1, len + 1));
+            if (len > 0) GetWindowTextW(hWnd, titleSb, titleSb.Capacity);
+            var clsSb = new StringBuilder(256);
+            GetClassNameW(hWnd, clsSb, clsSb.Capacity);
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            result.Add(new WinInfo { Hwnd = hWnd.ToInt64(), Pid = unchecked((int)pid), Title = titleSb.ToString(), ClassName = clsSb.ToString() });
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+'@
+            }
+            $wins = [Win32UiaProbe]::ListVisible()
             $hwnd = 0
             $title = $null
             foreach ($w in $wins) {
-                if ($gpids -contains $w.Current.ProcessId -or ($w.Current.Name -eq 'Gemini' -and $w.Current.ClassName -match 'Chrome_WidgetWin')) {
-                    $hwnd = [int64]$w.Current.NativeWindowHandle
-                    $title = [string]$w.Current.Name
-                    break
+                if ($gpids -contains $w.Pid -or ($w.Title -eq 'Gemini' -and $w.ClassName -match 'Chrome_WidgetWin')) {
+                    if ($w.ClassName -match 'Chrome_WidgetWin' -or $hwnd -eq 0) {
+                        $hwnd = [int64]$w.Hwnd
+                        $title = [string]$w.Title
+                        if ($w.ClassName -match 'Chrome_WidgetWin' -and $w.Title -ne '') { break }
+                    }
                 }
             }
             Write-JsonLine @{ ok = $true; id = $reqId; visible_window_count = $visible; gemini_hwnd = $hwnd; gemini_title = $title; gemini_pids = $gpids }
@@ -759,7 +799,7 @@ public static class Win32UiaWin {
                 foreach ($e in $edits) {
                     if ($e.Current.IsEnabled) {
                         $eName = [string]$e.Current.Name
-                        if ($eName -notmatch 'Спросить Gemini|Ask Gemini|Enter a prompt') {
+                        if ($eName -notmatch 'Спросить Gemini|Введите запрос для Gemini|Введите запрос|Ask Gemini|Enter a prompt') {
                             $targetEdit = $e
                         }
                     }

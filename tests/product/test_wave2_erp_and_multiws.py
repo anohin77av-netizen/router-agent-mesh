@@ -236,3 +236,14 @@ def test_wave2_submodule_reexports_match_facades():
     assert acp_update_parser._extract_update_texts(
         [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "hello"}}}]
     ) == ("hello", "")
+
+
+def test_gemini_uia_probe_uses_enumwindows_and_matches_ru_composer():
+    from agent_mesh import gemini_desktop_ui_adapter as gda
+
+    script = gda._PERSISTENT_UIA_WORKER_PS
+    assert "Win32UiaProbe" in script
+    assert "EnumWindows" in script
+    assert "RootElement.FindAll" not in script
+    assert "$root.FindAll" not in script
+    assert script.count("Введите запрос для Gemini") >= 2
