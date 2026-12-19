@@ -34,7 +34,8 @@ def worker_env(source: dict[str, str]) -> dict[str, str]:
                            "ROUTER_COMPLIANCE_MODE", "ROUTER_EXECUTION_CONTRACT",
                            "ROUTER_COMPLIANCE_CANARY_AGENTS", "ROUTER_AGY_MODEL",
                            "ROUTER_WORKTREE_PATH", "ROUTER_WORKTREE_ROOT", "ROUTER_BUS_ROLE",
-                           "ROUTER_HOOK_STATE_DIR", "ROUTER_BUS_AVAILABLE", "ROUTER_DELEGATION_ADVISORY"}
+                           "ROUTER_HOOK_STATE_DIR", "ROUTER_BUS_AVAILABLE", "ROUTER_DELEGATION_ADVISORY",
+                           "ROUTER_ACP_CLEAN_READONLY"}
     return {
         key: value for key, value in source.items()
         if (not key.upper().startswith("ROUTER_") or key.upper() in allowed_router_keys)

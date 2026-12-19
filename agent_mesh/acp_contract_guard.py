@@ -786,6 +786,7 @@ class AcpContractGuard:
         policy_tokens = (key.policy_digest or "").split(":")
         allow_fs_read = "fs=0" not in policy_tokens
         allow_write = "rw" in policy_tokens
+        clean_read_only = "clean=1" in policy_tokens
         profile = build_writable_acp_profile(key.profile_id) if allow_write else get_profile_by_id(key.profile_id)
         assert self.pool is not None
         return AcpClient(
@@ -795,6 +796,7 @@ class AcpContractGuard:
             allow_fs_read=allow_fs_read,
             allow_write=allow_write,
             allowed_change_scope=("*",) if allow_write else (),
+            clean_read_only=clean_read_only,
         )
 
     def _allowed_write_roots(self) -> tuple[Path, ...]:
@@ -1243,6 +1245,17 @@ class AcpContractGuard:
                     client_tools.allowed_change_scope = ("*",)
                 if has_perm_policy_dict:
                     client_tools.permission_policy["use_structured_evaluator"] = True
+                if self.state_dir is not None:
+                    audit_path = self.state_dir / "acp_child_tool_audit.jsonl"
+                    audit_path.parent.mkdir(parents=True, exist_ok=True)
+                    audit_path.touch(exist_ok=True)
+                    set_audit_ctx = getattr(client, "set_turn_audit_context", None)
+                    if callable(set_audit_ctx):
+                        set_audit_ctx(
+                            task_id=req.correlation_id,
+                            correlation_id=req.correlation_id,
+                            audit_log_path=audit_path,
+                        )
                 try:
                     if norm_op == "fork":
                         assert clean_target_sid is not None
@@ -1392,6 +1405,9 @@ class AcpContractGuard:
                                 except Exception:
                                     pass
                 finally:
+                    clear_audit_ctx = getattr(client, "clear_turn_audit_context", None)
+                    if callable(clear_audit_ctx):
+                        clear_audit_ctx()
                     if has_fs_read_setter:
                         client_tools.set_allow_fs_read(prev_allow_fs_read)
                     if has_write_scope_attr:

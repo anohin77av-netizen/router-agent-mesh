@@ -226,6 +226,9 @@ class WarmAcpDispatcher:
             eff_policy = pool_key.policy_digest
             if not eff_allow_fs_read:
                 eff_policy = f"{eff_policy}:fs=0"
+            clean_read_only = bool(read_only and not clean_mcp_servers and not clean_worker_owner)
+            if clean_read_only:
+                eff_policy = f"{eff_policy}:clean=1"
             if clean_mcp_servers or clean_worker_owner:
                 mcp_sig = json.dumps(
                     {
@@ -251,6 +254,7 @@ class WarmAcpDispatcher:
                 or clean_worker_owner
                 or clean_mcp_servers
                 or not eff_allow_fs_read
+                or clean_read_only
             ):
                 pool_key = replace(
                     pool_key,

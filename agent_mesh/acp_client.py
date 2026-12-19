@@ -82,6 +82,7 @@ _PROTECTED_ENV_KEYS = frozenset(
         "ROUTER_V6_GATEWAY_TOKEN",
         "ROUTER_V6_GATEWAY_TOKEN_FILE",
         "ROUTER_V6_SHARED_MCP_TOKEN",
+        "ROUTER_ACP_CLEAN_READONLY",
         AUTO_COMPACT_OVERRIDE_ENV,
     }
 )
@@ -370,6 +371,7 @@ class AcpClient:
         allow_fs_read: bool = True,
         allow_write: bool = False,
         allowed_change_scope: Sequence[str] = (),
+        clean_read_only: bool = False,
     ) -> None:
         self.profile = profile
         self.run_dir = Path(run_dir).resolve()
@@ -392,6 +394,8 @@ class AcpClient:
             and self.profile.workspace_policy.get("allow_write", False)
         )
         self._native_read_only = self._is_native_acp and not self._allow_write
+        self._clean_read_only = bool(clean_read_only)
+        self._turn_audit_context: dict[str, Any] | None = None
         eff_permission_policy = dict(self.profile.permissions_policy)
         eff_change_scope = tuple(allowed_change_scope)
         if self._allow_write:
@@ -432,6 +436,22 @@ class AcpClient:
         self.last_load_history_updates: list[dict[str, Any]] = []
         self._closed_stderr_tail: list[str] = []
 
+    def set_turn_audit_context(
+        self,
+        *,
+        task_id: str | None = None,
+        correlation_id: str | None = None,
+        audit_log_path: Path | None = None,
+    ) -> None:
+        self._turn_audit_context = {
+            "task_id": task_id,
+            "correlation_id": correlation_id or task_id,
+            "audit_log_path": Path(audit_log_path) if audit_log_path is not None else None,
+        }
+
+    def clear_turn_audit_context(self) -> None:
+        self._turn_audit_context = None
+
     def start(self) -> None:
         """Spawns CLI inside GuardianControl and initializes IPC."""
         if self.server is not None:
@@ -455,6 +475,12 @@ class AcpClient:
         ):
             child_env.pop(name, None)
         child_env.update(MESH_ROLE="worker", MESH_LEAF="1", ROUTER_V6_DELEGATION_DEPTH="1")
+        if self._clean_read_only:
+            child_env["ROUTER_ACP_CLEAN_READONLY"] = "1"
+            if self.profile.id == "claude_acp":
+                child_env.setdefault("CLAUDE_PROJECT_DIR", str(self.workspace))
+            elif self.profile.id == "codex_acp":
+                child_env.setdefault("CODEX_CONFIG", json.dumps({"features": {"hooks": False}}))
         if self.auto_compact_override is not None:
             child_env[AUTO_COMPACT_OVERRIDE_ENV] = self.auto_compact_override
         self.server = GuardianControlServer(
@@ -609,6 +635,8 @@ class AcpClient:
                     if opt_kind in {"reject_once", "reject_always"} or str(opt_id or "").strip().lower() in {
                         "cancel",
                         "reject",
+                        "reject_once",
+                        "reject_always",
                         "deny",
                     }:
                         outcome = "denied"
@@ -638,6 +666,36 @@ class AcpClient:
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(log_path, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(entry, ensure_ascii=True, default=str) + "\n")
+                    fh.flush()
+            except (OSError, TypeError, ValueError):
+                pass
+        audit_ctx = getattr(self, "_turn_audit_context", None)
+        audit_log_path = audit_ctx.get("audit_log_path") if isinstance(audit_ctx, dict) else None
+        if audit_log_path is not None:
+            try:
+                decision = (
+                    "allow"
+                    if outcome in {"approved", "ok"} and error_code is None
+                    else (
+                        "deny"
+                        if outcome in {"denied", "cancelled"} or error_code is not None
+                        else str(outcome or "unknown")
+                    )
+                )
+                audit_row = {
+                    "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "task_id": audit_ctx.get("task_id"),
+                    "correlation_id": audit_ctx.get("correlation_id"),
+                    "profile_id": self.profile.id,
+                    "method": str(request.get("method") or ""),
+                    "tool_name": str(tool_name or request.get("method") or "unknown"),
+                    "decision": decision,
+                    "reason": str(error_message or outcome or ""),
+                }
+                audit_path = Path(audit_log_path)
+                audit_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(audit_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(audit_row, ensure_ascii=True, default=str) + "\n")
                     fh.flush()
             except (OSError, TypeError, ValueError):
                 pass
@@ -1396,7 +1454,12 @@ class AcpClient:
         effective_budget = turn_budget_s or self.turn_budget_s
         op_id = f"op_prompt_{turn_id}"
         self.active_turn_id = turn_id
-        self.tools.set_turn_context(turn_id=turn_id, session_id=target_sess_id)
+        audit_ctx = getattr(self, "_turn_audit_context", None)
+        self.tools.set_turn_context(
+            turn_id=turn_id,
+            task_id=audit_ctx.get("task_id") if isinstance(audit_ctx, dict) else None,
+            session_id=target_sess_id,
+        )
         if isinstance(self.guardian_client, GuardianControlClient):
             submit_res = self.guardian_client.submit_frame(
                 op_id, turn_id, frame, turn_budget_s=effective_budget

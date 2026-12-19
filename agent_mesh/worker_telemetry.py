@@ -82,14 +82,20 @@ class WorkerRun:
                 count = estimate_tokens(prompt) if isinstance(prompt, str) else 0
             except Exception:
                 count = 0
+            extra_payload: dict[str, Any] = {
+                "started_at": self.started_at,
+                "task_sha256": sha256(task_id.encode()).hexdigest(),
+                "read_only": skill == "delegate_cli_agent" or (
+                    skill == "delegate_acp_session" and payload.get("read_only") is True
+                ),
+            }
+            if worker == "capability":
+                extra_payload["canonical_id"] = str(payload.get("capability") or skill)
             record_bus_worker_run(
                 worker=worker, context_level=str(level) if level in ("L0_compact", "L0", "L1") else "raw",
                 mode="async" if skill == "delegate_acp_session" and payload.get("mode") == "async" else "sync",
                 input_tokens_est=count, latency_s=latency, status=status, failure_kind=failure,
-                extra={"started_at": self.started_at, "task_sha256": sha256(task_id.encode()).hexdigest(),
-                       "read_only": skill == "delegate_cli_agent" or (
-                           skill == "delegate_acp_session" and payload.get("read_only") is True
-                       )},
+                extra=extra_payload,
                 log_path=state_dir / "bus_worker_runs.jsonl",
             )
         except Exception:
