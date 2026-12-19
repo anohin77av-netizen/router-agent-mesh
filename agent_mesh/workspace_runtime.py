@@ -94,17 +94,8 @@ def execute_registered(paths: RuntimePaths, *, argv: list[str], cwd: Path,
     if is_leaf_context():
         raise PermissionError("leaf/observer context cannot dispatch another registered task")
     require_initialized(paths)
-    allowed_roots: list[Path] = [paths.workspace]
-    for raw_root in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
-        clean = raw_root.strip()
-        if not clean:
-            continue
-        try:
-            extra = Path(clean).resolve()
-        except OSError:
-            continue
-        if extra.is_dir() and extra not in allowed_roots:
-            allowed_roots.append(extra)
+    from .allowed_roots import resolve_extra_allowed_roots
+    allowed_roots = (paths.workspace, *resolve_extra_allowed_roots(paths.workspace, explicit_env_only=True))
     if not cwd.is_dir() or not any(cwd.is_relative_to(root) for root in allowed_roots):
         raise ValueError("execution cwd must be inside the configured workspace")
     if provider not in {"direct", "qwen"}:

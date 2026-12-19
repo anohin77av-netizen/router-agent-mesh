@@ -345,8 +345,8 @@ class DispatchLifecycleMixin:
             from agent_mesh.allowed_roots import resolve_extra_allowed_roots
 
             primary_root = self.ledger.repo_root.resolve()
-            extra_roots = list(resolve_extra_allowed_roots(primary_root))
             is_write_two_step = bool(cap is not None and cap.effect == EffectClass.WRITE_TWO_STEP)
+            extra_roots = resolve_extra_allowed_roots(primary_root, explicit_env_only=is_write_two_step)
             try:
                 requested_worktree = Path(worktree_path).resolve(strict=True)
                 inside = False

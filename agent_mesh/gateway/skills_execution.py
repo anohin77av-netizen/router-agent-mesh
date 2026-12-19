@@ -35,17 +35,17 @@ class SkillsExecutionMixin:
     """Mixin for MK4A2AGateway: Workspace validation and argv/CLI/worktree skill execution."""
 
 
-    def _allowed_workspace_roots(self) -> tuple[Path, ...]:
+    def _allowed_workspace_roots(self, *, explicit_env_only: bool = False) -> tuple[Path, ...]:
         from agent_mesh.allowed_roots import resolve_extra_allowed_roots
 
         primary = Path(self.repo_root).resolve()
-        return (primary, *resolve_extra_allowed_roots(primary))
+        return (primary, *resolve_extra_allowed_roots(primary, explicit_env_only=explicit_env_only))
 
-    def _validate_cwd(self, raw_cwd: str | None) -> Path:
+    def _validate_cwd(self, raw_cwd: str | None, *, explicit_env_only: bool = False) -> Path:
         target = Path(raw_cwd).resolve() if raw_cwd else self.repo_root
         if not target.exists() or not target.is_dir():
             raise QwenTransportError(f"Target cwd does not exist: {target}")
-        if not any(target.is_relative_to(root) for root in self._allowed_workspace_roots()):
+        if not any(target.is_relative_to(root) for root in self._allowed_workspace_roots(explicit_env_only=explicit_env_only)):
             raise QwenTransportError(
                 f"Security policy violation: cwd {target} must be inside {self.repo_root}"
             )
@@ -59,7 +59,7 @@ class SkillsExecutionMixin:
         argv = payload.get("argv")
         if not isinstance(argv, list) or not argv:
             raise QwenTransportError("exec_argv requires non-empty 'argv' list")
-        work_dir = self._validate_cwd(payload.get("cwd"))
+        work_dir = self._validate_cwd(payload.get("cwd"), explicit_env_only=True)
         deadline_s = self._check_budget(float(payload.get("deadline_s", 120.0)))
         t0 = time.monotonic()
         res = self._invoke(

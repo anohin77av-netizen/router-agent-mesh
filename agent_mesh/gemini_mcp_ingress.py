@@ -44,7 +44,7 @@ from .qwen_desktop_cdp_adapter import (
     CdpUnavailableError,
     QwenDesktopCdpAdapter,
 )
-from .chatgpt_desktop_ui_adapter import ChatGptDesktopUIAdapter
+from .chatgpt_desktop_ui_adapter import ChatGptDesktopUIAdapter, ChatGptDriverError
 from .handoff_adapter import (
     HandoffAdapter,
     HandoffConflictError,
@@ -1062,7 +1062,12 @@ class GeminiMcpIngress:
     def _chatgpt_adapter(self) -> ChatGptDesktopUIAdapter:
         """Lazily build the ChatGPT desktop adapter: its driver binds Win32/UIA on creation."""
         if self.chatgpt_ui_adapter is None:
-            self.chatgpt_ui_adapter = ChatGptDesktopUIAdapter()
+            try:
+                self.chatgpt_ui_adapter = ChatGptDesktopUIAdapter()
+            except ChatGptDriverError as exc:
+                err = UIAdapterError("ChatGPT Desktop UI adapter is unavailable")
+                err.code = "CHATGPT_UNAVAILABLE"
+                raise err from exc
         return self.chatgpt_ui_adapter
 
     def _stage_worktree_from_reply(
@@ -1289,7 +1294,18 @@ class GeminiMcpIngress:
         if not raw:
             raise ValueError("worktree_path is required")
         p = Path(raw).expanduser()
-        roots = self._allowed_workspace_roots()
+        write_roots = getattr(self.adapter, "_allowed_write_roots", None)
+        if callable(write_roots):
+            roots = tuple(write_roots())
+        elif callable(getattr(self.adapter, "_allowed_workspace_roots", None)):
+            roots = self._allowed_workspace_roots()
+        else:
+            from .allowed_roots import resolve_extra_allowed_roots
+
+            primary = Path(self.adapter.workspace).resolve()
+            roots = (primary, *resolve_extra_allowed_roots(primary, explicit_env_only=True))
+        if not roots:
+            raise PermissionError("No writable workspace roots")
         resolved = (p if p.is_absolute() else (roots[0] / p)).resolve()
         if not any(resolved == r or resolved.is_relative_to(r) for r in roots):
             raise PermissionError(f"worktree_path {raw!r} escapes allowed workspace roots")

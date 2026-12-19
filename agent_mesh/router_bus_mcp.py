@@ -1029,12 +1029,12 @@ class RouterBusMcpServer:
                     val = arguments[key]
                     if isinstance(val, bool) or not isinstance(val, (int, float)):
                         raise ValueError(f"{key} must be a number")
-                    fval = float(val)
                     if key == "timeout_s":
-                        if fval < 0:
-                            raise ValueError("timeout_s must be >= 0")
-                        fval = min(fval, 120.0)
-                    wait_params[key] = fval
+                        from .gateway.cli_options import wait_any_timeout
+
+                        wait_params[key] = wait_any_timeout(val)
+                    else:
+                        wait_params[key] = float(val)
             rpc = {
                 "jsonrpc": "2.0",
                 "id": uuid.uuid4().hex,

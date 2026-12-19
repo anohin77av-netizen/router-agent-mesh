@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import math
 import re
 from typing import Any
 
@@ -52,6 +53,19 @@ def _clean_opt_str(value: Any, field: str, *, max_len: int = 256) -> str | None:
     ):
         raise ValueError(f"{field} must be a single-line string of at most {max_len} characters")
     return value.strip()
+
+
+def wait_any_timeout(value: Any) -> float:
+    """Clamp legacy finite waits consistently at the MCP and direct Gateway entry points."""
+    if value is None:
+        return 30.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("timeout_s must be a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("timeout_s must be finite")
+    if value < 0:
+        raise ValueError("timeout_s must be >= 0")
+    return float(min(value, 120))
 
 
 def _bounded_float(value: Any, field: str, *, default: float, low: float, high: float) -> float:

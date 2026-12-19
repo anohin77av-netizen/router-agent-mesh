@@ -131,17 +131,8 @@ class ExecutionManager:
             extra_env, drop_env = spec.extra_env, spec.drop_env
             deadline_s = min(deadline_s, spec.deadline_s)
         cwd = Path(cwd).resolve()
-        allowed_roots: list[Path] = [self.workspace]
-        for raw_root in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
-            clean = raw_root.strip()
-            if not clean:
-                continue
-            try:
-                extra = Path(clean).resolve()
-            except OSError:
-                continue
-            if extra.is_dir() and extra not in allowed_roots:
-                allowed_roots.append(extra)
+        from .allowed_roots import resolve_extra_allowed_roots
+        allowed_roots = (self.workspace, *resolve_extra_allowed_roots(self.workspace, explicit_env_only=True))
         if not cwd.is_dir() or not any(cwd.is_relative_to(root) for root in allowed_roots):
             raise ValueError("execution cwd must be inside the configured workspace")
         if os.name == "nt" and len(str(cwd)) >= 248:

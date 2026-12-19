@@ -801,18 +801,9 @@ class AcpContractGuard:
 
     def _allowed_write_roots(self) -> tuple[Path, ...]:
         base = self.repo_root if self.repo_root is not None else Path(__file__).resolve().parents[1]
-        roots: list[Path] = [base.resolve()]
-        for raw in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
-            clean = raw.strip()
-            if not clean:
-                continue
-            try:
-                extra = Path(clean).resolve()
-            except OSError:
-                continue
-            if extra.is_dir() and extra not in roots:
-                roots.append(extra)
-        return tuple(roots)
+        from .allowed_roots import resolve_extra_allowed_roots
+
+        return (base.resolve(), *resolve_extra_allowed_roots(base, explicit_env_only=True))
 
     def _validate_write_worktree(self, workspace: Path) -> Path:
         try:

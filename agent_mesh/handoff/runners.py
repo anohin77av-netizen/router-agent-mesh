@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import closing
 import inspect
 import math
-import os
 from pathlib import Path
 import re
 import shutil
@@ -54,18 +53,14 @@ from .parsers import (
 
 class HandoffRunnerMixin:
     def _allowed_workspace_roots(self) -> tuple[Path, ...]:
-        roots: list[Path] = [self.workspace]
-        for raw in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
-            clean = raw.strip()
-            if not clean:
-                continue
-            try:
-                extra = Path(clean).resolve()
-            except OSError:
-                continue
-            if extra.exists() and extra.is_dir() and extra not in roots:
-                roots.append(extra)
-        return tuple(roots)
+        from ..allowed_roots import resolve_extra_allowed_roots
+
+        return (self.workspace, *resolve_extra_allowed_roots(self.workspace))
+
+    def _allowed_write_roots(self) -> tuple[Path, ...]:
+        from ..allowed_roots import resolve_extra_allowed_roots
+
+        return (self.workspace, *resolve_extra_allowed_roots(self.workspace, explicit_env_only=True))
 
     def _default_acp_guard(self) -> Any:
         from ..acp_contract_guard import AcpContractGuard, resolve_acp_native_allowlist
@@ -229,7 +224,7 @@ class HandoffRunnerMixin:
             if req.exec_argv is not None and tuple(req.exec_argv) not in self._trusted_readonly_argv:
                 raise HandoffValidationError("custom exec_argv is not trusted for read_only handoff")
 
-        allowed_roots = self._allowed_workspace_roots()
+        allowed_roots = self._allowed_workspace_roots() if req.read_only else self._allowed_write_roots()
         if req.read_only or (self.allow_custom_argv and req.exec_argv is not None):
             cwd = Path(req.cwd).resolve() if req.cwd is not None else self.workspace
             if not cwd.is_dir() or not any(cwd.is_relative_to(root) for root in allowed_roots):

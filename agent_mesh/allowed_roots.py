@@ -2,7 +2,7 @@
 
 Reads the same user-editable ``allowed_roots.json`` file managed by
 ``router_v6/scripts/allowed_roots.py`` plus ``ADDITIONAL_PROJECT_ROOTS``.
-Outside isolated pytest runs, also allows a parent ``Projects`` directory
+With explicit opt-in, also allows a parent ``Projects`` directory
 containing the primary workspace root.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ def is_forbidden_system_root(path: Path) -> bool:
     """Reject filesystem roots and OS system directories (matching router_v6)."""
     try:
         resolved = path.expanduser().resolve()
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return True
     if resolved == resolved.parent:
         return True
@@ -76,8 +76,8 @@ def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
     try:
         if not target.is_file():
             return ()
-        raw_text = target.read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
+        raw_text = target.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
         return ()
     if not raw_text:
         return ()
@@ -88,7 +88,9 @@ def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
             entries = [str(x).strip() for x in parsed["allowed_roots"] if isinstance(x, str) and x.strip()]
         elif isinstance(parsed, list):
             entries = [str(x).strip() for x in parsed if isinstance(x, str) and x.strip()]
-    except ValueError:
+    except (ValueError, RecursionError):
+        if raw_text.startswith(("[", "{", '"')):
+            return ()
         entries = [
             ln.strip() for ln in raw_text.splitlines()
             if ln.strip() and not ln.strip().startswith("#")
@@ -97,7 +99,7 @@ def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
     for item in entries:
         try:
             resolved = Path(item).expanduser().resolve()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             continue
         if is_forbidden_system_root(resolved):
             continue
@@ -106,7 +108,7 @@ def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
     return tuple(roots)
 
 
-def resolve_extra_allowed_roots(primary_root: Path) -> tuple[Path, ...]:
+def resolve_extra_allowed_roots(primary_root: Path, *, explicit_env_only: bool = False) -> tuple[Path, ...]:
     """Return additional allowed workspace roots excluding ``primary_root``."""
     primary = primary_root.resolve()
     extras: list[Path] = []
@@ -118,17 +120,19 @@ def resolve_extra_allowed_roots(primary_root: Path) -> tuple[Path, ...]:
             continue
         try:
             extra = Path(clean).expanduser().resolve()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             continue
         if is_forbidden_system_root(extra):
             continue
         if extra.is_dir() and extra != primary and extra not in extras:
             extras.append(extra)
+    if explicit_env_only:
+        return tuple(extras)
     for extra in load_allowed_roots_file():
         if extra != primary and extra not in extras:
             extras.append(extra)
     if (
-        not os.getenv("PYTEST_CURRENT_TEST")
+        os.getenv("ROUTER_ENABLE_DEFAULT_PROJECTS_ROOT") == "1"
         and os.getenv("ROUTER_DISABLE_DEFAULT_PROJECTS_ROOT") != "1"
         and not (env_present and env_val.strip() == "")
         and primary.parent.name.lower() == "projects"
