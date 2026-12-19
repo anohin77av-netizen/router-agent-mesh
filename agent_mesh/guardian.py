@@ -163,6 +163,23 @@ def validate_config(cfg: dict[str, Any]) -> tuple[list[str], float, str, str]:
     return argv, float(budget), nonce, job_name
 
 
+def public_exit_code(result: dict[str, Any]) -> int:
+    if result.get("cleanup_state") != "verified" or result.get("complete_tree") is not True:
+        return 1
+    outcome = result.get("outcome")
+    if outcome == "canceled":
+        return 130
+    if outcome == "timed_out":
+        return 124
+    code = result.get("cli_exit")
+    if type(code) is int:
+        if outcome == "completed" and code == 0 and result.get("no_launch", False) is False:
+            return 0
+        if outcome == "failed" and code != 0:
+            return code
+    return 1
+
+
 def run_guardian(root: Path) -> int:
     cfg = read_json(root / "spawn_argv.json")
     if cfg is None:
@@ -271,12 +288,12 @@ def run_guardian(root: Path) -> int:
             code = child.poll()
             result.update(cli_exit=code, cleanup_state="verified" if empty else "unknown", complete_tree=empty,
                           reason=cause, execution_elapsed_s=time.monotonic() - started)
-            if natural_code is not None or code == 0:
-                result["outcome"] = "completed" if code == 0 else "failed"
-            elif cause == "cancel":
+            if cause == "cancel":
                 result["outcome"] = "canceled"
             elif cause == "budget":
                 result["outcome"] = "timed_out"
+            elif empty and natural_code == 0:
+                result["outcome"] = "completed"
             if not empty:
                 result["reason"] = "owned job is not confirmed empty; cleanup quarantined"
     except Exception as exc:
@@ -295,22 +312,28 @@ def run_guardian(root: Path) -> int:
             # Job creation failed before the only child-creation operation.
             result.update(cleanup_state="verified", complete_tree=True, no_launch=True)
     finally:
+        for resource in (child, job):
+            if resource is not None:
+                try:
+                    resource.close()
+                    errors = getattr(resource, "close_errors", ())
+                    if not isinstance(errors, tuple) or not errors:
+                        continue
+                    detail = "; ".join(errors)
+                except Exception as exc:
+                    detail = type(exc).__name__
+                prior = result.get("reason")
+                failure = f"close {type(resource).__name__}: {detail}"
+                result.update(outcome="failed", cleanup_state="unknown", complete_tree=False,
+                              reason=f"{prior}; {failure}" if prior else failure)
         finish_active_launch(
             registry_job_id,
             outcome=str(result.get("outcome") or "") or None,
             exit_code=result.get("cli_exit") if type(result.get("cli_exit")) is int else None,
         )
-        if child is not None:
-            child.close()
-        if job is not None:
-            job.close()
     result["guardian_finished_at"] = time.time()
     atomic_json(root / "result.json", result)
-    code = result["cli_exit"]
-    public_exit = (130 if result["outcome"] == "canceled" else 124 if result["outcome"] == "timed_out"
-                   else code if isinstance(code, int) else 1)
-    if not result["complete_tree"]:
-        public_exit = 1
+    public_exit = public_exit_code(result)
     exit_tmp = root / "exit_code.txt.tmp"
     exit_tmp.write_text(str(public_exit), encoding="ascii")
     os.replace(exit_tmp, root / "exit_code.txt")

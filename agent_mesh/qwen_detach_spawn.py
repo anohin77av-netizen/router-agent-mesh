@@ -2,7 +2,7 @@
 
 Qwen shell aborts the command that is still running at 120 seconds. This
 script is that command: it starts the real child outside the shell process
-tree, writes ``meta.json``, prints a demux envelope, and exits.
+tree, writes launch metadata, prints a demux envelope, and exits.
 """
 
 from __future__ import annotations
@@ -141,7 +141,9 @@ def _safe_spawn_cwd(root: Path) -> str:
 
 def _launch_guardian_or_waiter(root: Path, cfg: dict) -> subprocess.Popen[bytes]:
     guardian_script = cfg.get("guardian_script")
-    if guardian_script and Path(str(guardian_script)).is_file():
+    if guardian_script:
+        if not Path(str(guardian_script)).is_file():
+            raise FileNotFoundError("configured guardian script is unavailable")
         # The guardian is owned, stdlib-only infrastructure and inserts its exact
         # package path itself. Skip unrelated site/user startup hooks here only;
         # the actual target's argv and Python startup behavior stay unchanged.
@@ -189,9 +191,10 @@ def main() -> int:
         "create_time": int(_create_time(int(proc.pid))),
         "started_at": time.time(),
     }
-    temporary = root / f"meta.json.{os.getpid()}_{time.monotonic_ns()}.tmp"
+    name = "bootstrap.json" if cfg.get("guardian_script") else "meta.json"
+    temporary = root / f"{name}.{os.getpid()}_{time.monotonic_ns()}.tmp"
     temporary.write_text(json.dumps(meta), encoding="utf-8")
-    os.replace(temporary, root / "meta.json")
+    os.replace(temporary, root / name)
     _emit(nonce, 0, b"", b"")
     return 0
 

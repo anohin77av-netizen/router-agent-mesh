@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Reconcile verified attempt results on late cancellation before SQLite settles.
+- Reject successful completion when the receipt says no process was launched.
+- Prevent delayed pool snapshots from replacing newer or shutdown observations.
+- Preserve cancellation and deadline outcomes even when a stopped child exits with code zero.
+- Reserve each attempt before writing input. Persist early cancellation and reconcile legacy stop records.
+- Report POSIX close failures in `close_errors`. A closed handle alone does not confirm an empty process group.
+- Keep managed Qwen bootstrap records separate from Guardian metadata. Reject a missing configured Guardian.
+
+## 0.4.2
+
+- Require explicit additional write roots, handle BOM-prefixed configuration and reject malformed JSON.
+- Bound wait-any timeouts and report unavailable ChatGPT desktop initialization.
+
 ## 0.4.1
 
 - Match process dispatch with the declared capability and reject unregistered operations under StageKit.

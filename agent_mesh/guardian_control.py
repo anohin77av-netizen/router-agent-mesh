@@ -706,6 +706,8 @@ class GuardianControlServer:
                     self._tree_empty_confirmed = True
                     try:
                         self.job.close()
+                        if isinstance(self.job, PosixContainmentJob) and self.job.close_errors:
+                            raise RuntimeError("; ".join(self.job.close_errors))
                         self.job = None
                     except Exception as exc:
                         errors.append(f"close job: {type(exc).__name__}: {exc}")

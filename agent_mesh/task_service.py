@@ -33,6 +33,7 @@ from .events import EventProvenance, NormalizedMeshEvent, redact_secrets
 from .execution import ExecutionManager
 from .process_control import ProcessObservation, ProcessState
 from .task_store import TaskBook
+from .transport_result import QwenTransportResult
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +239,14 @@ class TaskService:
             ):
                 return task
 
+            # Verification has its own lifecycle. A parent receipt alone cannot
+            # establish that the verification process has stopped.
+            attempt = task.get("attempt")
+            if evidence is None and attempt and self.execution_manager.has_result(attempt):
+                current = self.reconcile_task(task_id)
+                if current.get("outcome") is not None:
+                    return current
+
             already_started = self._book.request_cancel(task_id)
             if not already_started:
                 rec = self._book.mark_canceled(
@@ -259,16 +268,16 @@ class TaskService:
                 self.record_event(task_id, "cancel_evidence_applied", rec)
                 return rec
 
-            attempt = task.get("attempt")
             unconfirmed_reason = "process identity not published"
             if attempt:
                 self.execution_manager.request_cancel(attempt)
                 res = self.execution_manager.collect(attempt, wait_s=0.0)
                 ex = res.execution or {}
                 if ex.get("complete_tree") is True and ex.get("cleanup_state") == "verified":
-                    rec = self._book.mark_canceled(task_id, evidence=ex)
-                    self.record_event(task_id, "cancel_collected", rec)
-                    return rec
+                    # The guardian may have committed a natural exit during cancellation.
+                    if ex.get("outcome") in ("completed", "failed", "timed_out", "canceled"):
+                        return self._commit_collected(task_id, attempt, res)
+                    return self._book.mark_stop_unconfirmed(task_id, "unknown execution outcome")
                 if ex.get("reason"):
                     unconfirmed_reason = ex["reason"]
 
@@ -327,6 +336,10 @@ class TaskService:
                     self.record_event(task_id, "cancel_state_unknown", rec)
                     return rec
 
+                if attempt and self.execution_manager.has_result(attempt):
+                    current = self.reconcile_task(task_id)
+                    if current.get("outcome") is not None:
+                        return current
                 rec = self._book.mark_canceled(
                     task_id, evidence={"complete_tree": True, "cleanup_state": "verified"}
                 )
@@ -380,6 +393,11 @@ class TaskService:
                 return task
 
         res = self.execution_manager.collect(attempt, wait_s=wait_s)
+        return self._commit_collected(task_id, attempt, res)
+
+    def _commit_collected(
+        self, task_id: str, attempt: dict[str, Any], res: QwenTransportResult
+    ) -> dict[str, Any]:
         ex = res.execution
         with self._lock:
             current = self.get_task(task_id)

@@ -48,6 +48,7 @@ class PoolObservationPublisher:
 
         self._seq_lock = threading.Lock()
         self._sequence = 0
+        self._committed_sequence = 0
         self._epoch = int(time.time())
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -61,6 +62,11 @@ class PoolObservationPublisher:
 
     def publish_once(self, *, is_final: bool = False) -> dict[str, Any] | None:
         """Capture pool snapshot under pool lock, format envelope, write atomically outside lock."""
+        with self._seq_lock:
+            if self._stop_event.is_set() and not is_final:
+                return None
+            self._sequence += 1
+            seq = self._sequence
         try:
             raw_snapshot = self.pool.observer_snapshot()
         except Exception as exc:
@@ -68,10 +74,6 @@ class PoolObservationPublisher:
             return None
 
         now = time.time()
-        with self._seq_lock:
-            self._sequence += 1
-            seq = self._sequence
-
         expires_at = now + (0.0 if is_final else self.ttl_s)
         envelope = {
             "schema_version": 1,
@@ -99,7 +101,12 @@ class PoolObservationPublisher:
                 tf.write(payload)
                 temp_path = Path(tf.name)
 
-            temp_path.replace(self._target_file)
+            with self._seq_lock:
+                if seq <= self._committed_sequence or (self._stop_event.is_set() and not is_final):
+                    temp_path.unlink(missing_ok=True)
+                    return None
+                temp_path.replace(self._target_file)
+                self._committed_sequence = seq
             return envelope
         except Exception as exc:
             if temp_path is not None:

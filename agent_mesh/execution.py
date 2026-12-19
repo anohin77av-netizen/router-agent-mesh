@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 if TYPE_CHECKING:
     from .windows_sandbox_boundary import WindowsSandboxPolicy
 
-from .guardian import atomic_json, containment_mode, finish_active_launch, read_json, register_active_launch
+from .guardian import (
+    atomic_json, containment_mode, finish_active_launch, public_exit_code, read_json, register_active_launch,
+)
 from .process_control import (
     OwnedProcess, ProcessIdentity, ProcessState, UnsupportedPlatformError, observe_process,
 )
@@ -140,8 +142,13 @@ class ExecutionManager:
             raise ValueError(f"execution cwd is {len(str(cwd))} chars; Windows CreateProcess limit is 247")
         attempt = attempt or self.prepare("standalone-" + secrets.token_hex(8))
         root = self._validate_attempt(attempt)
-        if (root / "spawn_argv.json").exists() or (root / "guardian.claim").exists():
+        if any((root / name).exists() for name in ("spawn_argv.json", "guardian.claim", "result.json")):
             raise RuntimeError("attempt was already dispatched; reconcile instead of relaunching")
+        try:
+            (root / "dispatch.claim").touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise RuntimeError("attempt was already dispatched; reconcile instead of relaunching") from exc
+
         stdin_file: str | None = None
         if stdin_bytes is not None:
             stdin_path = root / "child_stdin.bin"
@@ -156,10 +163,15 @@ class ExecutionManager:
             cfg["job_limits"] = asdict(spec.job_limits)
             cfg["boundary_policy_digest"] = spec.policy_digest
         atomic_json(root / "spawn_argv.json", cfg)
-        if cancel_event is not None and cancel_event.is_set():
-            return QwenTransportResult(130, b"", b"canceled before dispatch", {
-                "outcome": "canceled", "cleanup_state": "verified", "complete_tree": True,
-                "no_launch": True, "reason": "cancel before dispatch", **attempt})
+        if (cancel_event is not None and cancel_event.is_set()) or (root / "cancel.req").exists():
+            self.request_cancel(attempt)
+            result = {"version": 1, "nonce": attempt["nonce"], "job_name": attempt["job_name"],
+                      "outcome": "canceled", "cleanup_state": "verified", "complete_tree": True,
+                      "cli_exit": None, "no_launch": True, "reason": "cancel before dispatch"}
+            atomic_json(root / "result.json", result)
+            report = {**attempt, **result}
+            self.last_run_report = dict(report)
+            return QwenTransportResult(130, b"", b"canceled before dispatch", report)
         launcher = [sys.executable, str(Path(__file__).with_name("qwen_detach_spawn.py")), str(root)]
         proc = None
         transport_error = None
@@ -327,17 +339,14 @@ class ExecutionManager:
                           "complete_tree": False,
                           "cli_exit": None,
                           "reason": "in progress" if is_running else "observation pending"}
-        execution = {**result, **attempt, "containment_mode": containment_mode(),
+        if result.get("outcome") == "completed":
+            if public_exit_code(result) != 0:
+                result = {**result, "outcome": "failed", "reason": "inconsistent completion evidence"}
+            elif result.get("reason") in ("cancel", "budget"):
+                result = {**result, "outcome": "canceled" if result["reason"] == "cancel" else "timed_out"}
+        execution = {**attempt, **result, "containment_mode": containment_mode(),
                      "guardian_exited": guardian_dead, "transport_error": transport_error}
-        code = result.get("cli_exit")
-        if result.get("cleanup_state") != "verified" or result.get("complete_tree") is not True:
-            code = 1
-        elif result.get("outcome") == "timed_out":
-            code = 124
-        elif result.get("outcome") == "canceled":
-            code = 130
-        elif not isinstance(code, int):
-            code = 1
+        code = public_exit_code(result)
         self.last_run_report.update(execution)
         outcome = result.get("outcome") if isinstance(result, dict) else None
         exit_code = result.get("cli_exit") if isinstance(result, dict) else None
@@ -355,6 +364,10 @@ class ExecutionManager:
             return QwenTransportResult(code, out, err, execution)
         return QwenTransportResult(code, _read_bytes(root / "child_stdout.bin"),
                                    _read_bytes(root / "child_stderr.bin"), execution)
+
+    def has_result(self, attempt: dict[str, Any]) -> bool:
+        """Presence hint only. collect() validates identity and cleanup proof."""
+        return (self._validate_attempt(attempt) / "result.json").is_file()
 
     def request_cancel(self, attempt: dict[str, Any]) -> None:
         root = self._validate_attempt(attempt)

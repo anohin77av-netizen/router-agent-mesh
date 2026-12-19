@@ -1,6 +1,7 @@
 """Level 1 POSIX containment. Descendants that change groups can escape."""
 from __future__ import annotations
 
+import logging
 import math
 import os
 import select
@@ -258,6 +259,7 @@ class PosixContainmentJob:
     def __init__(self, job_name=None):
         self.job_name = job_name
         self.closed = False
+        self.close_errors: tuple[str, ...] = ()
         self._groups = {}
         self._leaders = {}
 
@@ -312,15 +314,31 @@ class PosixContainmentJob:
                     time.sleep(0.02)
 
     def close(self):
-        if not self.closed:
+        if self.closed:
+            return
+        errors = []
+        expected = (subprocess.TimeoutExpired, IdentityMismatchError, OSError)
+        try:
             try:
-                with suppress(subprocess.TimeoutExpired, IdentityMismatchError, OSError):
-                    self.terminate()
-                for child in list(self._groups.values()):
-                    with suppress(subprocess.TimeoutExpired, IdentityMismatchError, OSError):
-                        child.wait(timeout=2)
-            finally:
-                self.closed = True
+                self.terminate()
+            except expected as exc:
+                errors.append(f"terminate: {type(exc).__name__}")
+            for child in list(self._groups.values()):
+                try:
+                    child.wait(timeout=2)
+                except expected as exc:
+                    errors.append(f"wait: {type(exc).__name__}")
+            if not errors:
+                try:
+                    if self.active_count():
+                        errors.append("POSIX job is not confirmed empty")
+                except expected as exc:
+                    errors.append(f"observe: {type(exc).__name__}")
+        finally:
+            self.closed = True
+            self.close_errors = tuple(errors)
+            if errors:
+                logging.getLogger(__name__).warning("POSIX job close: %s", "; ".join(errors))
 
     def __enter__(self):
         return self
