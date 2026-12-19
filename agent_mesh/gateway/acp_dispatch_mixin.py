@@ -325,7 +325,20 @@ class AcpDispatchMixin:
         raise QwenTransportError("ACP dispatcher has no dispatch(request) entry point")
 
     def _acp_artifact_path(self, task_id: str) -> Path:
-        base = (Path(self.state_dir) / "artifacts" / "tasks").resolve()
+        state_root = Path(self.state_dir)
+        state_root.mkdir(parents=True, exist_ok=True)
+        resolved_state = state_root.resolve()
+        cur = resolved_state
+        for part in ("artifacts", "tasks"):
+            cur = cur / part
+            if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                raise QwenTransportError("artifact path escapes the state directory")
+            cur.mkdir(exist_ok=True)
+            resolved_cur = cur.resolve()
+            if not resolved_cur.is_relative_to(resolved_state):
+                raise QwenTransportError("artifact path escapes the state directory")
+            cur = resolved_cur
+        base = cur
         safe = task_id if _ACP_SAFE_TASK_DIR_RE.fullmatch(task_id) else (
             "t-" + hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:32]
         )

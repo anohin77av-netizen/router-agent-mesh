@@ -292,3 +292,56 @@ def test_acp_turn_failed_includes_timeout_and_telemetry_diagnostics(tmp_path):
     assert "near_deadline" in msg
     assert "tool_errors=1" in msg
     assert "SECRET_SENTINEL_12345" not in msg
+
+
+def test_acp_artifact_path_concurrent_mkdir_race(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    errors = []
+    for i in range(100):
+        state_dir = tmp_path / f"state_{i}"
+        gw = MK4A2AGateway(
+            None,
+            repo_root=tmp_path,
+            state_dir=state_dir,
+            token_registry=ScopedTokenRegistry({"operator": "op"}),
+        )
+
+        def _make_one(task_id: str):
+            out = gw._acp_artifact_path(task_id)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            return out
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                paths = list(pool.map(_make_one, ["pipe-1234567890ab-codex_acp", "pipe-1234567890ab-claude_acp"]))
+            except Exception as exc:
+                errors.append((i, repr(exc)))
+                continue
+        expected_base = (state_dir / "artifacts" / "tasks").resolve()
+        for p in paths:
+            assert p.resolve().is_relative_to(expected_base)
+    assert errors == []
+
+
+def test_acp_artifact_path_rejects_symlink_escape(tmp_path):
+    from agent_mesh.qwen_shell_transport import QwenTransportError
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    link = state_dir / "artifacts"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    gw = MK4A2AGateway(
+        None,
+        repo_root=tmp_path,
+        state_dir=state_dir,
+        token_registry=ScopedTokenRegistry({"operator": "op"}),
+    )
+    with pytest.raises(QwenTransportError, match="artifact path escapes the state directory"):
+        gw._acp_artifact_path("pipe-escape-1")
