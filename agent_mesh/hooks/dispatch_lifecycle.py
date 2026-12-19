@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import logging
 import math
-import os
 import re
 import secrets
 import sqlite3
@@ -289,11 +288,19 @@ class DispatchLifecycleMixin:
                 "PENDING" if cap.evidence_profile.require_cleanup_proof else "NOT_APPLICABLE"
             )
         else:
-            canonical_id = f"legacy.gateway.{_safe_fs_segment(skill).lower()}"
-            schema_digest = _sha256_text(f"legacy:{skill}:1.0.0")
+            _native_map = {
+                "delegate_acp_session": ("mesh.acp.session", "acp_gateway"),
+                "mesh_pipeline_run": ("mesh.pipeline.run", "acp_gateway"),
+            }
+            if skill in _native_map:
+                canonical_id, backend_plane = _native_map[skill]
+                schema_digest = _sha256_text(f"{canonical_id}:1.0.0")
+            else:
+                canonical_id = f"legacy.gateway.{_safe_fs_segment(skill).lower()}"
+                schema_digest = _sha256_text(f"legacy:{skill}:1.0.0")
+                backend_plane = "legacy_gateway"
             effect = EffectClass.READ_ONLY
             session_mode = SessionMode.STATELESS_RPC
-            backend_plane = "legacy_gateway"
             initial_cleanup = "PENDING"
 
         source_surface = str(metadata.get("source_surface") or "a2a_gateway")[:64]
@@ -335,18 +342,10 @@ class DispatchLifecycleMixin:
                 "Capability requires an assigned worktree (pass metadata.worktree_path, or arguments.workspace for operator read/verify tools)",
             )
         if enforce_worktree_surface and worktree_path is not None:
+            from agent_mesh.allowed_roots import resolve_extra_allowed_roots
+
             primary_root = self.ledger.repo_root.resolve()
-            extra_roots: list[Path] = []
-            for raw_root in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
-                clean_root = raw_root.strip()
-                if not clean_root:
-                    continue
-                try:
-                    extra_root = Path(clean_root).resolve()
-                except OSError:
-                    continue
-                if extra_root.is_dir() and extra_root != primary_root and extra_root not in extra_roots:
-                    extra_roots.append(extra_root)
+            extra_roots = list(resolve_extra_allowed_roots(primary_root))
             is_write_two_step = bool(cap is not None and cap.effect == EffectClass.WRITE_TWO_STEP)
             try:
                 requested_worktree = Path(worktree_path).resolve(strict=True)
@@ -1059,7 +1058,12 @@ class DispatchLifecycleMixin:
         if (
             raw_cleanup_str == "session_open"
             and ctx.canonical_id
-            in frozenset({"legacy.gateway.delegate_acp_session", "legacy.gateway.mesh_pipeline_run"})
+            in frozenset({
+                "mesh.acp.session",
+                "mesh.pipeline.run",
+                "legacy.gateway.delegate_acp_session",
+                "legacy.gateway.mesh_pipeline_run",
+            })
             and not require_cleanup_proof
             and not cancel_requested
             and not timed_out

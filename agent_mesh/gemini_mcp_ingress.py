@@ -20,7 +20,6 @@ from dataclasses import dataclass
 import asyncio
 import inspect
 import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -474,8 +473,8 @@ class GeminiMcpIngress:
         {
             "name": "desktop_author_to_worktree",
             "description": (
-                "Generate code via Qwen Desktop CDP or Gemini Desktop UI and safely extract+stage it "
-                "into an isolated worktree with MK1 COM and MK7 secret checks."
+                "Generate code via Qwen Desktop CDP, Gemini Desktop UI, or ChatGPT Desktop UI and safely "
+                "extract+stage it into an isolated worktree with MK1 COM and MK7 secret checks."
             ),
             "inputSchema": {
                 "type": "object",
@@ -484,7 +483,7 @@ class GeminiMcpIngress:
                     "worktree_path": {"type": "string"},
                     "target_rel_path": {"type": "string"},
                     "prompt": {"type": "string"},
-                    "app": {"type": "string", "enum": ["qwen", "gemini"], "default": "qwen"},
+                    "app": {"type": "string", "enum": ["qwen", "gemini", "chatgpt"], "default": "qwen"},
                     "language": {"type": "string", "default": "python"},
                     "block_index": {"type": "integer", "default": 0},
                     "allowed_targets": {"type": "array", "items": {"type": "string"}},
@@ -715,18 +714,10 @@ class GeminiMcpIngress:
         fn = getattr(self.adapter, "_allowed_workspace_roots", None)
         if callable(fn):
             return tuple(fn())
-        roots: list[Path] = [Path(self.adapter.workspace).resolve()]
-        for raw in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
-            clean = raw.strip()
-            if not clean:
-                continue
-            try:
-                extra = Path(clean).resolve()
-            except OSError:
-                continue
-            if extra.exists() and extra.is_dir() and extra not in roots:
-                roots.append(extra)
-        return tuple(roots)
+        from .allowed_roots import resolve_extra_allowed_roots
+
+        primary = Path(self.adapter.workspace).resolve()
+        return (primary, *resolve_extra_allowed_roots(primary))
 
     def _prepare_prompt_and_meta(self, args: dict[str, Any]) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         raw_prompt = str(args.get("prompt") or "")
@@ -1138,6 +1129,12 @@ class GeminiMcpIngress:
             if callable(submit_fn) and callable(await_fn):
                 submit_meta = submit_fn(workspace_id=workspace_id, prompt=prompt, new_chat=new_chat, model=model)
                 use_split_lease = True
+        elif app == "chatgpt":
+            if self.chatgpt_ui_adapter is None:
+                err = UIAdapterError("ChatGPT Desktop UI adapter is not configured")
+                err.code = "CHATGPT_UNAVAILABLE"
+                raise err
+            use_split_lease = False
         else:
             submit_fn = getattr(self.desktop_ui_adapter, "submit_desktop_chat", None)
             await_fn = getattr(self.desktop_ui_adapter, "await_desktop_chat_reply", None)
@@ -1181,6 +1178,14 @@ class GeminiMcpIngress:
                             stable_ms=stable_ms,
                             model=model,
                         )
+                elif app == "chatgpt":
+                    res = self.chatgpt_ui_adapter.ask_desktop_chat(
+                        workspace_id=workspace_id,
+                        prompt=prompt,
+                        new_chat=new_chat,
+                        reply_timeout_s=reply_timeout_s,
+                        stable_ms=stable_ms,
+                    )
                 else:
                     if use_split_lease:
                         res = self.desktop_ui_adapter.await_desktop_chat_reply(
@@ -1303,8 +1308,8 @@ class GeminiMcpIngress:
         if not ws_id:
             return self._rpc_err(req_id, -32602, "workspace_id is required")
         app = str(args.get("app") or "qwen").strip().lower()
-        if app not in {"qwen", "gemini"}:
-            return self._rpc_err(req_id, -32602, "app must be 'qwen' or 'gemini'")
+        if app not in {"qwen", "gemini", "chatgpt"}:
+            return self._rpc_err(req_id, -32602, "app must be 'qwen', 'gemini', or 'chatgpt'")
         target_rel = str(args.get("target_rel_path") or "").strip()
         prompt = str(args.get("prompt") or "")
         if not target_rel or not prompt.strip():
@@ -1329,7 +1334,8 @@ class GeminiMcpIngress:
 
         try:
             reply_timeout_s = float(args.get("reply_timeout_s", 180.0))
-            stable_ms = int(args.get("stable_ms", 1800 if app == "qwen" else 2500))
+            default_stable = 1800 if app == "qwen" else (1500 if app == "chatgpt" else 2500)
+            stable_ms = int(args.get("stable_ms", default_stable))
         except (TypeError, ValueError) as exc:
             return self._rpc_err(req_id, -32602, f"invalid timing parameter: {exc}")
         if not (0.1 <= reply_timeout_s <= 300.0):
@@ -1376,6 +1382,18 @@ class GeminiMcpIngress:
                     reply_timeout_s=reply_timeout_s,
                     stable_ms=stable_ms,
                     model=model,
+                )
+            elif app == "chatgpt":
+                if self.chatgpt_ui_adapter is None:
+                    err = UIAdapterError("ChatGPT Desktop UI adapter is not configured")
+                    err.code = "CHATGPT_UNAVAILABLE"
+                    raise err
+                chat_res = self.chatgpt_ui_adapter.ask_desktop_chat(
+                    workspace_id=ws_id,
+                    prompt=prepared_prompt,
+                    new_chat=new_chat,
+                    reply_timeout_s=reply_timeout_s,
+                    stable_ms=stable_ms,
                 )
             else:
                 chat_res = self.desktop_ui_adapter.ask_desktop_chat(

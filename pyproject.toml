@@ -45,7 +45,7 @@ Issues = "https://github.com/anohin77av-netizen/router-agent-mesh/issues"
 Changelog = "https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
-packages = ["agent_mesh", "agent_mesh.adapters", "agent_mesh.drivers", "agent_mesh.hooks", "agent_mesh.registry", "agent_mesh.contracts", "agent_mesh.storage", "agent_mesh.gateway", "agent_mesh.handoff"]
+packages = ["agent_mesh", "agent_mesh.adapters", "agent_mesh.drivers", "agent_mesh.hooks", "agent_mesh.registry", "agent_mesh.contracts", "agent_mesh.storage", "agent_mesh.gateway", "agent_mesh.handoff", "agent_mesh.gui", "agent_mesh.acp"]
 include-package-data = false
 
 [tool.setuptools.package-data]

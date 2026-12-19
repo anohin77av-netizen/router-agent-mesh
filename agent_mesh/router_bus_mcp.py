@@ -175,7 +175,13 @@ _CONTROL_PLANE_TOOL_DEFS: tuple[dict[str, Any], ...] = (
             "type": "object",
             "properties": {
                 "task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 64},
-                "timeout_s": {"type": "number", "minimum": 0, "maximum": 300, "default": 30},
+                "timeout_s": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 120,
+                    "default": 30,
+                    "description": "Wait cap in seconds (clamped <=120s to stay below 180s MCP client timeouts).",
+                },
                 "poll_interval_s": {"type": "number", "minimum": 0.01, "maximum": 2.0, "default": 0.05},
             },
             "required": ["task_ids"],
@@ -1023,7 +1029,10 @@ class RouterBusMcpServer:
                     val = arguments[key]
                     if isinstance(val, bool) or not isinstance(val, (int, float)):
                         raise ValueError(f"{key} must be a number")
-                    wait_params[key] = float(val)
+                    fval = float(val)
+                    if key == "timeout_s":
+                        fval = max(0.0, min(fval, 120.0))
+                    wait_params[key] = fval
             rpc = {
                 "jsonrpc": "2.0",
                 "id": uuid.uuid4().hex,

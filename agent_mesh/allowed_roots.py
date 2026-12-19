@@ -1,0 +1,92 @@
+"""Shared multi-workspace allowlist reader for router-agent-mesh.
+
+Reads the same user-editable ``allowed_roots.json`` file managed by
+``router_v6/scripts/allowed_roots.py`` plus ``ADDITIONAL_PROJECT_ROOTS``.
+Outside isolated pytest runs, also allows a parent ``Projects`` directory
+containing the primary workspace root.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+DEFAULT_ALLOWED_ROOTS_FILE = (
+    Path(os.getenv("LOCALAPPDATA") or (Path.home() / ".config"))
+    / "router_v6"
+    / "allowed_roots.json"
+)
+
+
+def get_allowed_roots_file() -> Path:
+    override = os.getenv("ROUTER_ALLOWED_ROOTS_FILE", "").strip()
+    return Path(override) if override else DEFAULT_ALLOWED_ROOTS_FILE
+
+
+def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
+    """Load persisted allowed directories; skipped during pytest unless env-overridden."""
+    explicit_env = os.getenv("ROUTER_ALLOWED_ROOTS_FILE", "").strip()
+    if path is None and not explicit_env and os.getenv("PYTEST_CURRENT_TEST"):
+        return ()
+    target = path if path is not None else get_allowed_roots_file()
+    try:
+        if not target.is_file():
+            return ()
+        raw_text = target.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ()
+    if not raw_text:
+        return ()
+    entries: list[str] = []
+    try:
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, dict) and isinstance(parsed.get("allowed_roots"), list):
+            entries = [str(x).strip() for x in parsed["allowed_roots"] if isinstance(x, str) and x.strip()]
+        elif isinstance(parsed, list):
+            entries = [str(x).strip() for x in parsed if isinstance(x, str) and x.strip()]
+    except ValueError:
+        entries = [
+            ln.strip() for ln in raw_text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+    roots: list[Path] = []
+    for item in entries:
+        try:
+            resolved = Path(item).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def resolve_extra_allowed_roots(primary_root: Path) -> tuple[Path, ...]:
+    """Return additional allowed workspace roots excluding ``primary_root``."""
+    primary = primary_root.resolve()
+    extras: list[Path] = []
+    env_present = "ADDITIONAL_PROJECT_ROOTS" in os.environ
+    env_val = os.getenv("ADDITIONAL_PROJECT_ROOTS", "")
+    for raw in env_val.split(os.pathsep):
+        clean = raw.strip()
+        if not clean:
+            continue
+        try:
+            extra = Path(clean).resolve()
+        except OSError:
+            continue
+        if extra.is_dir() and extra != primary and extra not in extras:
+            extras.append(extra)
+    for extra in load_allowed_roots_file():
+        if extra != primary and extra not in extras:
+            extras.append(extra)
+    if (
+        not os.getenv("PYTEST_CURRENT_TEST")
+        and os.getenv("ROUTER_DISABLE_DEFAULT_PROJECTS_ROOT") != "1"
+        and not (env_present and env_val == "")
+        and primary.parent.name.lower() == "projects"
+        and primary.parent.is_dir()
+        and primary.parent != primary
+        and primary.parent not in extras
+    ):
+        extras.append(primary.parent)
+    return tuple(extras)

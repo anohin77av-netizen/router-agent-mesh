@@ -18,59 +18,45 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import secrets
 import time
 from typing import Any, Callable
 
+from .acp.sanitization import (
+    AUTO_COMPACT_OVERRIDE_ENV as AUTO_COMPACT_OVERRIDE_ENV,
+    AcpClientError as AcpClientError,
+    AcpSessionNotFoundError as AcpSessionNotFoundError,
+    _AUDIT_SECRET_PATTERNS as _AUDIT_SECRET_PATTERNS,
+    _CODEX_HOOK_FEATURE_KEYS as _CODEX_HOOK_FEATURE_KEYS,
+    _CODEX_TOP_LEVEL_STRIP_KEYS as _CODEX_TOP_LEVEL_STRIP_KEYS,
+    _COMPACT_INT_RE as _COMPACT_INT_RE,
+    _COMPACT_PCT_RE as _COMPACT_PCT_RE,
+    _COMPACT_SUFFIX_RE as _COMPACT_SUFFIX_RE,
+    _SESSION_NOT_FOUND_MARKERS as _SESSION_NOT_FOUND_MARKERS,
+    _SESSION_RPC_METHODS as _SESSION_RPC_METHODS,
+    _is_session_not_found as _is_session_not_found,
+    _redact_audit_text as _redact_audit_text,
+    _redact_audit_value as _redact_audit_value,
+    clean_codex_config as clean_codex_config,
+    validate_auto_compact_override as validate_auto_compact_override,
+)
+from .acp.update_parser import (
+    _extract_chunk_text as _extract_chunk_text,
+    _extract_session_failure as _extract_session_failure,
+    _extract_token_usage as _extract_token_usage,
+    _extract_tool_call_errors as _extract_tool_call_errors,
+    _extract_update_metadata as _extract_update_metadata,
+    _extract_update_texts as _extract_update_texts,
+    _find_meta_key as _find_meta_key,
+    _partition_update_segments as _partition_update_segments,
+)
 from .acp_client_tools import AcpClientTools
 from .agent_profiles import AgentProfile
-from .events import EventProvenance, redact_secrets
+from .events import EventProvenance
 from .guardian_control import GuardianControlClient, GuardianControlServer
 from .task_service import TaskService
 
 logger = logging.getLogger(__name__)
-
-try:
-    from scripts.redaction import redact as _repo_redact_fn
-except Exception:
-    _repo_redact_fn = None
-
-_AUDIT_SECRET_PATTERNS = (
-    re.compile(r"Bearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"),
-    re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
-    re.compile(r"https?://[^\s:@/]+:[^\s@/]+@"),
-)
-
-
-def _redact_audit_text(text: str) -> str:
-    out = str(redact_secrets(text))
-    if _repo_redact_fn is not None:
-        try:
-            out = str(_repo_redact_fn(out, generic=False))
-        except TypeError:
-            out = str(_repo_redact_fn(out))
-        except Exception:
-            pass
-    for pat in _AUDIT_SECRET_PATTERNS:
-        out = pat.sub("<redacted>", out)
-    return out
-
-
-def _redact_audit_value(val: Any) -> Any:
-    if isinstance(val, str):
-        return _redact_audit_text(val)
-    if isinstance(val, list):
-        return [_redact_audit_value(item) for item in val]
-    if isinstance(val, dict):
-        return {k: _redact_audit_value(v) for k, v in val.items()}
-    return val
-
-AUTO_COMPACT_OVERRIDE_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
 
 _PROTECTED_ENV_KEYS = frozenset(
     {
@@ -89,312 +75,6 @@ _PROTECTED_ENV_KEYS = frozenset(
 )
 _NATIVE_READ_ONLY_PROFILES = frozenset({"agy_acp", "grok_acp", "qwen_acp", "codex_acp", "claude_acp"})
 _DEFAULT_STDERR_TAIL_LINES = 40
-
-_COMPACT_INT_RE = re.compile(r"^[1-9]\d*$")
-_COMPACT_SUFFIX_RE = re.compile(r"^(?:[1-9]\d*(?:\.\d+)?|0\.\d+)([KkMm])$")
-_COMPACT_PCT_RE = re.compile(r"^(?:[1-9]\d*(?:\.\d+)?|0\.\d+)%$")
-_SESSION_RPC_METHODS = frozenset(
-    {
-        "session/load",
-        "session/resume",
-        "session/prompt",
-        "session/close",
-        "session/delete",
-        "session/set_mode",
-        "session/fork",
-        "session/set_model",
-        "session/set_config_option",
-    }
-)
-_SESSION_NOT_FOUND_MARKERS = (
-    "fs_not_found",
-    "path not found",
-    "no rollout found for thread id",
-    "invalid session id",
-    "does not match any session",
-    "no conversation found",
-    "unknown sessionid",
-    "session not found",
-)
-
-
-def _is_session_not_found(method: str, code: int, message: Any, data: Any) -> bool:
-    if method not in _SESSION_RPC_METHODS:
-        return False
-    if code == -32002:
-        return True
-    if code not in (-32603, -32602):
-        return False
-    diagnostics = [message]
-    if isinstance(data, dict):
-        if str(data.get("code") or "").upper() == "FS_NOT_FOUND":
-            return True
-        diagnostics.extend((data.get("details"), data.get("message")))
-    return any(
-        marker in str(diagnostic).lower()
-        for diagnostic in diagnostics
-        for marker in _SESSION_NOT_FOUND_MARKERS
-    )
-
-
-def validate_auto_compact_override(value: str) -> str:
-    """Validate and normalize AGY_CLI_AUTO_COMPACT_OVERRIDE (700000, 800K, 0.5M, 80%)."""
-    if not isinstance(value, str):
-        raise ValueError(f"{AUTO_COMPACT_OVERRIDE_ENV} must be a string")
-    cleaned = value.strip()
-    if not cleaned:
-        raise ValueError(f"{AUTO_COMPACT_OVERRIDE_ENV} must not be empty")
-    if _COMPACT_INT_RE.fullmatch(cleaned):
-        return cleaned
-    suffix_match = _COMPACT_SUFFIX_RE.fullmatch(cleaned)
-    if suffix_match is not None and float(cleaned[:-1]) > 0.0:
-        return f"{cleaned[:-1]}{suffix_match.group(1).upper()}"
-    if _COMPACT_PCT_RE.fullmatch(cleaned):
-        pct = float(cleaned[:-1])
-        if 0.0 < pct <= 100.0:
-            return cleaned
-    raise ValueError(
-        f"Invalid {AUTO_COMPACT_OVERRIDE_ENV} value {value!r}; "
-        "expected positive token count (700000), K/M shorthand (800K, 0.5M), or percentage (1%-100%)"
-    )
-
-
-def _extract_token_usage(result: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(result, dict):
-        return None
-    for key in ("usage", "tokenUsage", "token_usage"):
-        val = result.get(key)
-        if isinstance(val, dict) and val:
-            return dict(val)
-    meta = result.get("meta")
-    if isinstance(meta, dict):
-        for key in ("usage", "tokenUsage", "token_usage"):
-            val = meta.get(key)
-            if isinstance(val, dict) and val:
-                return dict(val)
-    return None
-
-
-def _extract_tool_call_errors(updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    errors: list[dict[str, Any]] = []
-    for upd in updates:
-        if not isinstance(upd, dict):
-            continue
-        inner = upd.get("update") if isinstance(upd.get("update"), dict) else upd
-        if not isinstance(inner, dict):
-            continue
-        status = str(inner.get("status") or "").strip().lower()
-        raw_err = inner.get("error")
-        err_msg: str | None = None
-        if isinstance(raw_err, str) and raw_err.strip():
-            err_msg = raw_err.strip()
-        elif isinstance(raw_err, dict):
-            msg = raw_err.get("message") or raw_err.get("error") or raw_err.get("reason")
-            if isinstance(msg, str) and msg.strip():
-                err_msg = msg.strip()
-        if status in {"failed", "error"} or err_msg is not None:
-            if err_msg is None:
-                content = inner.get("content")
-                if isinstance(content, str) and content.strip():
-                    err_msg = content.strip()
-                elif isinstance(content, dict) and isinstance(content.get("text"), str):
-                    err_msg = content["text"].strip()
-            errors.append(
-                {
-                    "tool_call_id": inner.get("toolCallId") or inner.get("tool_call_id"),
-                    "title": inner.get("title") or inner.get("name"),
-                    "status": status or "error",
-                    "error": (err_msg or "tool call failed without message")[:1024],
-                }
-            )
-            if len(errors) >= 64:
-                break
-    return errors
-
-
-def _extract_chunk_text(inner: dict[str, Any]) -> str:
-    content = inner.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, dict):
-        text = content.get("text")
-        if isinstance(text, str):
-            return text
-    elif isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                parts.append(item["text"])
-        if parts:
-            return "".join(parts)
-    text = inner.get("text")
-    return text if isinstance(text, str) else ""
-
-
-def _partition_update_segments(updates: list[dict[str, Any]]) -> tuple[list[str], str]:
-    segments: list[str] = []
-    current_chunks: list[str] = []
-    thought_chunks: list[str] = []
-    for upd in updates:
-        if not isinstance(upd, dict):
-            continue
-        inner = upd.get("update") if isinstance(upd.get("update"), dict) else upd
-        if not isinstance(inner, dict):
-            continue
-        kind = str(inner.get("sessionUpdate") or "").strip()
-        if kind == "agent_message_chunk":
-            chunk = _extract_chunk_text(inner)
-            if chunk:
-                current_chunks.append(chunk)
-        elif kind in ("tool_call", "tool_call_update"):
-            if current_chunks:
-                segments.append("".join(current_chunks))
-                current_chunks = []
-        elif kind == "agent_thought_chunk":
-            chunk = _extract_chunk_text(inner)
-            if chunk:
-                thought_chunks.append(chunk)
-    if current_chunks:
-        segments.append("".join(current_chunks))
-    non_empty_segments = [s for s in segments if s.strip()]
-    return non_empty_segments, "".join(thought_chunks)
-
-
-def _extract_update_texts(updates: list[dict[str, Any]]) -> tuple[str, str]:
-    non_empty_segments, thought_text = _partition_update_segments(updates)
-    if not non_empty_segments:
-        return "", thought_text
-    return non_empty_segments[-1].strip(), thought_text
-
-
-def _extract_update_metadata(updates: list[dict[str, Any]]) -> dict[str, Any]:
-    non_empty_segments, _ = _partition_update_segments(updates)
-    message_ids: list[str] = []
-    seen_ids: set[str] = set()
-    for upd in updates:
-        if not isinstance(upd, dict):
-            continue
-        inner = upd.get("update") if isinstance(upd.get("update"), dict) else upd
-        if not isinstance(inner, dict):
-            continue
-        inner_meta = inner.get("_meta") if isinstance(inner.get("_meta"), dict) else {}
-        for cand in (upd.get("messageId"), inner.get("messageId"), inner_meta.get("messageId")):
-            if isinstance(cand, str):
-                clean = cand.strip()[:256]
-                if clean and clean not in seen_ids:
-                    seen_ids.add(clean)
-                    message_ids.append(clean)
-    return {
-        "message_ids": message_ids,
-        "last_message_id": message_ids[-1] if message_ids else None,
-        "narration_segments": [s[:512] for s in non_empty_segments[:-1][:16]],
-    }
-
-
-def _find_meta_key(node: Any, target_key: str, depth: int = 0) -> Any:
-    if depth > 6 or not isinstance(node, dict):
-        return None
-    if target_key in node:
-        val = node[target_key]
-        if isinstance(val, dict) and val:
-            return dict(val)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for val in node.values():
-        if isinstance(val, dict):
-            found = _find_meta_key(val, target_key, depth + 1)
-            if found is not None:
-                return found
-    return None
-
-
-def _extract_session_failure(updates: list[dict[str, Any]]) -> dict[str, Any] | str | None:
-    failure: dict[str, Any] | str | None = None
-    for upd in updates:
-        if not isinstance(upd, dict):
-            continue
-        inner = upd.get("update") if isinstance(upd.get("update"), dict) else upd
-        if not isinstance(inner, dict):
-            continue
-        if str(inner.get("sessionUpdate") or "").strip() != "session_info_update":
-            continue
-        for err_cand in (inner.get("error"), upd.get("error")):
-            if isinstance(err_cand, dict) and err_cand:
-                failure = dict(err_cand)
-            elif isinstance(err_cand, str) and err_cand.strip():
-                failure = err_cand.strip()
-        for meta_cand in (inner.get("_meta"), upd.get("_meta")):
-            found = _find_meta_key(meta_cand, "sessionFailure")
-            if found is not None:
-                failure = found
-    return failure
-
-
-class AcpClientError(Exception):
-    """Raised when an ACP client protocol or execution error occurs."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        rpc_code: int | None = None,
-        rpc_data: Any = None,
-        method: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.rpc_code: int | None = (
-            rpc_code if rpc_code is not None else getattr(type(self), "rpc_code", None)
-        )
-        self.rpc_data = rpc_data
-        self.method = method
-
-
-class AcpSessionNotFoundError(AcpClientError):
-    """Raised when ACP reports a nonexistent sessionId (-32002 agy/qwen, or -32603 FS_NOT_FOUND grok)."""
-
-
-_CODEX_HOOK_FEATURE_KEYS = frozenset({"hooks", "codex_hooks"})
-_CODEX_TOP_LEVEL_STRIP_KEYS = frozenset(
-    {"features", "hooks", "codex_hooks", "features.hooks", "features.codex_hooks"}
-)
-
-
-def clean_codex_config(ambient: str | None) -> str:
-    """CODEX_CONFIG for clean read-only mode: keep the operator's other settings, force hooks off.
-
-    The adapter reads this JSON at startup, so an ambient value must never leave hooks enabled.
-    """
-    base: dict[str, Any] = {}
-    if ambient:
-        try:
-            parsed = json.loads(ambient)
-        except (ValueError, RecursionError):
-            parsed = None
-        if isinstance(parsed, dict):
-            base = parsed
-    features = base.get("features")
-    merged = {
-        k: v
-        for k, v in base.items()
-        if k.lower() not in _CODEX_TOP_LEVEL_STRIP_KEYS
-    }
-    clean_features = (
-        {
-            k: v
-            for k, v in features.items()
-            if k.lower() not in _CODEX_HOOK_FEATURE_KEYS
-        }
-        if isinstance(features, dict)
-        else {}
-    )
-    clean_features["hooks"] = False
-    merged["features"] = clean_features
-    try:
-        return json.dumps(merged, allow_nan=False)
-    except (ValueError, RecursionError):
-        return '{"features":{"hooks":false}}'
 
 
 class AcpClient:

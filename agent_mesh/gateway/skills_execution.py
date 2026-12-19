@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-import os
 from pathlib import Path
 import secrets
 import shutil
@@ -37,18 +36,10 @@ class SkillsExecutionMixin:
 
 
     def _allowed_workspace_roots(self) -> tuple[Path, ...]:
-        roots: list[Path] = [self.repo_root]
-        for raw in os.getenv("ADDITIONAL_PROJECT_ROOTS", "").split(os.pathsep):
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                extra = Path(raw).resolve()
-            except OSError:
-                continue
-            if extra.exists() and extra.is_dir() and extra not in roots:
-                roots.append(extra)
-        return tuple(roots)
+        from agent_mesh.allowed_roots import resolve_extra_allowed_roots
+
+        primary = Path(self.repo_root).resolve()
+        return (primary, *resolve_extra_allowed_roots(primary))
 
     def _validate_cwd(self, raw_cwd: str | None) -> Path:
         target = Path(raw_cwd).resolve() if raw_cwd else self.repo_root

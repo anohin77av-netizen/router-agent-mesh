@@ -1,0 +1,200 @@
+"""Tests for Wave 2 decomposition, multi-workspace allowlist, ChatGPT authoring, tasks_wait_any cap, and canonical ledger IDs."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from agent_mesh import acp_client, gui_viewmodel
+from agent_mesh.acp import (
+    clean_codex_config as acp_clean_codex_config,
+    update_parser as acp_update_parser,
+)
+from agent_mesh.allowed_roots import load_allowed_roots_file, resolve_extra_allowed_roots
+from agent_mesh.authority_bridge import MeshV7AuthorityBridge
+from agent_mesh.bus_config import ScopedTokenRegistry
+from agent_mesh.codex_message_board_mcp import CodexMessageBoard
+from agent_mesh.contracts.execution_contracts import AuthorityMode
+from agent_mesh.gateway_contract_hook import GatewayContractHook
+from agent_mesh.gemini_mcp_ingress import GeminiMcpIngress
+from agent_mesh.gui import (
+    git_trust as gui_git_trust,
+    sanitization as gui_sanitization,
+    sqlite_readers as gui_sqlite_readers,
+)
+from agent_mesh.handoff_adapter import HandoffAdapter
+from agent_mesh.router_bus_mcp import RouterBusMcpServer
+from agent_mesh.storage.ledger_init import ExecutionLedgerStore
+from tests.product.test_hooks_scope_discovery import _make_catalog
+
+
+def test_allowed_roots_reads_env_override_file(tmp_path, monkeypatch):
+    ws = tmp_path / "ws_main"
+    extra = tmp_path / "ws_extra"
+    ws.mkdir()
+    extra.mkdir()
+    cfg = tmp_path / "allowed_roots.json"
+    cfg.write_text(json.dumps({"allowed_roots": [str(extra)]}), encoding="utf-8")
+    monkeypatch.setenv("ADDITIONAL_PROJECT_ROOTS", "")
+    monkeypatch.setenv("ROUTER_ALLOWED_ROOTS_FILE", str(cfg))
+
+    assert load_allowed_roots_file() == (extra.resolve(),)
+    assert extra.resolve() in resolve_extra_allowed_roots(ws)
+
+
+def test_tasks_wait_any_clamps_timeout_to_120(tmp_path):
+    from agent_mesh.router_bus_mcp import _CONTROL_PLANE_TOOL_DEFS
+
+    wait_tool = next(t for t in _CONTROL_PLANE_TOOL_DEFS if t["name"] == "tasks_wait_any")
+    assert wait_tool["inputSchema"]["properties"]["timeout_s"]["maximum"] == 120
+
+    seen_rpcs = []
+
+    def transport(rpc):
+        seen_rpcs.append(rpc)
+        return {"jsonrpc": "2.0", "id": rpc["id"], "result": {"tasks": [], "pending_ids": []}}
+
+    bus = RouterBusMcpServer(
+        board=CodexMessageBoard(tmp_path / "board.db"),
+        token_registry=ScopedTokenRegistry({"operator": "op"}),
+        require_auth=True,
+        transport_fn=transport,
+        modular_mcp_tools=True,
+    )
+    bus._view = "orchestrator"
+    bus.handle_rpc(
+        {
+            "method": "tools/call",
+            "id": 2,
+            "params": {
+                "name": "tasks_wait_any",
+                "arguments": {"task_ids": ["t1"], "timeout_s": 250},
+            },
+        },
+        authorization="Bearer op",
+    )
+    assert seen_rpcs[0]["params"]["timeout_s"] == 120.0
+
+
+def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path):
+    ws = tmp_path / "ws"
+    wt = ws / ".worktrees" / "T_gpt"
+    ws.mkdir()
+    wt.mkdir(parents=True)
+    adapter = HandoffAdapter(workspace=ws, state_dir=tmp_path / "state")
+    reg = ScopedTokenRegistry({"operator": "op"})
+
+    # 1. Missing adapter fails closed cleanly
+    ingress_none = GeminiMcpIngress(adapter, token_registry=reg, chatgpt_ui_adapter=None)
+    resp_err = ingress_none.handle_rpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_author_to_worktree",
+                "arguments": {
+                    "workspace_id": "ws1",
+                    "worktree_path": str(wt),
+                    "target_rel_path": "mod.py",
+                    "prompt": "Write add(a,b)",
+                    "app": "chatgpt",
+                },
+            },
+        },
+        authorization="Bearer op",
+    )
+    assert resp_err["error"]["data"]["error_code"] == "CHATGPT_UNAVAILABLE"
+
+    # 2. Live mock adapter stages code and passes repair_feedback
+    mock_gpt = MagicMock()
+    mock_gpt.ask_desktop_chat.return_value = {"reply": "```python\ndef add(a, b):\n    return a + b\n```"}
+    ingress_ok = GeminiMcpIngress(adapter, token_registry=reg, chatgpt_ui_adapter=mock_gpt)
+    tools = ingress_ok.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, authorization="Bearer op")
+    dt_tool = next(t for t in tools["result"]["tools"] if t["name"] == "desktop_author_to_worktree")
+    assert "chatgpt" in dt_tool["inputSchema"]["properties"]["app"]["enum"]
+
+    resp_ok = ingress_ok.handle_rpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_author_to_worktree",
+                "arguments": {
+                    "workspace_id": "ws1",
+                    "worktree_path": str(wt),
+                    "target_rel_path": "mod.py",
+                    "prompt": "Write add(a,b)",
+                    "repair_feedback": "Handle ints",
+                    "app": "chatgpt",
+                },
+            },
+        },
+        authorization="Bearer op",
+    )
+    payload = json.loads(resp_ok["result"]["content"][0]["text"])
+    assert payload["ok"] is True
+    assert payload["app"] == "chatgpt"
+    assert (wt / "mod.py").read_text(encoding="utf-8").strip() == "def add(a, b):\n    return a + b"
+    sent_prompt = mock_gpt.ask_desktop_chat.call_args.kwargs["prompt"]
+    assert "Handle ints" in sent_prompt
+
+
+def test_dispatch_lifecycle_records_canonical_acp_and_pipeline_ids(tmp_path):
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    state_dir = tmp_path / "state"
+    ledger = ExecutionLedgerStore(state_dir=state_dir, repo_root=repo_dir, auto_init=True)
+    hook = GatewayContractHook(
+        catalog=_make_catalog(),
+        authority_bridge=MeshV7AuthorityBridge(mode=AuthorityMode.SHADOW),
+        ledger=ledger,
+        reconcile_on_startup=False,
+    )
+    for task_id, skill, expected_canon in [
+        ("t-acp-1", "delegate_acp_session", "mesh.acp.session"),
+        ("t-pipe-1", "mesh_pipeline_run", "mesh.pipeline.run"),
+    ]:
+        digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+        ctx = hook.before_dispatch(
+            task_id=task_id,
+            payload={"skill": skill, "prompt": "ping"},
+            metadata={},
+            request_sha256=digest,
+            canonical_payload_bytes=len(task_id),
+            role="operator",
+            scopes=["read"],
+            caller="test",
+            hop_depth=0,
+        )
+        assert ctx.canonical_id == expected_canon
+        hook.after_dispatch(
+            ctx,
+            gateway_record={"id": task_id, "outcome": "completed", "cancel_requested": False},
+            result_data={
+                "status": "ok",
+                "exitCode": 0,
+                "execution": {"outcome": "completed", "cleanup_state": "session_open", "complete_tree": False},
+            },
+            error=None,
+        )
+    db_path = Path(ledger.db_path)
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    rows = con.execute("SELECT task_id, canonical_id, task_state FROM tasks ORDER BY task_id").fetchall()
+    con.close()
+    assert ("t-acp-1", "mesh.acp.session", "ACCEPTED") in rows
+    assert ("t-pipe-1", "mesh.pipeline.run", "ACCEPTED") in rows
+
+
+def test_wave2_submodule_reexports_match_facades():
+    assert gui_viewmodel._worktree_is_trusted is gui_git_trust._worktree_is_trusted
+    assert gui_viewmodel.sanitize_for_observer is gui_sanitization.sanitize_for_observer
+    assert gui_viewmodel.inspect_sqlite_schema is gui_sqlite_readers.inspect_sqlite_schema
+    assert acp_client.clean_codex_config is acp_clean_codex_config
+    assert acp_client._extract_update_texts is acp_update_parser._extract_update_texts
+    assert acp_update_parser._extract_update_texts(
+        [{"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "hello"}}}]
+    ) == ("hello", "")

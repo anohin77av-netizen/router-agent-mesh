@@ -869,7 +869,7 @@ class AcpDispatchMixin:
                 f"task_ids must be a non-empty list of at most {_WAIT_ANY_MAX_IDS} task id strings",
             )
         try:
-            timeout_s = _bounded_float(params.get("timeout_s"), "timeout_s", default=30.0, low=0.0, high=300.0)
+            timeout_s = _bounded_float(params.get("timeout_s"), "timeout_s", default=30.0, low=0.0, high=120.0)
             poll_s = _bounded_float(
                 params.get("poll_interval_s"), "poll_interval_s", default=0.05, low=0.01, high=2.0,
             )
