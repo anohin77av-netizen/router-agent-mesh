@@ -396,6 +396,8 @@ if(!$placeholder){exit 2}"""
         return activity
 
     def run(self, name, task, prompt, session=None):
+        from .launch_policy import check_launch
+        check_launch()
         if name not in PROFILES or is_leaf_context():
             raise PermissionError("top-level operator only")
         lease, self._turn.lease, self._turn.activity = getattr(self._turn, "lease", None), None, None

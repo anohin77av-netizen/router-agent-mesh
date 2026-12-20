@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Guard trusted checkers with a minimal environment and supervised cleanup. Detect changed roots before dispatch.
+- Add an optional Linux direct execution mode with an empty isolated workspace and deny unsupported strict routes.
+- Version the forum, lease and stage digest schemas. Guard verification on old clients and support offline SQLite snapshots.
+- Preserve missing Gateway runs for operator recovery. Report stuck dependencies and clamp capacity after policy changes.
+- Share inactivity classification across watchdog and reconciliation. Validate malformed RPC envelopes and nested input.
+
+- Scope offline MCP tool lists to the current request and credentials. Bound cache age and expose read-only control schemas in minimal mode.
+- Limit ChatGPT Desktop generation detection to current-turn status labels and stop controls. Preserve ordinary reply sentences and handle split duration labels.
+- Exclude home, credential and state directories from file-based workspace grants.
+- Ignore submodules in GUI summaries and check Git trust before desktop diff summaries.
 - Reconcile verified attempt results on late cancellation before SQLite settles.
 - Reject successful completion when the receipt says no process was launched.
 - Prevent delayed pool snapshots from replacing newer or shutdown observations.

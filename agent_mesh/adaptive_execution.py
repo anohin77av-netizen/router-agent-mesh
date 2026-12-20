@@ -88,7 +88,7 @@ class Routing:
         return dict(
             active=active,
             uncertain=uncertain,
-            slots=min(window, self.max_slots - uncertain),
+            slots=max(0, min(window, self.max_slots - uncertain)),
             busy=sorted(busy),
             cooling=sorted(a for a, s in circuits.items() if s.is_open()),
         )

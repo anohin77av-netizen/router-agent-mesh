@@ -499,7 +499,10 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from .launch_policy import check_launch, pin_roots
+    pin_roots()
     paths = _runtime_paths(args)
+    check_launch(paths=(paths.workspace, paths.state_dir))
     workspace, state_dir = paths.workspace, paths.state_dir
     provider = getattr(args, "provider", "direct") or "direct"
     host = getattr(args, "host", "127.0.0.1") or "127.0.0.1"
@@ -684,7 +687,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
     task_id = getattr(args, "task_id", None) or "cli-" + secrets.token_hex(12)
     res, task = execute_registered(paths, argv=argv, cwd=cwd, task_id=task_id,
                                    owner=getattr(args, "owner", "cli"),
-                                   deadline_s=deadline_s, provider=provider)
+                                   deadline_s=deadline_s, provider=provider, isolated=getattr(args, "isolated", False))
     if getattr(args, "json", False):
         print(json.dumps({"task_id": task_id, "state_dir": str(paths.state_dir),
                           "workspace": str(paths.workspace), "exit_code": res.exit_code,
@@ -1256,6 +1259,10 @@ def cmd_forum(args):
         return cmd_forum_demo(args)
     op = Operator(**json.loads(Path(args.config).read_text(encoding="utf-8-sig")))
     if action == "serve":
+        if args.dispatch:
+            from .launch_policy import check_launch, pin_roots
+            pin_roots()
+            check_launch()
         serve(op, args.dispatch, port=args.port)
         return 0
     if action == "export":
@@ -1413,12 +1420,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--cwd", help="Working directory for command (must be within workspace)")
     p_exec.add_argument("--deadline", type=float, default=120.0, help="Execution budget deadline in seconds")
     p_exec.add_argument("--provider", choices=["direct", "qwen"], default="direct", help="Execution provider")
+    p_exec.add_argument("--isolated", action="store_true", help="Linux direct, empty temporary workspace")
     p_exec.add_argument("--task-id", help="Unique registered task ID (generated if omitted)")
     p_exec.add_argument("--owner", default="cli", help="Task owner label")
     p_exec.add_argument("--json", action="store_true", help="Print result metadata instead of raw child output")
     p_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command and arguments to execute")
     p_run = subparsers.add_parser("run", parents=[common], help="Execute a registered task in the selected runtime.")
     p_run.add_argument("--cwd")
+    p_run.add_argument("--isolated", action="store_true", help="Linux direct, empty temporary workspace")
     p_run.add_argument("--task-id")
     p_run.add_argument("--owner", default="cli")
     p_run.add_argument("--deadline", type=float, default=120.0)

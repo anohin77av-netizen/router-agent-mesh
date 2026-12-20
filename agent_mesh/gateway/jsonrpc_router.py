@@ -102,14 +102,27 @@ def _as_int(value: Any) -> int | None:
     return value if type(value) is int else None
 
 
+def _check_json_depth(value: Any, depth: int = 0) -> None:
+    if isinstance(value, (dict, list)):
+        if depth >= 128:
+            raise QwenTransportError("message nested too deeply")
+        for item in (value.values() if isinstance(value, dict) else value):
+            _check_json_depth(item, depth + 1)
+
+
 class JsonRpcRouterMixin:
     """Mixin for MK4A2AGateway: JSON-RPC 2.0 routing, mesh meta methods, cancel and policy reload."""
 
 
     @staticmethod
     def _extract_payload(params: dict[str, Any]) -> dict[str, Any]:
-        message = params.get("message") or {}
-        parts = message.get("parts") or []
+        _check_json_depth(params)
+        message = params.get("message", {})
+        if not isinstance(message, dict):
+            raise QwenTransportError("message must be an object")
+        parts = message.get("parts", [])
+        if not isinstance(parts, list) or not all(isinstance(part, dict) for part in parts):
+            raise QwenTransportError("parts must be a list of objects")
         for part in parts:
             if part.get("kind") == "data" and isinstance(part.get("data"), dict):
                 return part["data"]
@@ -117,8 +130,11 @@ class JsonRpcRouterMixin:
                 text = part["text"].strip()
                 try:
                     parsed = json.loads(text)
+                    _check_json_depth(parsed)
                     if isinstance(parsed, dict):
                         return parsed
+                except RecursionError as exc:
+                    raise QwenTransportError("message nested too deeply") from exc
                 except ValueError:
                     pass
                 return {"skill": "delegate_cli_agent", "agent": "qwen", "prompt": text}
@@ -136,6 +152,8 @@ class JsonRpcRouterMixin:
         tool_call_id: str | None = None,
         strict_cancel: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(rpc, dict):
+            return _rpc_error(None, -32600, "request must be an object")
         req_id = rpc.get("id")
         method = str(rpc.get("method") or "")
         params = rpc.get("params", {})

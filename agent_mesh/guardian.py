@@ -221,7 +221,7 @@ def run_guardian(root: Path) -> int:
             result.update(outcome="canceled", cleanup_state="verified", complete_tree=True,
                           cli_exit=130, reason="canceled before target creation", no_launch=True)
         else:
-            env = worker_env(dict(os.environ))
+            env = {} if cfg.get("clean_env") is True else worker_env(dict(os.environ))
             for key in cfg.get("drop_env") or []:
                 env.pop(str(key), None)
             env.update({str(key): str(value) for key, value in (cfg.get("env") or {}).items()})

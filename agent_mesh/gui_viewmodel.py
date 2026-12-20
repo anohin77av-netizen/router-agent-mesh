@@ -1354,7 +1354,7 @@ class MeshGuiObserverReader:
                 continue
             try:
                 st = subprocess.run(
-                    ["git", *_GIT_FLAGS, "-C", str(entry), "status", "--short"],
+                    ["git", *_GIT_FLAGS, "-C", str(entry), "status", "--short", "--ignore-submodules=all"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -1364,7 +1364,7 @@ class MeshGuiObserverReader:
                     env=_git_env(),
                 )
                 df = subprocess.run(
-                    ["git", *_GIT_FLAGS, "-C", str(entry), "diff", "--stat", "--no-ext-diff", "--no-textconv"],
+                    ["git", *_GIT_FLAGS, "-C", str(entry), "diff", "--stat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",

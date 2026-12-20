@@ -181,7 +181,8 @@ def call(board, principal, args, write, *, roles=None, proof=None, before_write=
         raise PermissionError("only assigned verify/reject is allowed")
     with closing(sqlite3.connect(board.db_path, timeout=10)) as db, db:
         db.row_factory = sqlite3.Row
-        db.executescript(SCHEMA)
+        from .mesh_schema import ensure_schema
+        ensure_schema(db, "forum_checks", SCHEMA)
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         f = Forum(db, principal, args)
         f.roles, f.proof = roles, proof

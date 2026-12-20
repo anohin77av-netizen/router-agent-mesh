@@ -135,12 +135,14 @@ class Operator:
             registry.add_token("operator" if name == "moderator" else "worker", key, owner_id=name)
             self.roles[name] = registry.authenticate(key)
         with self.db() as db:
+            from .mesh_schema import ensure_schema
+            ensure_schema(db, "forum_checks", forum.SCHEMA)
             db.executescript(DB)
             db.execute("BEGIN IMMEDIATE")
             migrate_runs(db)
             if self.routing:
                 from .adaptive_execution import SCHEMA
-                db.executescript(forum.SCHEMA + SCHEMA)
+                db.executescript(SCHEMA)
         if project not in self.read()["projects"]:
             self.write("create", members=list(profiles), key="create-" + project)
 
@@ -511,6 +513,10 @@ def main():
     parser.add_argument("--export")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.serve or args.dispatch:
+        from .launch_policy import pin_roots, check_launch
+        pin_roots()
+        check_launch()
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     op = Operator(**config)
     if args.export:

@@ -15,24 +15,28 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import hashlib
 import http.client
 import json
 import os
 import sys
 import threading
+import time
 import urllib.error
 import uuid
 from pathlib import Path
 from typing import Any
 
+from .bus_config import ScopedTokenRegistry
 from .mcp_view import VALID_VIEWS, _PROFILES, bridge_response
 from .events import redact_secrets
 from .gemini_mcp_bridge import HttpPostFn, _KeepAliveHttpPoster
-from .router_bus_mcp import MCP_PROTOCOL_VERSION, RouterBusMcpServer, _BOARD_INBOX_TOOLS
+from .router_bus_mcp import MCP_PROTOCOL_VERSION, RouterBusMcpServer, _BOARD_INBOX_TOOLS, _TOOL_SCOPES
 from .runtime_config import RuntimeConfig, add_runtime_arguments, config_from_namespace
 
 _DEFAULT_HTTP_POSTER = _KeepAliveHttpPoster()
 _CONTROL_POSTER = _KeepAliveHttpPoster()
+_LIST_TTL_S = 60.0
 
 def _default_http_post(url: str, headers: dict[str, str], body: bytes, timeout_s: float) -> tuple[int, bytes]:
     return _DEFAULT_HTTP_POSTER(url, headers, body, timeout_s)
@@ -59,8 +63,9 @@ class RouterBusMcpStdioBridge:
         self.http_post: HttpPostFn = http_post or _default_http_post
         self.call_timeout_s = float(call_timeout_s)
         self.control_timeout_s = float(control_timeout_s)
-        self._cached_tools_list: dict[str, Any] | None = None
-        self._cached_tools_lists: dict[tuple[str, ...], dict[str, Any]] = {}
+        self._list_lock = threading.Lock()
+        self._list_generation = 0
+        self._last_list: tuple[bytes, float, dict[str, Any]] | None = None
         self.board_only = bool(board_only)
         if mcp_view not in VALID_VIEWS:
             raise ValueError("invalid MCP view")
@@ -137,15 +142,58 @@ class RouterBusMcpStdioBridge:
         new_params["_meta"] = meta
         return {**frame, "params": new_params}
 
+    def _reset_list(self) -> None:
+        with self._list_lock:
+            self._list_generation += 1
+            self._last_list = None
+
+    def _offline_tools(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
+        # Schema hints only. Calls still require the live gateway.
+        params = frame.get("params", {})
+        if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+            return []
+        modules = params.get("allowed_modules", params.get("_meta", {}).get("allowed_modules"))
+        profile = _PROFILES.get(self.mcp_view)
+        role = getattr(self.runtime_config, "role", None)
+        scopes = ScopedTokenRegistry.DEFAULT_SCOPES.get(role, set()) if role else None
+        tools = list(RouterBusMcpServer.TOOLS)
+        if self.mcp_view == "minimal":
+            tools.extend(RouterBusMcpServer.CONTROL_PLANE_TOOLS)
+        visible = []
+        for tool in tools:
+            name = tool["name"]
+            if not isinstance(name, str):
+                continue
+            module = "board" if name in _BOARD_INBOX_TOOLS else "tasks"
+            if modules is not None and (not isinstance(modules, (list, tuple)) or module not in modules):
+                continue
+            if scopes is not None and _TOOL_SCOPES.get(name) not in scopes:
+                continue
+            if name not in self.pins and tool.get("canonical_id") not in self.pins:
+                if profile is not None and name not in profile:
+                    continue
+                if self.hide_operator_only and tool.get("exposure") == "operator_only":
+                    continue
+            visible.append(deepcopy(tool))
+        return visible
+
     def _forward_rpc(
         self,
         frame: dict[str, Any],
         *,
         timeout_s: float,
     ) -> tuple[bool, dict[str, Any] | None, str | None]:
+        listing = frame.get("method") == "tools/list"
+        if frame.get("method") == "initialize":
+            self._reset_list()
+        if listing:
+            with self._list_lock:
+                self._list_generation += 1
+                generation = self._list_generation
         try:
             token = self.runtime_config.read_token()
         except Exception as exc:
+            self._reset_list()
             return False, None, f"credential error: {redact_secrets(str(exc))}"
 
         payload = json.dumps(frame, ensure_ascii=False).encode("utf-8")
@@ -156,16 +204,26 @@ class RouterBusMcpStdioBridge:
         if self.runtime_config.hop_token:
             headers["X-Router-Bus-Hop"] = self.runtime_config.hop_token
 
+        if listing:
+            # Bind to the actual request (including stage, modules and cursor).
+            # Only the digest of the request context is retained.
+            context = (self.endpoint_url, headers, frame.get("params", {}), getattr(self.runtime_config, "role", None))
+            key = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).digest()
         try:
-            poster = self.http_post
-            if poster is _default_http_post and frame.get("method") in {"ping", "initialize", "tools/list"}:
-                poster = _CONTROL_POSTER
-            status, resp_bytes = poster(self.endpoint_url, headers, payload, timeout_s)
-        except urllib.error.HTTPError as exc:
-            raw_err = exc.read() if hasattr(exc, "read") else b""
-            detail = redact_secrets((raw_err or str(exc).encode("utf-8", errors="replace")).decode("utf-8", errors="replace"))
-            return False, None, f"Gateway HTTP {exc.code}: {detail}"
+            reply = self._post_rpc(frame, headers, payload, timeout_s)
+        except http.client.IncompleteRead:
+            self._reset_list()
+            return False, None, "incomplete HTTP response from gateway"
         except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as exc:
+            if listing:
+                with self._list_lock:
+                    snapshot = self._last_list
+                    if snapshot and snapshot[0] == key and time.monotonic() < snapshot[1]:
+                        return True, {**deepcopy(snapshot[2]), "id": frame.get("id")}, None
+                    if generation == self._list_generation:
+                        self._last_list = None
+                return True, {"jsonrpc": "2.0", "id": frame.get("id"),
+                              "result": {"tools": self._offline_tools(frame)}}, None
             return (
                 False,
                 None,
@@ -175,7 +233,43 @@ class RouterBusMcpStdioBridge:
                 ),
             )
 
+        if listing:
+            ok, resp, _ = reply
+            matched = ok and resp is not None and "error" not in resp and resp.get("id") == frame.get("id")
+            result = resp.get("result") if matched and resp else None
+            tools = result.get("tools") if isinstance(result, dict) else None
+            valid = isinstance(tools, list) and all(
+                isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools
+            )
+            # Parallel requests may finish in reverse order. Never hold the lock over HTTP.
+            with self._list_lock:
+                if generation == self._list_generation:
+                    self._last_list = (
+                        (key, time.monotonic() + _LIST_TTL_S, deepcopy(resp)) if valid and resp else None
+                    )
+        return reply
+
+    def _post_rpc(
+        self, frame: dict[str, Any], headers: dict[str, str], payload: bytes, timeout_s: float,
+    ) -> tuple[bool, dict[str, Any] | None, str | None]:
+        try:
+            poster = self.http_post
+            if poster is _default_http_post and frame.get("method") in {"ping", "initialize", "tools/list"}:
+                poster = _CONTROL_POSTER
+            status, resp_bytes = poster(self.endpoint_url, headers, payload, timeout_s)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                self._reset_list()
+            try:
+                raw_err = exc.read()
+            except (OSError, http.client.HTTPException):
+                # A truncated error body must not turn a denial into an offline listing.
+                raw_err = b""
+            detail = redact_secrets((raw_err or str(exc).encode("utf-8", errors="replace")).decode("utf-8", errors="replace"))
+            return False, None, f"Gateway HTTP {exc.code}: {detail}"
         if status >= 400:
+            if status in (401, 403):
+                self._reset_list()
             detail = redact_secrets(resp_bytes.decode("utf-8", errors="replace"))
             return False, None, f"Gateway HTTP {status}: {detail}"
         if status == 204 or not resp_bytes:
@@ -223,49 +317,22 @@ class RouterBusMcpStdioBridge:
 
         timeout_s = self.call_timeout_s if method == "tools/call" else self.control_timeout_s
         enriched = self._inject_session_context(frame)
-        cache_key: tuple[str, ...] = ()
-        if method == "tools/list":
-            raw_params = enriched.get("params") if isinstance(enriched.get("params"), dict) else {}
-            raw_meta = raw_params.get("_meta") if isinstance(raw_params.get("_meta"), dict) else {}
-            raw_mods = raw_meta.get("allowed_modules")
-            if isinstance(raw_mods, (list, tuple)):
-                cache_key = tuple(sorted(str(m).strip() for m in raw_mods if isinstance(m, str) and m.strip()))
         ok, resp, err_msg = self._forward_rpc(enriched, timeout_s=timeout_s)
-        offline_list = method == "tools/list" and not ok and (err_msg or "").startswith(
-            "Agent Mesh Gateway is unreachable"
-        )
-        if offline_list:
-            cached = self._cached_tools_lists.get(cache_key)
-            if cached is not None:
-                return {**deepcopy(cached), "id": req_id}
-            # Static tools lack the discovery trio that activates profile filtering in selected_tools.
-            profile = _PROFILES.get(self.mcp_view)
-            tools = [
-                deepcopy(t) for t in RouterBusMcpServer.TOOLS
-                if t["name"] in self.pins or t.get("canonical_id") in self.pins
-                or ((profile is None or t["name"] in profile)
-                    and not (self.hide_operator_only and t.get("exposure") == "operator_only"))
-            ]
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
-        if ok or offline_list:
+        if ok:
             if not isinstance(resp, dict):
                 return resp
             resp = bridge_response(
                 method, resp, self.mcp_view, self.pins, hide_operator_only=self.hide_operator_only,
             )
             result = resp.get("result")
-            if (method == "tools/list" and "error" not in resp and isinstance(result, dict)
-                    and isinstance(result.get("tools"), list)):
-                if self.board_only:
-                    filtered = [t for t in result["tools"]
-                                if isinstance(t, dict) and t.get("name") in _BOARD_INBOX_TOOLS]
-                    result = {**result, "tools": filtered}
-                    if "count" in result:
-                        result["count"] = len(filtered)
-                    resp = {**resp, "result": result}
-                if ok:
-                    self._cached_tools_lists[cache_key] = deepcopy(resp)
-                    self._cached_tools_list = self._cached_tools_lists[cache_key]
+            if (self.board_only and method == "tools/list" and "error" not in resp
+                    and isinstance(result, dict) and isinstance(result.get("tools"), list)):
+                filtered = [t for t in result["tools"]
+                            if isinstance(t, dict) and t.get("name") in _BOARD_INBOX_TOOLS]
+                result = {**result, "tools": filtered}
+                if "count" in result:
+                    result["count"] = len(filtered)
+                resp = {**resp, "result": result}
             return resp
 
         if method == "ping":

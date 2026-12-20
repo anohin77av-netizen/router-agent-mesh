@@ -122,7 +122,8 @@ class StageKitBoard:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock, closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("""
+            from .mesh_schema import ensure_schema
+            ensure_schema(db, "stage_kit_digests", """
                 CREATE TABLE IF NOT EXISTS stage_assignments (
                     agent_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, session_id TEXT NOT NULL,
                     authority_epoch INTEGER NOT NULL, kit TEXT NOT NULL, rev INTEGER NOT NULL,

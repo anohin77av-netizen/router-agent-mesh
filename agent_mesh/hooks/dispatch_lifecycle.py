@@ -90,6 +90,8 @@ class DispatchLifecycleMixin:
         _snapshot: _PolicyRuntimeSnapshot | None = None,
     ) -> ContractDispatchContext:
         """Resolve capability, enforce exposure/modules, pre-check idempotency, authorize, and reserve attempt."""
+        from agent_mesh.launch_policy import check_launch
+        check_launch()
         snap = _snapshot if _snapshot is not None else self._policy_snapshot
         explicit_cap = payload.get("capability")
         if explicit_cap is None:
@@ -346,7 +348,9 @@ class DispatchLifecycleMixin:
 
             primary_root = self.ledger.repo_root.resolve()
             is_write_two_step = bool(cap is not None and cap.effect == EffectClass.WRITE_TWO_STEP)
-            extra_roots = resolve_extra_allowed_roots(primary_root, explicit_env_only=is_write_two_step)
+            extra_roots = resolve_extra_allowed_roots(
+                primary_root, explicit_env_only=is_write_two_step, state_dir=self.ledger.state_dir,
+            )
             try:
                 requested_worktree = Path(worktree_path).resolve(strict=True)
                 inside = False

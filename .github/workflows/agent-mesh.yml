@@ -87,6 +87,13 @@ jobs:
           python -m pip install --upgrade pip "setuptools>=77.0"
           python -m pip install ".[dev]"
 
+      - name: Check typed policy modules and replay parser cases
+        run: |
+          python -m pip install "mypy==2.4.1"
+          python -m mypy --strict --follow-imports=silent agent_mesh/{allowed_roots,launch_policy,worker_access,liveness,maintenance,mesh_schema,forum_health}.py
+          python -m mypy --strict --platform win32 --follow-imports=silent agent_mesh/{allowed_roots,launch_policy,worker_access,liveness,maintenance,mesh_schema,forum_health,router_bus_mcp_bridge,chatgpt_desktop_ui_adapter}.py
+          python -m pytest -q tests/product/test_mesh12.py -k seeded_rpc_config_fuzz
+
       - name: Run product test suite (tests marked windows_only are skipped)
         run: |
           python -m pytest -c pyproject.toml tests/product -v -ra

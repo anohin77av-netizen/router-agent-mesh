@@ -717,7 +717,7 @@ class GeminiMcpIngress:
         from .allowed_roots import resolve_extra_allowed_roots
 
         primary = Path(self.adapter.workspace).resolve()
-        return (primary, *resolve_extra_allowed_roots(primary))
+        return (primary, *resolve_extra_allowed_roots(primary, state_dir=getattr(self.adapter, "state_dir", None)))
 
     def _prepare_prompt_and_meta(self, args: dict[str, Any]) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         raw_prompt = str(args.get("prompt") or "")
@@ -1093,18 +1093,22 @@ class GeminiMcpIngress:
         )
         rel_staged = [p.resolve().relative_to(worktree_root).as_posix() for p in staged]
         diff_stat = ""
-        if (worktree_root / ".git").exists():
-            try:
+        try:
+            if rel_staged and self._can_read_git_diff(worktree_root):
+                from .gui.git_trust import _GIT_FLAGS, _git_env
+
                 proc = subprocess.run(
-                    ["git", "-C", str(worktree_root), "diff", "--stat", "--", *rel_staged],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
+                    ["git", *_GIT_FLAGS, "--literal-pathspecs", "-C", str(worktree_root),
+                     "diff", "--stat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
+                     "--", *rel_staged],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=5, check=False, env=_git_env(),
                 )
-                diff_stat = (proc.stdout or "").strip()
-            except Exception:
-                diff_stat = ""
+                if proc.returncode == 0:
+                    diff_stat = (proc.stdout or "").strip()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            # A missing optional summary must not undo already staged files.
+            diff_stat = ""
         return {
             "staged_files": rel_staged,
             "diff_stat": diff_stat,
@@ -1289,11 +1293,7 @@ class GeminiMcpIngress:
                 snapshot["ok"] = True
         return self._tool_result(req_id, snapshot)
 
-    def _resolve_safe_worktree_root(self, raw_worktree_path: str) -> Path:
-        raw = str(raw_worktree_path or "").strip()
-        if not raw:
-            raise ValueError("worktree_path is required")
-        p = Path(raw).expanduser()
+    def _writable_workspace_roots(self) -> tuple[Path, ...]:
         write_roots = getattr(self.adapter, "_allowed_write_roots", None)
         if callable(write_roots):
             roots = tuple(write_roots())
@@ -1304,6 +1304,28 @@ class GeminiMcpIngress:
 
             primary = Path(self.adapter.workspace).resolve()
             roots = (primary, *resolve_extra_allowed_roots(primary, explicit_env_only=True))
+        return roots
+
+    def _can_read_git_diff(self, root: Path) -> bool:
+        from .gui.git_trust import (
+            _has_unsafe_git_config, _is_link_or_reparse, _trusted_worktree_root, _worktree_is_trusted,
+        )
+
+        roots = self._writable_workspace_roots()
+        marker = root / ".git"
+        if root in roots and not _is_link_or_reparse(marker) and marker.is_dir():
+            return not _has_unsafe_git_config(marker, marker)
+        parent = root.parent
+        if parent.name != ".worktrees" or parent.parent not in roots:
+            return False
+        return _worktree_is_trusted(root, parent, _trusted_worktree_root(parent.parent))
+
+    def _resolve_safe_worktree_root(self, raw_worktree_path: str) -> Path:
+        raw = str(raw_worktree_path or "").strip()
+        if not raw:
+            raise ValueError("worktree_path is required")
+        p = Path(raw).expanduser()
+        roots = self._writable_workspace_roots()
         if not roots:
             raise PermissionError("No writable workspace roots")
         resolved = (p if p.is_absolute() else (roots[0] / p)).resolve()

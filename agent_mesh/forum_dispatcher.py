@@ -11,7 +11,9 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from . import forum, forum_evidence
+from . import forum, forum_evidence, forum_health
+from .launch_policy import check_launch, pin_roots
+from .liveness import observe
 from .forum_operator import Operator, tokens
 from .forum_transport import PreSendError, TaskNotFoundError, parse_reply, uses_acp
 from .forum_transport import TaskTerminalFailureError, TaskStillRunningError
@@ -45,12 +47,15 @@ def digest(text):
 
 class Dispatcher:
     def __init__(self, operator, topic, *, stale_after_s: float = 900.0, auto_reconcile=False,
-                 stale_running_s=300.0, stage_kit_policy=None, stage_kits=None, stage_agents=None, lease=None):
+                 stale_running_s=300.0, blocked_after_s=900.0, stage_kit_policy=None, stage_kits=None, stage_agents=None, lease=None):
         if not math.isfinite(stale_running_s) or stale_running_s <= 0:
             raise ValueError("invalid reconciliation timeout")
         if type(auto_reconcile) is not bool:
             raise ValueError("auto_reconcile must be boolean")
         self.auto_reconcile = auto_reconcile
+        if type(blocked_after_s) not in (int, float) or not math.isfinite(blocked_after_s) or blocked_after_s <= 0:
+            raise ValueError("invalid dependency timeout")
+        self.blocked_after_s = blocked_after_s
         self.stale_running_s = stale_running_s
         self.lease = lease
         if lease is not None and lease.mode != "off":
@@ -58,7 +63,8 @@ class Dispatcher:
 
             try:
                 with operator.db() as db:
-                    db.executescript(LEASE_SCHEMA)
+                    from .mesh_schema import ensure_schema
+                    ensure_schema(db, "forum_run_activity", LEASE_SCHEMA)
             except sqlite3.Error:
                 logging.getLogger(__name__).warning("Activity history unavailable")
         self.stage_kit_policy = stage_kit_policy
@@ -85,6 +91,9 @@ class Dispatcher:
             if not row or row["leader"] != "moderator" or row["cap"] <= 0:
                 raise ValueError("requires an existing moderator topic with forum_limits")
 
+            db.execute("""CREATE TABLE IF NOT EXISTS forum_block_notices(
+                project TEXT,task TEXT,upstream TEXT,generation INTEGER,sent REAL,
+                PRIMARY KEY(project,task,upstream,generation))""")
             db.execute("""CREATE TABLE IF NOT EXISTS forum_stage_runs(
                 run TEXT PRIMARY KEY,agent TEXT,task TEXT,rev INTEGER)""")
             db.execute("""CREATE TABLE IF NOT EXISTS forum_dispatch_outbox(
@@ -103,12 +112,23 @@ class Dispatcher:
             self._release_stage_kit(run_id, reason)
         return changed.rowcount == 1
 
+    def _hold(self, topic, run, *, missing=True):
+        reason = "missing_gateway_record" if missing else "unverified_stop"
+        with self.op.db() as db:
+            changed = db.execute("""UPDATE forum_runs SET state='uncertain',error=?
+                WHERE project=? AND topic=? AND detail=? AND state IN ('uncertain','running')
+                AND error IS NOT ?
+                AND NOT EXISTS (SELECT 1 FROM forum_dispatch_outbox WHERE run=?)""",
+                (reason, self.loc[0], topic, run, reason, run)).rowcount
+        if changed:
+            observe(0, self.stale_after_s, gateway=True, missing=missing, unknown=True).log("gateway", run)
+
     def expire_stale(self):
         # Never hold the write lock during a Gateway lookup.
         with self.op.db() as db:
             rows = db.execute("""SELECT topic,agent,detail FROM forum_runs
                 WHERE project=? AND state IN ('running','uncertain') AND detail LIKE 'forum-%'
-                AND coalesce(error,'')!='missing_gateway_record' AND coalesce(finished,created) <= ? AND NOT EXISTS
+                AND coalesce(error,'') NOT IN ('missing_gateway_record','unverified_stop') AND coalesce(finished,created) <= ? AND NOT EXISTS
                 (SELECT 1 FROM forum_dispatch_outbox WHERE run=forum_runs.detail)""",
                 (self.loc[0], time.time() - self.stale_after_s)).fetchall()
         for topic, agent, run in rows:
@@ -124,10 +144,13 @@ class Dispatcher:
                         # Completed runs remain available for explicit --recover.
                         continue
                 except TaskNotFoundError:
-                    if self.lease and self.lease.mode == "adaptive":
-                        continue
+                    self._hold(topic, run)
+                    continue
                 except Exception:
                     continue
+            else:
+                self._hold(topic, run, missing=False)
+                continue
             target = self if topic == self.loc[1] else Dispatcher(self.op, topic)
             target.abort_run(run, "stale_timeout")
 
@@ -169,6 +192,17 @@ class Dispatcher:
                     job["block"] = "capacity"
             yield job
 
+    def diagnostics(self):
+        with self.op.db() as db:
+            report = forum_health.diagnostics(db, self.loc, self.stale_running_s)
+            router = self.op.routing
+            if router and router.mode == "adaptive":
+                snap = router.snapshot(db, self.loc[0])
+                report.update(active=snap["active"], max_slots=router.max_slots,
+                              free=max(0, snap["slots"] - snap["active"]),
+                              over_limit=max(0, snap["active"] + snap["uncertain"] - router.max_slots))
+            return report
+
     def status(self):
         with self.op.db() as db:
             return [dict(task=j["task"], agent=j["agent"], seq=j["seq"],
@@ -201,6 +235,7 @@ class Dispatcher:
         )
 
     def claim(self):
+        check_launch()
         self.expire_stale()
         with self.op.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -376,13 +411,8 @@ class Dispatcher:
                     self._release_stage_kit(run, exc.task_state)
                     return dict(state="rejected", run=run, agent=row["agent"], seq=row["seq"])
             except TaskNotFoundError:
-                if stamp - row["stamp"] >= self.stale_after_s:
-                    # A lost Gateway record is not a terminal acknowledgement.
-                    with self.op.db() as db:
-                        db.execute("""UPDATE forum_runs SET state='uncertain',error='missing_gateway_record'
-                            WHERE project=? AND topic=? AND detail=? AND state IN ('uncertain','running')
-                            AND NOT EXISTS (SELECT 1 FROM forum_dispatch_outbox WHERE run=?)""",
-                            (*self.loc, run, run))
+                if observe(stamp - row["stamp"], self.stale_after_s, gateway=True).state == "suspect":
+                    self._hold(self.loc[1], run)
             except (TaskStillRunningError, PermissionError, ValueError, RuntimeError, OSError, KeyError, TypeError, IndexError, AttributeError):
                 pass
             else:
@@ -403,6 +433,10 @@ class Dispatcher:
             result = self.reconcile_tick()
             if result:
                 return result
+        with self.op.db() as db:
+            event = forum_health.notice(db, self.loc, self.blocked_after_s)
+        if event:
+            return event
         claimed = self.claim()
         if not claimed:
             return {"state": "wait"}
@@ -507,6 +541,7 @@ def main():
     mode.add_argument("--abort-run", metavar="RUN_ID")
     parser.add_argument("--stale-after-s", type=float, default=900.0)
     mode.add_argument("--recover", metavar="RUN_ID")
+    mode.add_argument("--diagnostics", action="store_true")
     mode.add_argument("--advice", action="store_true")
     mode.add_argument("--recommend", nargs=2, metavar=("SKILL","REVIEWER"))
     mode.add_argument("--assign", type=Path, help="Local operator assignment JSON")
@@ -517,6 +552,9 @@ def main():
     parser.add_argument("--shadow", action="store_true", help="Observe only routing decisions for this process")
     parser.add_argument("--interval", type=int, choices=range(1, 301), metavar="1..300", default=5)
     args = parser.parse_args()
+    if args.once or args.watch:
+        pin_roots()
+        check_launch()
     cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))
     path = Path(cfg["path"]) / "message_board.sqlite3"
     if not path.is_file() or is_leaf_context():
@@ -528,7 +566,7 @@ def main():
     if args.shadow:
         cfg["routing"] = {**cfg.get("routing", {}), "mode": "shadow"}
     options = cfg.pop("dispatcher", {})
-    if not isinstance(options, dict) or set(options) - {"auto_reconcile", "stale_running_s", "stage_kits", "stage_agents", "lease"}:
+    if not isinstance(options, dict) or set(options) - {"auto_reconcile", "blocked_after_s", "stale_running_s", "stage_kits", "stage_agents", "lease"}:
         parser.error("invalid dispatcher configuration")
     if "lease" in options:
         from .run_lease import Lease
@@ -538,6 +576,9 @@ def main():
         except (TypeError, ValueError):
             parser.error("invalid lease configuration")
     dispatcher = Dispatcher(Operator(**cfg), args.topic, stale_after_s=args.stale_after_s, **options)
+    if args.diagnostics:
+        print(json.dumps(dispatcher.diagnostics()))
+        return
     if args.require_check or args.check_result:
         task, script = args.require_check or args.check_result
         result = forum_evidence.check_result(dispatcher, task, Path(script), register=bool(args.require_check))

@@ -69,9 +69,7 @@ _UI_TEXT_RE = re.compile(
     r"|Работайте\s+с\s+ChatGPT"
     r"|Над\s+чем\s+поработаем\?"
     r"|GPT-\d+(?:\.\d+)?(?:\s+[A-Za-zА-Яа-яЁё0-9_-]+)*"
-    r"|(?:Л[её]гкое|Среднее|Высокое|Быстрое|Думает|Light|Fast|Medium|High|Pro)"
-    r"|Думает.*"
-    r"|Thinking.*"
+    r"|(?:Л[её]гкое|Среднее|Высокое|Быстрое|Light|Fast|Medium|High|Pro)"
     r"|ChatGPT\s+(?:сказал|said):?"
     r"|Вы\s+(?:сказали|said):?"
     r"|Последний\s+ответ"
@@ -246,8 +244,17 @@ class ChatGptDriverError(UIAdapterError):
     code = "CHATGPT_DRIVER_ERROR"
 
 
+# One duration part of a status label: "12s", "1 minute", "1 мин", "2h". Parts can be chained ("1m 5s").
+_STATUS_DURATION = (
+    r"\d+\s*(?:h|hr|hrs|hours?|ч|час(?:а|ов)?"
+    r"|m|min|mins|minutes?|м|мин(?:ут[уы]?)?"
+    r"|s|sec|secs|seconds?|с|сек(?:унд[аыу]?)?)"
+)
 _GENERATING_RE = re.compile(
-    r"^(?:Думает|Думаю|Размышля|Генерир|Печатает|Ищет|Ищу|Thinking|Generating|Searching).*",
+    r"(?:\d{2}:\d{2}\s+)?"
+    r"(?:Думает|Думаю|Размышля(?:ет|ю)|Генерир(?:ует(?:ся)?|ую)(?: ответ)?|Печатает|(?:Ищет|Ищу)(?: в интернете)?"
+    r"|Thinking|Generating(?: a response)?|Searching(?: the web)?)"
+    r"(?:\s+(?:for\s+)?" + _STATUS_DURATION + r"(?:\s+" + _STATUS_DURATION + r")*)?\s*(?:\.{3}|…)?",
     re.IGNORECASE,
 )
 _CHAT_STATUS_RE = re.compile(
@@ -264,6 +271,13 @@ _PREAMBLE_RE = re.compile(
     r"^(?:Проверю\b|Сначала проверю\b|I(?:['’]ll| will) (?:check|review)\b)",
     re.IGNORECASE,
 )
+
+
+def _redacted_reply(data: dict[str, Any]) -> dict[str, Any]:
+    safe = redact_secrets(data)
+    if not isinstance(safe, dict):
+        raise ChatGptDriverError("Invalid redacted reply")
+    return safe
 
 
 def _answer_ready_count(texts: list[str]) -> int:
@@ -356,8 +370,8 @@ _UI_MODEL_EFFORT_BADGE_RE = re.compile(
 )
 
 
-def extract_reply_texts(texts: list[str], prompt: str) -> str:
-    """Return the reply candidate from page texts, dropping chrome and turn labels.
+def _reply_fragments(texts: list[str], prompt: str) -> list[str]:
+    """Select the current reply before testing for transient status nodes.
 
     The accessibility tree keeps older turns plus speaker labels ('Вы сказали:' /
     'ChatGPT сказал:'), so the answer is everything after the last assistant label;
@@ -404,9 +418,21 @@ def extract_reply_texts(texts: list[str], prompt: str) -> str:
         fragment = text.strip("\r\n").rstrip()
         if fragment.startswith(" ") and not fragment.startswith(("  ", " \t")):
             fragment = fragment[1:]
+        # UIA may split the clock, status and elapsed time into separate nodes.
+        if cleaned and (re.fullmatch(r"\d{2}:\d{2}", cleaned[-1]) or _GENERATING_RE.fullmatch(cleaned[-1])):
+            combined = f"{cleaned[-1]} {fragment}"
+            if _GENERATING_RE.fullmatch(combined):
+                cleaned[-1] = combined
+                continue
         if not cleaned or fragment != cleaned[-1]:
             cleaned.append(fragment)
-    return _join_fragments(cleaned)
+    return cleaned
+
+
+def extract_reply_texts(texts: list[str], prompt: str) -> str:
+    """Return reply text without desktop chrome or generation status nodes."""
+    return _join_fragments([t for t in _reply_fragments(texts, prompt)
+                            if not _GENERATING_RE.fullmatch(t.strip())])
 
 
 class ChatGptDesktopDriver(Protocol):
@@ -715,6 +741,8 @@ class Win32ChatGptDriver:
     @staticmethod
     def _find_button(state: dict[str, Any], prefixes: tuple[str, ...]) -> dict[str, Any] | None:
         for button in state.get("buttons") or []:
+            if not isinstance(button, dict):
+                continue
             name = str(button.get("n") or "").strip().casefold()
             if any(name.startswith(prefix) for prefix in prefixes):
                 return button
@@ -752,8 +780,8 @@ class Win32ChatGptDriver:
         except UIAdapterError:
             return False
         needle = file_name.casefold()
-        texts = [str(t.get("t") or "").casefold() for t in state.get("texts") or []]
-        buttons = [str(b.get("n") or "").casefold() for b in state.get("buttons") or []]
+        texts = [str(t.get("t") or "").casefold() for t in state.get("texts") or [] if isinstance(t, dict)]
+        buttons = [str(b.get("n") or "").casefold() for b in state.get("buttons") or [] if isinstance(b, dict)]
         composer = str((state.get("composer") or {}).get("value") or "").casefold()
         return any(needle in t for t in texts + buttons) or needle in composer
 
@@ -875,7 +903,7 @@ class ChatGptDesktopUIAdapter:
                 result["new_chat"] = "ignored"
             if attached:
                 result["attachments"] = attached
-            return redact_secrets(result)
+            return _redacted_reply(result)
         finally:
             self._busy.release()
 
@@ -888,7 +916,7 @@ class ChatGptDesktopUIAdapter:
             self._require_accessibility(state)
             texts = self._texts(state)
             composer = state.get("composer") or {}
-            return redact_secrets(
+            return _redacted_reply(
                 {
                     "ok": True,
                     "app": "chatgpt",
@@ -1046,22 +1074,35 @@ class ChatGptDesktopUIAdapter:
             if ready_count != last_ready_count:
                 last_ready_count = ready_count
                 last_change = now
+            # History can contain status labels and ordinary sentences beginning
+            # with "Thinking". Only a whole, current status or a live stop button blocks.
+            fragments = _reply_fragments(raw_texts, prompt)
+            fresh_ready = ready_count > ready_before or (saw_ready_drop and ready_count == ready_before)
+            if fresh_ready:
+                # A finished turn can retain a leading timer. A trailing timer or
+                # a live stop button still blocks completion.
+                start = 0
+                while start < len(fragments) and _GENERATING_RE.fullmatch(fragments[start].strip()):
+                    start += 1
+                fragments = fragments[start:]
             if any(
-                _GENERATING_RE.match(t.strip()) or _STOP_GENERATING_RE.fullmatch(t.strip())
-                for t in raw_texts
+                _GENERATING_RE.fullmatch(t.strip()) or _STOP_GENERATING_RE.fullmatch(t.strip())
+                for t in fragments
             ) or any(
                 isinstance(button, dict) and _STOP_GENERATING_RE.fullmatch(str(button.get("n") or "").strip())
                 for button in state.get("buttons") or []
             ):
+                last_seen = ""
+                preamble_since = None
                 last_change = now
                 continue
-            candidate = extract_reply_texts(raw_texts, prompt)
-            if not candidate or candidate == previous or _CHAT_STATUS_RE.fullmatch(candidate.strip()):
+            candidate = _join_fragments(fragments)
+            if (not candidate or candidate == previous or _CHAT_STATUS_RE.fullmatch(candidate.strip())
+                    or _CHAT_STATUS_RE.fullmatch(fragments[-1].strip())):
                 last_seen = ""
                 last_change = now
                 preamble_since = None
                 continue
-            fresh_ready = ready_count > ready_before or (saw_ready_drop and ready_count == ready_before)
             if _PREAMBLE_RE.match(candidate.lstrip()):
                 if preamble_since is None:
                     preamble_since = now

@@ -243,6 +243,7 @@ class TurnWatchdogConfig:
 class TurnTelemetryTracker:
     def __init__(self, config: TurnWatchdogConfig, *, clock: Callable[[], float] = time.monotonic):
         self.config = config
+        self.run_ref = ""
         self.clock = clock
         self.started_at = self.last_progress_at = clock()
         self.first_token_at: float | None = None
@@ -337,19 +338,19 @@ class TurnTelemetryTracker:
         }
 
     def check_breach(self, now: float) -> StallReason | None:
-        if self.first_token_at is None and now - self.started_at > self.config.ttft_timeout_s:
-            return "STOP_STALL_TTFT"
-        if self.first_token_at is not None and now - self.last_progress_at > self.config.idle_timeout_s:
-            grace = self._grace or 0.0
-            # Identical keepalives hold the turn open, but only for a bounded time without real progress.
-            held = (grace > 0 and now - self.last_keepalive_at <= self.config.idle_timeout_s
-                    and now - self.last_progress_at <= self.config.idle_timeout_s + grace)
-            if not held:
-                return "STOP_STALL_IDLE"
+        from .liveness import observe
+        first = self.first_token_at is None
+        age = now - (self.started_at if first else self.last_progress_at)
+        limit = self.config.ttft_timeout_s if first else self.config.idle_timeout_s
+        grace = self._grace or 0.0
+        held = not first and grace > 0 and now - self.last_keepalive_at <= limit and age <= limit + grace
         tail = list(self.signatures)[-self.config.max_repeat_tool_calls:]
-        if len(tail) == self.config.max_repeat_tool_calls and len(set(tail)) == 1:
-            return "STOP_LOOP"
-        return None
+        repeated = len(tail) == self.config.max_repeat_tool_calls and len(set(tail)) == 1
+        obs = observe(age, limit, first=first, held=held, repeated=repeated)
+        if obs != getattr(self, "_last_observation", None):
+            obs.log("watchdog", self.run_ref)
+            self._last_observation = obs
+        return obs.breach
 
 
 @dataclass(frozen=True)
@@ -1316,6 +1317,7 @@ class AcpContractGuard:
                     monitor_thread = None
                     if req.watchdog is not None:
                         tracker = TurnTelemetryTracker(req.watchdog)
+                        tracker.run_ref = req.correlation_id
                         cancel_event = req.cancel_event or threading.Event()
                         monitor_thread = threading.Thread(target=monitor, daemon=True)
                         monitor_thread.start()

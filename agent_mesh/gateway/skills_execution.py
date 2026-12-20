@@ -39,7 +39,9 @@ class SkillsExecutionMixin:
         from agent_mesh.allowed_roots import resolve_extra_allowed_roots
 
         primary = Path(self.repo_root).resolve()
-        return (primary, *resolve_extra_allowed_roots(primary, explicit_env_only=explicit_env_only))
+        return (primary, *resolve_extra_allowed_roots(
+            primary, explicit_env_only=explicit_env_only, state_dir=self.state_dir,
+        ))
 
     def _validate_cwd(self, raw_cwd: str | None, *, explicit_env_only: bool = False) -> Path:
         target = Path(raw_cwd).resolve() if raw_cwd else self.repo_root
@@ -54,6 +56,8 @@ class SkillsExecutionMixin:
     def execute_argv_skill(
         self, payload: dict[str, Any], *, execution_claimed: bool = False,
     ) -> dict[str, Any]:
+        from agent_mesh.launch_policy import check_launch
+        check_launch()
         if not self.allow_custom_argv:
             raise QwenTransportError("custom argv is disabled by policy")
         argv = payload.get("argv")
@@ -69,6 +73,8 @@ class SkillsExecutionMixin:
         return res.to_a2a_dict(cwd=work_dir, elapsed_s=time.monotonic() - t0)
 
     def delegate_cli_skill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from agent_mesh.launch_policy import check_launch
+        check_launch()
         agent = str(payload.get("agent") or "qwen").lower()
         if agent not in AGENT_ARGV_TEMPLATES:
             raise QwenTransportError(f"Unsupported agent profile: {agent!r}")
@@ -205,6 +211,8 @@ class SkillsExecutionMixin:
                 prompt_path.unlink(missing_ok=True)
 
     def isolated_worktree_skill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from agent_mesh.launch_policy import check_launch
+        check_launch()
         agent = str(payload.get("agent") or "dsh").lower()
         prompt = str(payload.get("prompt") or "")
         verification = payload.get("verification")

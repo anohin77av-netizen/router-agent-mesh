@@ -162,8 +162,10 @@ def test_missing_acp_vs_unavailable(dispatcher):
     assert d.status()[0]["state"] == "running"
     d.op.transport.rpc.side_effect = TaskNotFoundError()
     d.expire_stale()
-    assert d.status()[0]["state"] == "abandoned"
-    assert not d.abort_run(run)
+    assert d.status()[0]["state"] == "uncertain"
+    assert d.diagnostics()["missing_gateway_record"] == 1
+    assert not d.claim()
+    assert d.abort_run(run) and not d.abort_run(run)
 
 
 def test_star_summary_gateway(tmp_path):

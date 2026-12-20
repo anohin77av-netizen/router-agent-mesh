@@ -178,6 +178,8 @@ class AcpClient:
 
     def start(self) -> None:
         """Spawns CLI inside GuardianControl and initializes IPC."""
+        from agent_mesh.launch_policy import check_launch
+        check_launch()
         if self.server is not None:
             return
 

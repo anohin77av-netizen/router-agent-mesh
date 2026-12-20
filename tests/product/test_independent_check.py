@@ -74,9 +74,9 @@ def test_result_changes_during_check(tmp_path, monkeypatch):
     def change(*a, **kw):
         with d.op.db() as db:
             db.execute("UPDATE forum_tasks SET state='reject' WHERE task='sample'")
-        return type("Response", (), {"returncode": 0})
+        return 0
 
-    monkeypatch.setattr("agent_mesh.forum_evidence.subprocess.run", change)
+    monkeypatch.setattr("agent_mesh.forum_evidence.run_guardian", change)
     with pytest.raises(ValueError):
         check_result(d, "sample", script)
     with d.op.db() as db:

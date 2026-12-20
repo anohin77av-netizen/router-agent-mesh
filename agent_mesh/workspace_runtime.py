@@ -87,12 +87,16 @@ def require_initialized(paths: RuntimePaths) -> None:
 
 def execute_registered(paths: RuntimePaths, *, argv: list[str], cwd: Path,
                        task_id: str, owner: str, deadline_s: float,
-                       provider: str = "direct"):
+                       provider: str = "direct", isolated: bool = False):
     from .execution import ExecutionManager
     from .task_service import TaskService
     from .runtime_config import is_leaf_context
     if is_leaf_context():
         raise PermissionError("leaf/observer context cannot dispatch another registered task")
+    from .launch_policy import check_launch, isolate
+    check_launch(isolated=isolated, paths=(paths.workspace, paths.state_dir))
+    if isolated:
+        isolate(argv, provider)  # Reject unsupported routes before registration or supervisor startup.
     require_initialized(paths)
     from .allowed_roots import resolve_extra_allowed_roots
     allowed_roots = (paths.workspace, *resolve_extra_allowed_roots(paths.workspace, explicit_env_only=True))
@@ -117,7 +121,7 @@ def execute_registered(paths: RuntimePaths, *, argv: list[str], cwd: Path,
         if supervisor is not None:
             supervisor.start()
         result = manager.execute(argv=argv, cwd=cwd, deadline_s=attempt["effective_budget_s"],
-                                 attempt=attempt,
+                                 attempt=attempt, **({"isolated": True} if isolated else {}),
                                  extra_env={"MESH_WORKSPACE": str(paths.workspace),
                                             "MESH_STATE_DIR": str(paths.state_dir),
                                             "MESH_ROLE": "worker", "MESH_LEAF": "1",

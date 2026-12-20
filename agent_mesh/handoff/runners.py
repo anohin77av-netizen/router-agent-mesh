@@ -55,7 +55,7 @@ class HandoffRunnerMixin:
     def _allowed_workspace_roots(self) -> tuple[Path, ...]:
         from ..allowed_roots import resolve_extra_allowed_roots
 
-        return (self.workspace, *resolve_extra_allowed_roots(self.workspace))
+        return (self.workspace, *resolve_extra_allowed_roots(self.workspace, state_dir=self.state_dir))
 
     def _allowed_write_roots(self) -> tuple[Path, ...]:
         from ..allowed_roots import resolve_extra_allowed_roots

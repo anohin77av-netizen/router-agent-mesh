@@ -1072,6 +1072,9 @@ def serve_a2a_gateway(
     shared_token_provider: Any = None,
     shared_mcp_health_probe: Callable[[], dict[str, Any]] | None = None,
 ) -> None:
+    from agent_mesh.launch_policy import check_launch, pin_roots
+    pin_roots()
+    check_launch()
     server = create_a2a_http_server(
         supervisor,
         host=host,

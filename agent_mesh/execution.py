@@ -102,7 +102,9 @@ class ExecutionManager:
                 on_started: Callable[..., None] | None = None,
                 extra_env: Mapping[str, str] | None = None, drop_env: Sequence[str] | None = None,
                 attempt: dict[str, Any] | None = None, stdin_bytes: bytes | None = None,
-                sandbox_policy: WindowsSandboxPolicy | None = None) -> QwenTransportResult:
+                sandbox_policy: WindowsSandboxPolicy | None = None, isolated: bool = False) -> QwenTransportResult:
+        from .launch_policy import check_launch, isolate
+        check_launch(isolated=isolated)
         if os.name == "posix":
             from . import posix_containment
 
@@ -140,6 +142,9 @@ class ExecutionManager:
         if os.name == "nt" and len(str(cwd)) >= 248:
             # CreateProcess cannot use a cwd this long (WinError 267); fail up front with the reason.
             raise ValueError(f"execution cwd is {len(str(cwd))} chars; Windows CreateProcess limit is 247")
+        if isolated:
+            argv = isolate(argv, self.provider)
+            extra_env = {}
         attempt = attempt or self.prepare("standalone-" + secrets.token_hex(8))
         root = self._validate_attempt(attempt)
         if any((root / name).exists() for name in ("spawn_argv.json", "guardian.claim", "result.json")):
@@ -158,6 +163,8 @@ class ExecutionManager:
                "execution_budget_s": float(deadline_s), "drop_env": list(drop_env or []),
                "env": dict(extra_env or {}), "guardian_script": str(Path(__file__).with_name("guardian.py")),
                **({"stdin_file": stdin_file} if stdin_file is not None else {})}
+        if isolated:
+            cfg["clean_env"] = True
         if spec is not None:
             from dataclasses import asdict
             cfg["job_limits"] = asdict(spec.job_limits)

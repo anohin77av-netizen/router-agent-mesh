@@ -3,13 +3,17 @@
 import hashlib
 import json
 import sqlite3
-import subprocess
+import os
+import secrets
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from .guardian import atomic_json, run_guardian
 from .runtime_config import is_leaf_context
+
+_CHECK_TIMEOUT_S = 60.0
 
 
 def blocked(db: sqlite3.Connection, project: str, topic: str, task: str, seq: int, sha: str) -> bool:
@@ -63,20 +67,22 @@ def check_result(dispatcher: Any, task: str, path: Path, *, register: bool = Fal
             return {"task": task, "seq": data["seq"], "passed": True}
     # Trusted operator code only. -I is import isolation, not a security sandbox.
     with tempfile.TemporaryDirectory() as tmp:
-        script = Path(tmp) / "check.py"
+        root = Path(tmp).resolve()
+        work = root / "work"
+        work.mkdir()
+        script = work / "check.py"
         script.write_bytes(source)
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-S", str(script.resolve())],
-                cwd=tmp,
-                input=json.dumps(data).encode(),
-                timeout=60,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            code = proc.returncode
-        except subprocess.TimeoutExpired:
-            code = -1
+        payload = root / "input.json"
+        payload.write_bytes(json.dumps(data).encode())
+        env = {k: str(work) for k in ("TEMP", "TMP", "TMPDIR")}
+        if os.name == "nt":
+            env.update({k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ})
+        atomic_json(root / "spawn_argv.json", {
+            "argv": [sys.executable, "-I", "-S", str(script)], "cwd": str(work),
+            "stdin_file": str(payload), "execution_budget_s": _CHECK_TIMEOUT_S,
+            "nonce": secrets.token_hex(16), "clean_env": True, "env": env,
+        })
+        code = run_guardian(root)
     with dispatcher.op.db() as db:
         db.execute("BEGIN IMMEDIATE")
         if snapshot(db, key) != data:

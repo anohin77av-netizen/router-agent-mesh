@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 
+from .platform_paths import user_state_base
+
 DEFAULT_ALLOWED_ROOTS_FILE = (
     Path(os.getenv("LOCALAPPDATA") or (Path.home() / ".config"))
     / "router_v6"
@@ -62,22 +64,64 @@ def is_forbidden_system_root(path: Path) -> bool:
     return False
 
 
+_HOME_CREDENTIAL_DIRS = (
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".config/gcloud", ".config/gh",
+    ".npm", ".codex", ".claude", ".gemini", ".qwen",
+)
+
+
+def _root_boundaries(roots_file: Path | None, state_dir: Path | None) -> tuple[set[Path], set[Path]]:
+    """Compute once per file. Keep both credential locations and their symlink targets."""
+    home = Path.home().resolve()
+    anchors = {home}
+    if roots_file is not None:
+        anchors.update((roots_file.parent.resolve(), roots_file.resolve().parent))
+    protected = {home / rel for rel in _HOME_CREDENTIAL_DIRS}
+    protected.add(user_state_base() / "router_agent_mesh")
+    if state_dir is not None:
+        protected.add(Path(state_dir).expanduser())
+    for name in ("APPDATA", "MESH_STATE_DIR", "ROUTER_V6_STATE_DIR"):
+        if value := os.getenv(name):
+            protected.add(Path(value).expanduser())
+    if config := os.getenv("XDG_CONFIG_HOME"):
+        protected.update(Path(config).expanduser() / name for name in ("gh", "gcloud"))
+    trees = {path.resolve() for path in protected}
+    return anchors | protected | trees, trees
+
+
+def _overlaps(path: Path, anchors: set[Path], trees: set[Path]) -> bool:
+    # Path uses the host's case semantics and handles separate Windows drives.
+    return any(base.is_relative_to(path) for base in anchors) or any(
+        path.is_relative_to(base) for base in trees
+    )
+
+
+def is_sensitive_root(path: Path, roots_file: Path | None = None, *, state_dir: Path | None = None) -> bool:
+    """Check a file-supplied root, keeping ordinary projects below HOME eligible."""
+    try:
+        return _overlaps(path.expanduser().resolve(), *_root_boundaries(roots_file, state_dir))
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
 def get_allowed_roots_file() -> Path:
     override = os.getenv("ROUTER_ALLOWED_ROOTS_FILE", "").strip()
     return Path(override) if override else DEFAULT_ALLOWED_ROOTS_FILE
 
 
-def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
+def load_allowed_roots_file(path: Path | None = None, *, state_dir: Path | None = None) -> tuple[Path, ...]:
     """Load persisted allowed directories; skipped during pytest unless env-overridden."""
     explicit_env = os.getenv("ROUTER_ALLOWED_ROOTS_FILE", "").strip()
     if path is None and not explicit_env and os.getenv("PYTEST_CURRENT_TEST"):
         return ()
     target = path if path is not None else get_allowed_roots_file()
+    from .launch_policy import roots_bytes
+    raw = roots_bytes(target)
+    if raw is None:
+        return ()
     try:
-        if not target.is_file():
-            return ()
-        raw_text = target.read_text(encoding="utf-8-sig").strip()
-    except (OSError, UnicodeError):
+        raw_text = raw.decode("utf-8-sig").strip()
+    except ValueError:
         return ()
     if not raw_text:
         return ()
@@ -95,20 +139,26 @@ def load_allowed_roots_file(path: Path | None = None) -> tuple[Path, ...]:
             ln.strip() for ln in raw_text.splitlines()
             if ln.strip() and not ln.strip().startswith("#")
         ]
+    try:
+        boundaries = _root_boundaries(target, state_dir)
+    except (OSError, RuntimeError, ValueError):
+        return ()
     roots: list[Path] = []
     for item in entries:
         try:
             resolved = Path(item).expanduser().resolve()
         except (OSError, RuntimeError, ValueError):
             continue
-        if is_forbidden_system_root(resolved):
+        if is_forbidden_system_root(resolved) or _overlaps(resolved, *boundaries):
             continue
         if resolved.is_dir() and resolved not in roots:
             roots.append(resolved)
     return tuple(roots)
 
 
-def resolve_extra_allowed_roots(primary_root: Path, *, explicit_env_only: bool = False) -> tuple[Path, ...]:
+def resolve_extra_allowed_roots(
+    primary_root: Path, *, explicit_env_only: bool = False, state_dir: Path | None = None,
+) -> tuple[Path, ...]:
     """Return additional allowed workspace roots excluding ``primary_root``."""
     primary = primary_root.resolve()
     extras: list[Path] = []
@@ -128,7 +178,7 @@ def resolve_extra_allowed_roots(primary_root: Path, *, explicit_env_only: bool =
             extras.append(extra)
     if explicit_env_only:
         return tuple(extras)
-    for extra in load_allowed_roots_file():
+    for extra in load_allowed_roots_file(state_dir=state_dir):
         if extra != primary and extra not in extras:
             extras.append(extra)
     if (
