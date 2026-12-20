@@ -1112,9 +1112,13 @@ class RouterBusMcpServer:
                     "read_only": bool(item.get("read_only", True)),
                     "mode": mode_val,
                 }
-                for key in ("worktree_path", "operation", "session_id", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles", "allow_fs_read"):
+                for key in ("operation", "session_id"):
                     if item.get(key) is not None:
                         data_part[key] = item[key]
+                for key in ("worktree_path", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles"):
+                    val = item.get(key) if item.get(key) is not None else arguments.get(key)
+                    if val is not None:
+                        data_part[key] = val
                 if "release_after_turn" in item or "release_after_turn" in arguments:
                     data_part["release_after_turn"] = item.get("release_after_turn", arguments.get("release_after_turn"))
                 # A batch-wide restriction also applies to every child.

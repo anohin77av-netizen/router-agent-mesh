@@ -208,6 +208,16 @@ class AcpClient:
         ):
             child_env.pop(name, None)
         child_env.update(MESH_ROLE="worker", MESH_LEAF="1", ROUTER_V6_DELEGATION_DEPTH="1")
+        if self.profile.id == "grok_acp":
+            for gkey, gval in (
+                ("GROK_SUBAGENTS", "0"),
+                ("GROK_CLAUDE_MCPS_ENABLED", "false"),
+                ("GROK_CURSOR_MCPS_ENABLED", "false"),
+                ("GROK_MANAGED_MCPS_ENABLED", "false"),
+            ):
+                for existing_key in [k for k in child_env if k.upper() == gkey]:
+                    child_env.pop(existing_key, None)
+                child_env[gkey] = gval
         effective_argv = list(self.profile.argv)
         if self._clean_read_only:
             child_env["ROUTER_ACP_CLEAN_READONLY"] = "1"

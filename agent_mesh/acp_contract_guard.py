@@ -1223,6 +1223,18 @@ class AcpContractGuard:
                 session_meta: dict[str, Any] = {}
                 if norm_agent in {"agy", "agy_acp"} and req.mcp_servers and eager_server_names:
                     session_meta["antigravity"] = {"eagerMcpServers": eager_server_names}
+                if norm_agent in {"grok", "grok_acp"}:
+                    if eager_server_names:
+                        session_meta["rules"] = (
+                            f"Use ONLY these MCP servers: {', '.join(eager_server_names)}. "
+                            "Do not call any other MCP server (such as kompas-v6 or router-bus) "
+                            "even if present from project configuration."
+                        )
+                    elif req.read_only:
+                        session_meta["rules"] = (
+                            "Do not call any MCP servers (search_tool/use_tool) in this session; "
+                            "use only local read-only file and search tools."
+                        )
                 if req.fork_message_id is not None and norm_op != "fork":
                     raise AcpPolicyViolationError(
                         "fork_message_id is only valid with operation='fork'",

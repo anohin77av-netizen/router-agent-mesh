@@ -312,3 +312,181 @@ def test_bridge_allowlist_reflects_post_init_flag_mutations():
 
     bridge.read_tools = False
     assert bridge._worker_tool_allowlist is None
+
+
+def test_acp_dispatch_batch_inherits_defaults_without_broadcasting_session_id(monkeypatch):
+    from agent_mesh.router_bus_mcp import RouterBusMcpServer
+
+    monkeypatch.setenv("MESH_MCP_VIEW", "full")
+    captured = []
+
+    def fake_post(payload, **kwargs):
+        captured.append(payload["params"]["message"]["parts"][0]["data"])
+        return {"jsonrpc": "2.0", "result": {"id": "fixture", "status": {"state": "submitted"}}}
+
+    server = RouterBusMcpServer(board=Mock(), bearer_token="", modular_mcp_tools=True)
+    monkeypatch.setattr(server, "_post_gateway", fake_post)
+    monkeypatch.setattr(server, "_check_recursion_guard", lambda **kw: 1)
+
+    server.handle_rpc({
+        "method": "tools/call",
+        "params": {
+            "name": "acp_dispatch",
+            "arguments": {
+                "wait": False,
+                "mode": "async",
+                "worktree_path": r"C:\shared\wt",
+                "reasoning_effort": "medium",
+                "deadline_s": 300,
+                "board_mcp": True,
+                "fallback_profiles": ["claude_acp"],
+                "session_id": "should-not-broadcast",
+                "tasks": [
+                    {"profile_id": "grok_acp", "prompt": "inherit all"},
+                    {
+                        "profile_id": "grok_acp",
+                        "prompt": "override wt",
+                        "worktree_path": r"C:\override\wt",
+                        "reasoning_effort": "low",
+                        "session_id": "item-session",
+                    },
+                ],
+            },
+        },
+    })
+
+    assert len(captured) == 2
+    first, second = captured
+    assert first["worktree_path"] == r"C:\shared\wt"
+    assert first["reasoning_effort"] == "medium"
+    assert first["deadline_s"] == 300
+    assert first["board_mcp"] is True
+    assert first["fallback_profiles"] == ["claude_acp"]
+    assert "session_id" not in first
+
+    assert second["worktree_path"] == r"C:\override\wt"
+    assert second["reasoning_effort"] == "low"
+    assert second["deadline_s"] == 300
+    assert second["board_mcp"] is True
+    assert second["session_id"] == "item-session"
+
+
+def test_grok_acp_client_injects_leaf_and_mcp_isolation_env(tmp_path: Path, monkeypatch):
+    from agent_mesh import acp_client as acp_client_mod
+    from agent_mesh.agent_profiles import AgentProfile
+
+    captured_env = {}
+
+    class _FakeServer:
+        def __init__(self, *, env, **kwargs):
+            captured_env.update(env)
+            self.ipc_port = 12345
+            self.ipc_token = "tok"
+
+        def start(self):
+            pass
+
+    class _FakeGuardianClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def claim_controller(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(acp_client_mod, "GuardianControlServer", _FakeServer)
+    monkeypatch.setattr(acp_client_mod, "GuardianControlClient", _FakeGuardianClient)
+    monkeypatch.setenv("GROK_SUBAGENTS", "1")
+    monkeypatch.setenv("grok_claude_mcps_enabled", "true")
+    monkeypatch.setenv("GROK_CURSOR_MCPS_ENABLED", "true")
+    monkeypatch.setenv("GROK_MANAGED_MCPS_ENABLED", "true")
+
+    profile = AgentProfile(
+        id="grok_acp",
+        transport="acp_stdio",
+        executable="grok",
+        argv=["grok", "agent", "--no-leader", "stdio"],
+    )
+    client = acp_client_mod.AcpClient(
+        profile=profile,
+        run_dir=tmp_path / "run",
+        workspace=tmp_path,
+    )
+    client.start()
+
+    assert captured_env["GROK_SUBAGENTS"] == "0"
+    assert captured_env["GROK_CLAUDE_MCPS_ENABLED"] == "false"
+    assert captured_env["GROK_CURSOR_MCPS_ENABLED"] == "false"
+    assert captured_env["GROK_MANAGED_MCPS_ENABLED"] == "false"
+    assert "grok_claude_mcps_enabled" not in captured_env
+
+
+@pytest.mark.parametrize("with_mcp", [True, False])
+def test_acp_contract_guard_sets_grok_session_meta_rules(tmp_path: Path, with_mcp: bool):
+    ws = tmp_path / "wt"
+    ws.mkdir()
+    pool_key = SessionPoolKey(
+        owner_key="owner",
+        role="worker",
+        profile_id="grok_acp",
+        profile_revision="1",
+        canonical_workspace=str(ws.resolve()),
+        model_config_digest="m",
+        policy_digest="pol",
+    )
+    pool = SimpleNamespace(
+        _lock=threading.Lock(),
+        _owned_clients={},
+        fail_closed_on_quarantined_key=True,
+        client_factory=Mock(),
+        state_dir=tmp_path / "state",
+    )
+    guard = AcpContractGuard(
+        pool=pool,
+        state_dir=tmp_path / "state",
+        secret_scanner=lambda _blob: False,
+    )
+    guard.validate_delivery_request = Mock(return_value=("grok_acp", "start"))
+
+    captured_meta = {}
+
+    class _FakeClient:
+        _initialized = True
+        session_id = None
+        active_mode = None
+        tools = None
+
+        def new_session(self, cwd=None, timeout_s=15.0, **kwargs):
+            captured_meta.update(kwargs.get("session_meta") or {})
+            raise RuntimeError("STOP_AFTER_NEW_SESSION")
+
+    class _FakeCtx:
+        def __enter__(self):
+            return _FakeClient()
+
+        def __exit__(self, *args):
+            return False
+
+    guard.pool.acquire = Mock(return_value=_FakeCtx())
+    servers = ({"name": "router-bus-read", "command": "python", "args": []},) if with_mcp else ()
+    tools = tuple(_ACP_READ_MCP_TOOLS) if with_mcp else ()
+    req = AcpTurnRequest(
+        agent="grok_acp",
+        operation="start",
+        prompt="hi",
+        workspace=ws,
+        pool_key=pool_key,
+        idempotency_key=f"idem-grok-{with_mcp}",
+        correlation_id=f"corr-grok-{with_mcp}",
+        read_only=True,
+        mcp_servers=servers,
+        allowed_mcp_tools=tools,
+    )
+    with pytest.raises(RuntimeError, match="STOP_AFTER_NEW_SESSION"):
+        guard.execute_turn(req)
+
+    rules = captured_meta.get("rules", "")
+    if with_mcp:
+        assert "router-bus-read" in rules
+        assert "ONLY these MCP servers" in rules
+    else:
+        assert "Do not call any MCP servers" in rules
