@@ -41,6 +41,7 @@ from agent_mesh.gateway.constants import (
     _ACP_SAFE_TASK_DIR_RE,
     _ACP_WORKER_OWNER_RE,
     _ACP_BOARD_MCP_TOOLS,
+    _ACP_READ_MCP_TOOLS,
     _WAIT_ANY_MAX_IDS,
     _WAIT_ANY_TERMINAL_STATES,
     AGENT_ARGV_TEMPLATES,
@@ -155,15 +156,21 @@ class AcpDispatchMixin:
         raw_board_mcp = payload.get("board_mcp")
         if raw_board_mcp is not None and not isinstance(raw_board_mcp, bool):
             raise ValueError("board_mcp must be a boolean")
+        raw_read_tools_mcp = payload.get("read_tools_mcp")
+        if raw_read_tools_mcp is not None and not isinstance(raw_read_tools_mcp, bool):
+            raise ValueError("read_tools_mcp must be a boolean")
         worker_owner_id = _clean_opt_str(payload.get("worker_owner_id"), "worker_owner_id", max_len=64)
         if worker_owner_id is not None:
             if not _ACP_WORKER_OWNER_RE.fullmatch(worker_owner_id):
                 raise ValueError("worker_owner_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
             if self._collides_with_non_worker_owner(worker_owner_id):
                 raise ValueError("worker_owner_id cannot collide with non-worker principal owner_id")
-        if raw_board_mcp is False and worker_owner_id is not None:
+        if raw_board_mcp is False and raw_read_tools_mcp is not True and worker_owner_id is not None:
             raise ValueError("board_mcp=False cannot be combined with worker_owner_id")
-        board_mcp = bool(raw_board_mcp) if raw_board_mcp is not None else (worker_owner_id is not None)
+        board_mcp = bool(raw_board_mcp) if raw_board_mcp is not None else (
+            worker_owner_id is not None and raw_read_tools_mcp is not True
+        )
+        read_tools_mcp = bool(raw_read_tools_mcp) if raw_read_tools_mcp is not None else False
         normalized = dict(payload)
         normalized.update(
             skill=_ACP_SESSION_SKILL,
@@ -175,6 +182,7 @@ class AcpDispatchMixin:
             deadline_s=deadline_s,
             fallback_profiles=fallbacks,
             board_mcp=board_mcp,
+            read_tools_mcp=read_tools_mcp,
         )
         for key, val in (
             ("operation", operation),
@@ -198,9 +206,16 @@ class AcpDispatchMixin:
     def _collides_with_non_worker_owner(self, candidate: str) -> bool:
         return candidate in self.token_registry.non_worker_owner_ids()
 
-    def _ensure_acp_worker_mcp_server(self, *, worker_owner_id: str) -> dict[str, Any]:
+    def _ensure_acp_worker_mcp_server(
+        self,
+        *,
+        worker_owner_id: str,
+        workspace: str | None = None,
+        board_mcp: bool = True,
+        read_tools_mcp: bool = False,
+    ) -> dict[str, Any]:
         if not self.gateway_url:
-            raise ValueError("gateway_url is not configured for board_mcp")
+            raise ValueError("gateway_url is not configured for worker MCP")
         with self._acp_worker_tokens_lock:
             cached = self._acp_worker_tokens.get(worker_owner_id)
             if cached is not None:
@@ -219,25 +234,30 @@ class AcpDispatchMixin:
                 )
                 write_private_file(token_path, tok)
                 self._acp_worker_tokens[worker_owner_id] = (tok, token_path)
+        server_name = "router-bus-board" if board_mcp else "router-bus-read"
+        args = [
+            "-B",
+            "-m",
+            "agent_mesh.router_bus_mcp_bridge",
+            "--workspace",
+            str(workspace or self.repo_root),
+            "--state-dir",
+            str(Path(self.state_dir).resolve()),
+            "--gateway-url",
+            self.gateway_url,
+            "--role",
+            "worker",
+            "--token-file",
+            str(token_path),
+        ]
+        if board_mcp:
+            args.append("--board-only")
+        if read_tools_mcp:
+            args.extend(["--read-tools", "--mcp-view", "full"])
         return {
-            "name": "router-bus-board",
+            "name": server_name,
             "command": sys.executable,
-            "args": [
-                "-B",
-                "-m",
-                "agent_mesh.router_bus_mcp_bridge",
-                "--workspace",
-                str(self.repo_root),
-                "--state-dir",
-                str(Path(self.state_dir).resolve()),
-                "--gateway-url",
-                self.gateway_url,
-                "--role",
-                "worker",
-                "--token-file",
-                str(token_path),
-                "--board-only",
-            ],
+            "args": args,
             "env": [
                 {"name": "PYTHONPATH", "value": str(Path(__file__).resolve().parents[2])},
                 {"name": "MESH_ROLE", "value": "worker"},
@@ -381,7 +401,9 @@ class AcpDispatchMixin:
             "mk4_leaf": True,
         }
         worker_owner_id: str | None = None
-        if norm.get("board_mcp"):
+        want_board = bool(norm.get("board_mcp"))
+        want_read = bool(norm.get("read_tools_mcp"))
+        if want_board or want_read:
             raw_owner = norm.get("worker_owner_id") or (
                 f"acp-{norm['profile_id']}-{norm.get('session_affinity_key') or task_id}"
             )
@@ -390,16 +412,28 @@ class AcpDispatchMixin:
                 worker_owner_id = f"acp-worker-{secrets.token_hex(6)}"
             if self._collides_with_non_worker_owner(worker_owner_id):
                 raise ValueError("worker_owner_id cannot collide with non-worker principal owner_id")
-            request["board_mcp"] = True
+            if want_board:
+                request["board_mcp"] = True
+            if want_read:
+                request["read_tools_mcp"] = True
             request["worker_owner_id"] = worker_owner_id
-            request["allowed_mcp_tools"] = _ACP_BOARD_MCP_TOOLS
+            allowed_tools = (
+                (tuple(_ACP_BOARD_MCP_TOOLS) if want_board else ())
+                + (tuple(_ACP_READ_MCP_TOOLS) if want_read else ())
+            )
+            request["allowed_mcp_tools"] = allowed_tools
             if norm["profile_id"] == "qwen_acp" and request.get("requested_mode") is None:
                 # Qwen plan mode blocks non-readOnly MCP tools before permission callback;
                 # "default" delegates every non-readOnly call to AcpClientTools (fail-closed).
                 request["requested_mode"] = "default"
             if self.gateway_url:
                 request["mcp_servers"] = [
-                    self._ensure_acp_worker_mcp_server(worker_owner_id=worker_owner_id)
+                    self._ensure_acp_worker_mcp_server(
+                        worker_owner_id=worker_owner_id,
+                        workspace=request["cwd"],
+                        board_mcp=want_board,
+                        read_tools_mcp=want_read,
+                    )
                 ]
         dispatch = self._resolve_acp_dispatcher()
         t0 = time.monotonic()

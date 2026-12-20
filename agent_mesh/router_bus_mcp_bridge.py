@@ -31,7 +31,13 @@ from .bus_config import ScopedTokenRegistry
 from .mcp_view import VALID_VIEWS, _PROFILES, bridge_response
 from .events import redact_secrets
 from .gemini_mcp_bridge import HttpPostFn, _KeepAliveHttpPoster
-from .router_bus_mcp import MCP_PROTOCOL_VERSION, RouterBusMcpServer, _BOARD_INBOX_TOOLS, _TOOL_SCOPES
+from .router_bus_mcp import (
+    MCP_PROTOCOL_VERSION,
+    RouterBusMcpServer,
+    _ACP_WORKER_READ_TOOLS,
+    _BOARD_INBOX_TOOLS,
+    _TOOL_SCOPES,
+)
 from .runtime_config import RuntimeConfig, add_runtime_arguments, config_from_namespace
 
 _DEFAULT_HTTP_POSTER = _KeepAliveHttpPoster()
@@ -53,6 +59,7 @@ class RouterBusMcpStdioBridge:
         call_timeout_s: float = 300.0,
         control_timeout_s: float = 5.0,
         board_only: bool = False,
+        read_tools: bool = False,
         mcp_view: str = "full",
         pins: tuple[str, ...] = (),
         hide_operator_only: bool = False,
@@ -67,6 +74,15 @@ class RouterBusMcpStdioBridge:
         self._list_generation = 0
         self._last_list: tuple[bytes, float, dict[str, Any]] | None = None
         self.board_only = bool(board_only)
+        self.read_tools = bool(read_tools)
+        if self.board_only and self.read_tools:
+            self._worker_tool_allowlist: frozenset[str] | None = _BOARD_INBOX_TOOLS | _ACP_WORKER_READ_TOOLS
+        elif self.board_only:
+            self._worker_tool_allowlist = _BOARD_INBOX_TOOLS
+        elif self.read_tools:
+            self._worker_tool_allowlist = _ACP_WORKER_READ_TOOLS
+        else:
+            self._worker_tool_allowlist = None
         if mcp_view not in VALID_VIEWS:
             raise ValueError("invalid MCP view")
         self.mcp_view = mcp_view
@@ -163,6 +179,8 @@ class RouterBusMcpStdioBridge:
         for tool in tools:
             name = tool["name"]
             if not isinstance(name, str):
+                continue
+            if self._worker_tool_allowlist is not None and name not in self._worker_tool_allowlist:
                 continue
             module = "board" if name in _BOARD_INBOX_TOOLS else "tasks"
             if modules is not None and (not isinstance(modules, (list, tuple)) or module not in modules):
@@ -294,10 +312,10 @@ class RouterBusMcpStdioBridge:
         if method == "notifications/initialized":
             return None
 
-        if self.board_only and method == "tools/call":
+        if self._worker_tool_allowlist is not None and method == "tools/call":
             raw_params = frame.get("params")
             tool_name = str(raw_params.get("name") or "") if isinstance(raw_params, dict) else ""
-            if tool_name not in _BOARD_INBOX_TOOLS:
+            if tool_name not in self._worker_tool_allowlist:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -306,7 +324,7 @@ class RouterBusMcpStdioBridge:
                             {
                                 "type": "text",
                                 "text": json.dumps(
-                                    {"error": "Tool not permitted in board-only worker bridge"},
+                                    {"error": "Tool not permitted in restricted worker bridge"},
                                     ensure_ascii=False,
                                 ),
                             }
@@ -321,14 +339,15 @@ class RouterBusMcpStdioBridge:
         if ok:
             if not isinstance(resp, dict):
                 return resp
+            eff_view = "full" if self.read_tools else self.mcp_view
             resp = bridge_response(
-                method, resp, self.mcp_view, self.pins, hide_operator_only=self.hide_operator_only,
+                method, resp, eff_view, self.pins, hide_operator_only=self.hide_operator_only,
             )
             result = resp.get("result")
-            if (self.board_only and method == "tools/list" and "error" not in resp
+            if (self._worker_tool_allowlist is not None and method == "tools/list" and "error" not in resp
                     and isinstance(result, dict) and isinstance(result.get("tools"), list)):
                 filtered = [t for t in result["tools"]
-                            if isinstance(t, dict) and t.get("name") in _BOARD_INBOX_TOOLS]
+                            if isinstance(t, dict) and t.get("name") in self._worker_tool_allowlist]
                 result = {**result, "tools": filtered}
                 if "count" in result:
                     result["count"] = len(filtered)
@@ -431,6 +450,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Restrict exposed/callable tools to shared board and inbox tools only.",
     )
     parser.add_argument(
+        "--read-tools",
+        action="store_true",
+        help="Allow read-only router code search tools (code_slicer, router_ast_search, universal_code_search).",
+    )
+    parser.add_argument(
         "--mcp-view",
         choices=sorted(VALID_VIEWS),
         default="full",
@@ -456,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
     bridge = RouterBusMcpStdioBridge(
         runtime_config=cfg,
         board_only=bool(args.board_only),
+        read_tools=bool(args.read_tools),
         mcp_view=args.mcp_view,
         pins=tuple(args.pin),
         hide_operator_only=bool(args.hide_operator_only),

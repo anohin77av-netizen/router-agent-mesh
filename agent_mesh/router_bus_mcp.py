@@ -44,6 +44,12 @@ _BOARD_INBOX_TOOLS = frozenset({
     "inbox_ack",
     "board_summary",
 })
+_ACP_WORKER_READ_TOOLS = frozenset({
+    "code_slicer",
+    "router_ast_search",
+    "universal_code_search",
+})
+_ACP_WORKER_ALLOWED_MCP_TOOLS = _BOARD_INBOX_TOOLS | _ACP_WORKER_READ_TOOLS
 _BOARD_INBOX_TOOL_SCOPES: tuple[tuple[str, str], ...] = (
     ("forum_read", "board:read"),
     ("forum_write", "board:write"),
@@ -91,6 +97,11 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                 "ttft_timeout_s": {"type": "number", "minimum": 15, "maximum": 600},
                 "watchdog": {"type": "object", "description": "Optional explicit TurnWatchdogConfig overrides"},
                 "board_mcp": {"type": "boolean", "default": False},
+                "read_tools_mcp": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Attach read-only router code search tools (code_slicer, router_ast_search, universal_code_search) to the ACP worker (auto-disabled when allow_fs_read=false).",
+                },
                 "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                 "feedback_envelope": {"type": "boolean", "default": False},
                 "tasks": {
@@ -113,6 +124,11 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                             "ttft_timeout_s": {"type": "number", "minimum": 15, "maximum": 600},
                             "watchdog": {"type": "object"},
                             "board_mcp": {"type": "boolean"},
+                            "read_tools_mcp": {
+                                "type": "boolean",
+                                "default": True,
+                                "description": "Attach read-only router code search tools (code_slicer, router_ast_search, universal_code_search) to the ACP worker (auto-disabled when allow_fs_read=false).",
+                            },
                             "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                         },
                         "required": ["profile_id", "prompt"],
@@ -1097,6 +1113,15 @@ class RouterBusMcpServer:
                 for key in ("worktree_path", "operation", "session_id", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles", "allow_fs_read"):
                     if item.get(key) is not None:
                         data_part[key] = item[key]
+                raw_read_tools = item.get("read_tools_mcp")
+                if raw_read_tools is None:
+                    raw_read_tools = arguments.get("read_tools_mcp")
+                if raw_read_tools is None:
+                    eff_allow_fs = item.get("allow_fs_read")
+                    if eff_allow_fs is None:
+                        eff_allow_fs = arguments.get("allow_fs_read", True)
+                    raw_read_tools = bool(eff_allow_fs)
+                data_part["read_tools_mcp"] = bool(raw_read_tools)
                 wd_raw = item.get("watchdog") if item.get("watchdog") is not None else arguments.get("watchdog")
                 wd_cfg: dict[str, Any] = dict(wd_raw) if isinstance(wd_raw, dict) else {}
                 eff_idle = item.get("idle_timeout_s") if item.get("idle_timeout_s") is not None else arguments.get("idle_timeout_s")

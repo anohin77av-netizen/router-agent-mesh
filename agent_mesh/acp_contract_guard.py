@@ -1087,12 +1087,12 @@ class AcpContractGuard:
                     code="MK7_SECRET_BLOCKED",
                 )
         if req.allowed_mcp_tools:
-            from .router_bus_mcp import _BOARD_INBOX_TOOLS
+            from .router_bus_mcp import _ACP_WORKER_ALLOWED_MCP_TOOLS
 
             for tool_name in req.allowed_mcp_tools:
-                if not isinstance(tool_name, str) or tool_name not in _BOARD_INBOX_TOOLS:
+                if not isinstance(tool_name, str) or tool_name not in _ACP_WORKER_ALLOWED_MCP_TOOLS:
                     raise AcpPolicyViolationError(
-                        f"MCP_TOOL_NOT_ALLOWED: tool {tool_name!r} is outside allowed board/inbox MCP set",
+                        f"MCP_TOOL_NOT_ALLOWED: tool {tool_name!r} is outside allowed worker MCP set",
                         code="MCP_TOOL_NOT_ALLOWED",
                     )
 

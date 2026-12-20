@@ -57,6 +57,11 @@ _ACP_BOARD_MCP_TOOLS: tuple[str, ...] = (
     "inbox_lease",
     "inbox_ack",
 )
+_ACP_READ_MCP_TOOLS: tuple[str, ...] = (
+    "code_slicer",
+    "router_ast_search",
+    "universal_code_search",
+)
 _WAIT_ANY_MAX_IDS = 64
 _WAIT_ANY_TERMINAL_STATES = frozenset({
     "completed", "failed", "canceled", "cancel_unconfirmed", "error", "expired",

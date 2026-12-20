@@ -99,6 +99,7 @@ from agent_mesh.gateway.constants import (
     _ACP_SAFE_TASK_DIR_RE,
     _ACP_WORKER_OWNER_RE,
     _ACP_BOARD_MCP_TOOLS,
+    _ACP_READ_MCP_TOOLS,
     _WAIT_ANY_MAX_IDS,
     _WAIT_ANY_TERMINAL_STATES,
     AGENT_ARGV_TEMPLATES,

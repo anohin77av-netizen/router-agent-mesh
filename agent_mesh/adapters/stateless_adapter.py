@@ -226,20 +226,21 @@ def _bind_worktree_read_args(
     plan: ContractDispatchContext,
     arguments: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Fail-closed binding of plan.worktree_path for universal_code_search and code_slicer."""
+    """Fail-closed binding of plan.worktree_path for universal_code_search, code_slicer, and router_ast_search."""
     out = dict(arguments)
     if not plan.worktree_path:
         return out
     expected_wt = _verify_worktree_root(plan.worktree_path)
-    req_ws = out.get("workspace")
-    if req_ws is not None:
-        if not isinstance(req_ws, str) or "\x00" in req_ws or _normalize_win_path(req_ws) != expected_wt:
-            raise ContractHookRejection(
-                -32002,
-                "WORKTREE_SCOPE_VIOLATION",
-                f"{name} workspace must match assigned worktree_path",
-            )
-    out["workspace"] = str(expected_wt)
+    if name in {"universal_code_search", "code_slicer"}:
+        req_ws = out.get("workspace")
+        if req_ws is not None:
+            if not isinstance(req_ws, str) or "\x00" in req_ws or _normalize_win_path(req_ws) != expected_wt:
+                raise ContractHookRejection(
+                    -32002,
+                    "WORKTREE_SCOPE_VIOLATION",
+                    f"{name} workspace must match assigned worktree_path",
+                )
+        out["workspace"] = str(expected_wt)
 
     if "path" in out and out["path"] is not None:
         out["path"] = _assert_path_within_worktree(expected_wt, out["path"], field_name=f"{name}.path")
@@ -465,7 +466,7 @@ class StatelessReadOnlyAdapter:
 
         if name in {"workspace_fact_probe", "probe_fact"}:
             outgoing: Mapping[str, Any] = _bind_workspace_fact_probe_args(plan, arguments)
-        elif name in {"universal_code_search", "code_slicer"}:
+        elif name in {"universal_code_search", "code_slicer", "router_ast_search"}:
             outgoing = _bind_worktree_read_args(name, plan, arguments)
         else:
             outgoing = arguments
