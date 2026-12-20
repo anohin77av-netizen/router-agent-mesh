@@ -102,6 +102,7 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                     "default": True,
                     "description": "Attach read-only router code search tools (code_slicer, router_ast_search, universal_code_search) to the ACP worker (auto-disabled when allow_fs_read=false).",
                 },
+                "release_after_turn": {"type": "boolean", "default": False},
                 "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                 "feedback_envelope": {"type": "boolean", "default": False},
                 "tasks": {
@@ -129,6 +130,7 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                                 "default": True,
                                 "description": "Attach read-only router code search tools (code_slicer, router_ast_search, universal_code_search) to the ACP worker (auto-disabled when allow_fs_read=false).",
                             },
+                            "release_after_turn": {"type": "boolean", "default": False},
                             "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                         },
                         "required": ["profile_id", "prompt"],
@@ -1113,6 +1115,8 @@ class RouterBusMcpServer:
                 for key in ("worktree_path", "operation", "session_id", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles", "allow_fs_read"):
                     if item.get(key) is not None:
                         data_part[key] = item[key]
+                if "release_after_turn" in item or "release_after_turn" in arguments:
+                    data_part["release_after_turn"] = item.get("release_after_turn", arguments.get("release_after_turn"))
                 raw_read_tools = item.get("read_tools_mcp")
                 if raw_read_tools is None:
                     raw_read_tools = arguments.get("read_tools_mcp")

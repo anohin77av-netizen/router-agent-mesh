@@ -156,6 +156,9 @@ class AcpDispatchMixin:
         raw_board_mcp = payload.get("board_mcp")
         if raw_board_mcp is not None and not isinstance(raw_board_mcp, bool):
             raise ValueError("board_mcp must be a boolean")
+        release_after_turn = payload.get("release_after_turn", False)
+        if not isinstance(release_after_turn, bool):
+            raise ValueError("release_after_turn must be a boolean")
         raw_read_tools_mcp = payload.get("read_tools_mcp")
         if raw_read_tools_mcp is not None and not isinstance(raw_read_tools_mcp, bool):
             raise ValueError("read_tools_mcp must be a boolean")
@@ -182,6 +185,7 @@ class AcpDispatchMixin:
             deadline_s=deadline_s,
             fallback_profiles=fallbacks,
             board_mcp=board_mcp,
+            release_after_turn=release_after_turn,
             read_tools_mcp=read_tools_mcp,
         )
         for key, val in (
@@ -439,7 +443,19 @@ class AcpDispatchMixin:
                 ]
         dispatch = self._resolve_acp_dispatcher()
         t0 = time.monotonic()
-        raw = dispatch(request)
+        try:
+            raw = dispatch(request)
+        finally:
+            if norm.get("release_after_turn"):
+                dispatcher = getattr(self, "acp_dispatcher", None)
+                pool = getattr(getattr(dispatcher, "guard", None), "pool", None)
+                if pool is None:
+                    pool = getattr(dispatcher, "pool", None)
+                evict = getattr(pool, "evict_workspace", None)
+                target_cwd = Path(request["cwd"]).resolve()
+                repo_root = Path(self.repo_root).resolve()
+                if callable(evict) and target_cwd != repo_root:
+                    evict(target_cwd)
         elapsed = time.monotonic() - t0
         if not isinstance(raw, dict):
             raw = {"output": "" if raw is None else str(raw)}

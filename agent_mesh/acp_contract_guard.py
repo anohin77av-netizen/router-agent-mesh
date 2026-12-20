@@ -397,14 +397,14 @@ def evaluate_acp_permission(
                    or relative.casefold().startswith(pattern.rstrip("/").casefold() + "/")
                    for pattern in scope)
 
-    def validate_path(value: str) -> tuple[str, PermissionDecision | None]:
+    def validate_path(value: str, base: Path = root) -> tuple[str, PermissionDecision | None]:
         path = value.replace("\\", "/")
         if re.search(r"(?i)(?:^|/)(?:\.env(?:\.[^/]*)?|(?:gateway_)?tokens\.json)(?:[:/]|$)|(?:%localappdata%|appdata/local)/router_", path):
             return "", PermissionDecision("reject_once", "Protected credential path")
         if any(part.endswith((" ", ".")) for part in path.split("/") if part not in {".", ".."}):
             return "", PermissionDecision("reject_once", "Ambiguous Windows path")
         try:
-            resolved = (root / path).resolve()
+            resolved = (base / path).resolve()
         except (ValueError, OSError, RuntimeError):
             return "", PermissionDecision("reject_once", "Invalid path")
         if not resolved.is_relative_to(root):
@@ -435,7 +435,7 @@ def evaluate_acp_permission(
             tokens = command
             command = " ".join(tokens)
         elif isinstance(command, str):
-            tokens = command.split()
+            tokens = re.findall(r"""(?<!\S)(?:"[A-Za-z0-9_ ()]+"|'[A-Za-z0-9_ ()]+')(?=\s|$)|\S+""", command)
         if not isinstance(command, str):
             return unknown
         args = inputs.get("args", [])
@@ -449,23 +449,52 @@ def evaluate_acp_permission(
             r"(?i)\bgit\s+(?:push\b|reset\s+--hard\b)|\bremove-item\b.*-rec(?:urse)?\b", command
         ):
             return PermissionDecision("reject_once", "Forbidden command")
-        for token in tokens:
-            _, denied = validate_path(token.strip("\"'").split("::")[0])
-            if denied:
-                return denied
+        resolved_dirs: dict[str, Path] = {}
+        for key in ("directory", "cwd"):
+            if key in inputs:
+                value = inputs[key]
+                if not isinstance(value, str) or not value.strip():
+                    return PermissionDecision("reject_once", "Invalid working directory")
+                relative, denied = validate_path(value)
+                if denied:
+                    return denied
+                resolved_dirs[key] = (root / relative).resolve()
+        if "directory" in resolved_dirs and "cwd" in resolved_dirs and resolved_dirs["directory"] != resolved_dirs["cwd"]:
+            return PermissionDecision("reject_once", "Conflicting working directories")
+        effective_base = resolved_dirs.get("cwd") or resolved_dirs.get("directory") or root
+        if "is_background" in inputs and not isinstance(inputs["is_background"], bool):
+            return PermissionDecision("reject_once", "Invalid is_background flag")
+        if "description" in inputs and not isinstance(inputs["description"], str):
+            return PermissionDecision("reject_once", "Invalid description metadata")
+
         if tokens[:2] == ["python", "-m"]:
             tokens = tokens[2:]
         pytest = tokens[:1] == ["pytest"]
-        targets = tokens[1:] if pytest else tokens[2:]
-        if not pytest and tokens[:2] != ["ruff", "check"]:
-            return unknown
-        if pytest:
-            targets = [arg for arg in targets if arg not in ("-q", "-v")]
+        flags = {"-q", "-v", "-x", "-s", "-rs", "--tb=short", "--tb=line", "--tb=no"}
+        targets = []
+        args_iter = iter(tokens[1:] if pytest else tokens)
+        for token in args_iter:
+            if pytest and token in flags:
+                continue
+            if pytest and token == "-k":
+                expr = next(args_iter, "")
+                if not re.fullmatch(r"""[A-Za-z0-9_]+|"[A-Za-z0-9_ ()]+"|'[A-Za-z0-9_ ()]+'""", expr):
+                    return PermissionDecision("reject_once", "Invalid pytest expression")
+                continue
+            _, denied = validate_path(token.strip("\"'").split("::")[0], effective_base)
+            if denied:
+                return denied
+            targets.append(token)
+        if not pytest:
+            if tokens[:2] != ["ruff", "check"]:
+                return unknown
+            targets = targets[2:]
         if (kind in (None, "execute", "command", "shell", "terminal/create")
                 and not location_paths and "\n" not in command and "\r" not in command
                 and targets and all(re.fullmatch(r"[\w./-]+\.py(?:::\w+)*", arg) and not arg.startswith("-")
                             for arg in targets)
-                and set(inputs) <= {"command", "args", "kind", "method", "operation"}):
+                and set(inputs) <= {"command", "args", "kind", "method", "operation",
+                                    "description", "directory", "cwd", "is_background"}):
             return PermissionDecision("allow_once", "Targeted check", pytest)
         return unknown
 

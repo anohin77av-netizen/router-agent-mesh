@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import asdict
 from typing import Any
@@ -19,6 +20,8 @@ class StageKitBridgeMixin:
         """Stage assignments are local to the gateway's configured workspace."""
         snap = self.policy_snapshot()
         if snap.v7_client is None:
+            if os.getenv("ROUTER_V7_ARCHIVED", "").strip().lower() in {"1", "true", "yes"}:
+                return 1
             return 0 if snap.mode.value == "enforce" else 1
         try:
             epoch = snap.v7_client.get_current_epoch(self.default_workspace_id, timeout_s=0.5)

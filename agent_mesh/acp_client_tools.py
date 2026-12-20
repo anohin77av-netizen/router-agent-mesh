@@ -372,6 +372,9 @@ class AcpClientTools:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         try:
+            if method == "craft/drainMidTurnQueue":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"messages": []}}
+
             if method == "fs/read_text_file":
                 result = self.fs_read_text_file(params)
                 return {"jsonrpc": "2.0", "id": req_id, "result": result}

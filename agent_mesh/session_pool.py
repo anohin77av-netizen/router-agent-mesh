@@ -711,6 +711,20 @@ class AcpSessionPool:
 
     def evict_idle(self, now: float | None = None) -> list[SessionPoolKey]:
         cur_time = now if now is not None else time.time()
+        return self._evict_matching(lambda slot: cur_time - slot.last_idle_at >= self.idle_timeout_s)
+
+    def evict_workspace(self, workspace_path: str | Path) -> int:
+        root = Path(workspace_path).resolve()
+
+        def matches(slot: PooledSessionSlot) -> bool:
+            try:
+                return Path(slot.key.canonical_workspace).resolve().is_relative_to(root)
+            except (OSError, RuntimeError, ValueError):
+                return False
+
+        return len(self._evict_matching(matches))
+
+    def _evict_matching(self, matches: Callable[[PooledSessionSlot], bool]) -> list[SessionPoolKey]:
         evicted_keys: list[SessionPoolKey] = []
         records_to_close: list[tuple[PooledSessionSlot, OwnedClientRecord]] = []
 
@@ -719,7 +733,7 @@ class AcpSessionPool:
                 # Strictly protect non-IDLE sessions and slots with queued/active turns
                 if slot.state != PooledSessionState.IDLE or slot.queue_size > 0 or slot.turn_lock.locked():
                     continue
-                if cur_time - slot.last_idle_at >= self.idle_timeout_s:
+                if matches(slot):
                     slot.state = PooledSessionState.DRAINING
                     del self._slots[key]
                     evicted_keys.append(key)
