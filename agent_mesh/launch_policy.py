@@ -11,21 +11,41 @@ _pin: tuple[Path, str] | None = None
 
 
 def roots_bytes(path: Path, *, starting: bool = False) -> bytes | None:
+    return _read_pinned_with_digest(path, starting=starting)[1]
+
+
+def _read_pinned_target(path: Path) -> tuple[Path, bytes | None]:
+    resolved = path.resolve()
+    try:
+        stream = resolved.open("rb")
+    except FileNotFoundError:
+        return resolved, None
+
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        fields = (info.st_ino, info.st_size, info.st_mtime_ns)
+        return fields if os.name == "nt" else (*fields, info.st_dev)
+
+    with stream:
+        opened = identity(os.fstat(stream.fileno()))
+        raw = stream.read()
+        if path.resolve() != resolved or identity(os.stat(resolved)) != opened:
+            raise OSError("allowed roots target changed during read")
+    return resolved, raw
+
+
+def _read_pinned_with_digest(path: Path, *, starting: bool = False) -> tuple[Path, bytes | None, str]:
     expected = os.environ.get("MESH_ALLOWED_ROOTS_SHA256")
     try:
-        try:
-            raw = path.read_bytes()
-        except FileNotFoundError:
-            raw = None
+        resolved, raw = _read_pinned_target(path)
         digest = hashlib.sha256(raw).hexdigest() if raw is not None else "absent"
         if expected is not None and (raw is None or digest != expected.strip().lower()):
             raise PermissionError("allowed roots SHA256 mismatch")
-        if _pin is not None and (path.resolve(), digest) != _pin:
+        if _pin is not None and (resolved, digest) != _pin:
             raise PermissionError("allowed roots changed since startup")
-        return raw
+        return resolved, raw, digest
     except (OSError, RuntimeError, ValueError) as exc:
         if _pin is None and expected is None and not starting:
-            return None
+            return path, None, "absent"
         logging.getLogger(__name__).error("Allowed roots changed or unreadable. Dispatch refused.")
         raise PermissionError("allowed roots integrity failure, operator review required") from exc
 
@@ -34,8 +54,8 @@ def pin_roots() -> None:
     from .allowed_roots import get_allowed_roots_file
     global _pin
     path = get_allowed_roots_file()
-    raw = roots_bytes(path, starting=True)
-    _pin = (path.resolve(), hashlib.sha256(raw).hexdigest() if raw is not None else "absent")
+    resolved, _, digest = _read_pinned_with_digest(path, starting=True)
+    _pin = (resolved, digest)
 
 
 def check_launch(*, isolated: bool = False, paths: tuple[Path, Path] | None = None) -> None:

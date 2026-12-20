@@ -13,6 +13,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
+import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +45,9 @@ __all__ = [
 ]
 
 
-def _filter_stdio_tools_list(resp: dict[str, Any] | None) -> dict[str, Any] | None:
+def _filter_stdio_tools_list(
+    resp: dict[str, Any] | None, *, flags: tuple[bool, bool] | None = None,
+) -> dict[str, Any] | None:
     """Filter duplicate/disabled tool schemas from stdio `tools/list` responses only."""
     if not isinstance(resp, dict):
         return resp
@@ -53,8 +58,7 @@ def _filter_stdio_tools_list(resp: dict[str, Any] | None) -> dict[str, Any] | No
     if not isinstance(tools, list):
         return resp
 
-    include_kompas_proxy = os.environ.get("GEMINI_MESH_INCLUDE_KOMPAS_PROXY", "0") == "1"
-    include_chatgpt = os.environ.get("GEMINI_MESH_INCLUDE_CHATGPT", "0") == "1"
+    include_kompas_proxy, include_chatgpt = flags or _tool_flags()
     if include_kompas_proxy and include_chatgpt:
         return resp
 
@@ -68,6 +72,12 @@ def _filter_stdio_tools_list(resp: dict[str, Any] | None) -> dict[str, Any] | No
         filtered.append(tool)
 
     return {**resp, "result": {**result, "tools": filtered}}
+
+
+def _tool_flags() -> tuple[bool, bool]:
+    include_kompas_proxy = os.environ.get("GEMINI_MESH_INCLUDE_KOMPAS_PROXY", "0") == "1"
+    include_chatgpt = os.environ.get("GEMINI_MESH_INCLUDE_CHATGPT", "0") == "1"
+    return include_kompas_proxy, include_chatgpt
 
 
 class GeminiMcpStdioBridge(StdioHttpMcpBridge):
@@ -95,6 +105,9 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
         if mcp_view not in VALID_VIEWS:
             raise ValueError("invalid MCP view")
         self.mcp_view = mcp_view
+        self._tools_lock = threading.Lock()
+        self._tools_generation = 0
+        self._tools_cache: dict[tuple[str, bool, bool], tuple[int, float, dict[str, Any]]] = {}
 
     def _post_forward_response(
         self,
@@ -116,9 +129,24 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
                 outbound, short_circuit = self._pre_forward_frame(frame)
                 if short_circuit is not None:
                     return short_circuit
+                flags = _tool_flags()
+                key = (self.mcp_view, *flags)
+                with self._tools_lock:
+                    self._tools_generation += 1
+                    generation = self._tools_generation
                 ok, resp, err_msg = self._forward_rpc(outbound, timeout_s=self.control_timeout_s)
                 if ok:
-                    return self._post_forward_response(outbound, resp)
+                    if method == "initialize":
+                        return self._post_forward_response(outbound, resp)
+                    response = _filter_stdio_tools_list(resp, flags=flags)
+                    if response and "error" not in response:
+                        result = response.get("result")
+                        if isinstance(result, dict) and isinstance(result.get("tools"), list):
+                            with self._tools_lock:
+                                previous = self._tools_cache.get(key)
+                                if previous is None or generation > previous[0]:
+                                    self._tools_cache[key] = (generation, time.monotonic(), deepcopy(response))
+                    return response
                 if method == "initialize":
                     return {
                         "jsonrpc": "2.0",
@@ -137,8 +165,12 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
                         "Gateway HTTP 504:",
                     )
                 ):
+                    with self._tools_lock:
+                        cached = self._tools_cache.get(key)
+                        if cached and time.monotonic() - cached[1] <= 60.0:
+                            return {**deepcopy(cached[2]), "id": req_id}
                     return _filter_stdio_tools_list(
-                        {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(GeminiMcpIngress.TOOLS)}}
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(GeminiMcpIngress.TOOLS)}}, flags=flags
                     )
                 return {
                     "jsonrpc": "2.0",

@@ -254,6 +254,7 @@ _GENERATING_RE = re.compile(
     r"(?:\d{2}:\d{2}\s+)?"
     r"(?:Думает|Думаю|Размышля(?:ет|ю)|Генерир(?:ует(?:ся)?|ую)(?: ответ)?|Печатает|(?:Ищет|Ищу)(?: в интернете)?"
     r"|Thinking|Generating(?: a response)?|Searching(?: the web)?)"
+    r"(?:\s*(?:\.{3}|…))?"
     r"(?:\s+(?:for\s+)?" + _STATUS_DURATION + r"(?:\s+" + _STATUS_DURATION + r")*)?\s*(?:\.{3}|…)?",
     re.IGNORECASE,
 )

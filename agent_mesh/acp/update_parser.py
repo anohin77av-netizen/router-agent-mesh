@@ -1,6 +1,8 @@
 """Parsing helpers for ACP session/update notification streams."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 
@@ -78,7 +80,8 @@ def _extract_chunk_text(inner: dict[str, Any]) -> str:
     return text if isinstance(text, str) else ""
 
 
-def _partition_update_segments(updates: list[dict[str, Any]]) -> tuple[list[str], str]:
+def _partition_update_segments(updates: list[dict[str, Any]]) -> tuple[list[str], str, bool]:
+    ended_on_tool_call = False
     segments: list[str] = []
     current_chunks: list[str] = []
     thought_chunks: list[str] = []
@@ -93,7 +96,10 @@ def _partition_update_segments(updates: list[dict[str, Any]]) -> tuple[list[str]
             chunk = _extract_chunk_text(inner)
             if chunk:
                 current_chunks.append(chunk)
+                if chunk.strip():
+                    ended_on_tool_call = False
         elif kind in ("tool_call", "tool_call_update"):
+            ended_on_tool_call = True
             if current_chunks:
                 segments.append("".join(current_chunks))
                 current_chunks = []
@@ -104,18 +110,44 @@ def _partition_update_segments(updates: list[dict[str, Any]]) -> tuple[list[str]
     if current_chunks:
         segments.append("".join(current_chunks))
     non_empty_segments = [s for s in segments if s.strip()]
-    return non_empty_segments, "".join(thought_chunks)
+    return non_empty_segments, "".join(thought_chunks), ended_on_tool_call
+
+
+def _json_objects(text: str) -> list[tuple[str, dict[str, Any]]]:
+    objects = []
+    for candidate in [text, *re.findall(r"```(?:json)?\s*(.*?)```", text, re.I | re.S)]:
+        try:
+            value = json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            objects.append((candidate.strip(), value))
+    return objects
+
+
+def _has_json_object(text: str) -> bool:
+    return bool(_json_objects(text))
+
+
+def _extract_json_envelope_text(text: str) -> str | None:
+    for candidate, value in _json_objects(text):
+        if isinstance(value.get("status"), str) and isinstance(value.get("summary"), str):
+            return candidate
+    return None
 
 
 def _extract_update_texts(updates: list[dict[str, Any]]) -> tuple[str, str]:
-    non_empty_segments, thought_text = _partition_update_segments(updates)
+    non_empty_segments, thought_text, _ = _partition_update_segments(updates)
     if not non_empty_segments:
         return "", thought_text
+    for segment in reversed(non_empty_segments):
+        if _extract_json_envelope_text(segment) is not None:
+            return segment.strip(), thought_text
     return non_empty_segments[-1].strip(), thought_text
 
 
 def _extract_update_metadata(updates: list[dict[str, Any]]) -> dict[str, Any]:
-    non_empty_segments, _ = _partition_update_segments(updates)
+    non_empty_segments, _, ended_on_tool_call = _partition_update_segments(updates)
     message_ids: list[str] = []
     seen_ids: set[str] = set()
     for upd in updates:
@@ -134,6 +166,7 @@ def _extract_update_metadata(updates: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "message_ids": message_ids,
         "last_message_id": message_ids[-1] if message_ids else None,
+        "ended_on_tool_call": ended_on_tool_call,
         "narration_segments": [s[:512] for s in non_empty_segments[:-1][:16]],
     }
 

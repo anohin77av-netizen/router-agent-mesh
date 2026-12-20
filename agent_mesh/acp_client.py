@@ -48,6 +48,7 @@ from .acp.update_parser import (
     _extract_update_metadata as _extract_update_metadata,
     _extract_update_texts as _extract_update_texts,
     _find_meta_key as _find_meta_key,
+    _has_json_object,
     _partition_update_segments as _partition_update_segments,
 )
 from .acp_client_tools import AcpClientTools
@@ -1376,14 +1377,16 @@ class AcpClient:
                     logger.warning("guardian complete_turn failed for turn %s", turn_id, exc_info=True)
 
         response_text, thought_text = _extract_update_texts(updates_collected)
-        if not response_text and isinstance(final_result, dict):
+        update_meta = _extract_update_metadata(updates_collected)
+        if isinstance(final_result, dict) and (
+            not response_text or (update_meta.get("ended_on_tool_call") and not _has_json_object(response_text))
+        ):
             for _key in ("response_text", "output", "text", "response", "message"):
                 _val = final_result.get(_key)
-                if isinstance(_val, str) and _val:
+                if isinstance(_val, str) and _val.strip():
                     response_text = _val
                     break
 
-        update_meta = _extract_update_metadata(updates_collected)
         session_failure = _extract_session_failure(updates_collected)
         inspect_info = self.guardian_client.inspect()
         receipt = {
