@@ -20,11 +20,21 @@ DEFAULT_ALLOWED_ROOTS_FILE = (
 )
 
 
+def _is_windows_device_path(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    return str(path).startswith(("\\\\?\\", "\\\\.\\"))
+
+
 def is_forbidden_system_root(path: Path) -> bool:
     """Reject filesystem roots and OS system directories (matching router_v6)."""
+    if _is_windows_device_path(path):
+        return True
     try:
         resolved = path.expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
+        return True
+    if _is_windows_device_path(resolved):
         return True
     if resolved == resolved.parent:
         return True
@@ -98,8 +108,13 @@ def _overlaps(path: Path, anchors: set[Path], trees: set[Path]) -> bool:
 
 def is_sensitive_root(path: Path, roots_file: Path | None = None, *, state_dir: Path | None = None) -> bool:
     """Check a file-supplied root, keeping ordinary projects below HOME eligible."""
+    if _is_windows_device_path(path):
+        return True
     try:
-        return _overlaps(path.expanduser().resolve(), *_root_boundaries(roots_file, state_dir))
+        resolved = path.expanduser().resolve()
+        if _is_windows_device_path(resolved):
+            return True
+        return _overlaps(resolved, *_root_boundaries(roots_file, state_dir))
     except (OSError, RuntimeError, ValueError):
         return True
 
@@ -146,7 +161,10 @@ def load_allowed_roots_file(path: Path | None = None, *, state_dir: Path | None 
     roots: list[Path] = []
     for item in entries:
         try:
-            resolved = Path(item).expanduser().resolve()
+            raw_path = Path(item).expanduser()
+            if _is_windows_device_path(raw_path):
+                continue
+            resolved = raw_path.resolve()
         except (OSError, RuntimeError, ValueError):
             continue
         if is_forbidden_system_root(resolved) or _overlaps(resolved, *boundaries):

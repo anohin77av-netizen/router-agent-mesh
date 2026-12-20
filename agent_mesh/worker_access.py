@@ -41,7 +41,7 @@ def _can_change(path: Path) -> bool:
 
 def inspect(workspace: Path, state: Path, roots: Path) -> dict[str, str]:
     git = workspace / ".git"
-    targets = {"workspace": workspace, "git": git, "git_config": git / "config",
+    targets = {"workspace": workspace, "workspace_parent": workspace.parent, "git": git, "git_config": git / "config",
                "worktrees": git / "worktrees", "roots": roots, "roots_parent": roots.parent,
                "state": state, "state_parent": state.parent, "tokens": state / "gateway_tokens.json"}
     results: dict[str, str] = {}

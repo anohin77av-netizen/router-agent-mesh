@@ -167,7 +167,25 @@ def test_operator_pin_and_strict_launch(tmp_path, monkeypatch):
 
 
 def test_access_denies_writable_identity(tmp_path):
-    assert worker_access.inspect(tmp_path, tmp_path, tmp_path / "missing")["state"] == "writable"
+    report = worker_access.inspect(tmp_path, tmp_path, tmp_path / "missing")
+    assert report["state"] == "writable"
+    assert "workspace_parent" in report
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows device namespace paths")
+def test_windows_device_namespace_paths_rejected(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from agent_mesh.allowed_roots import is_forbidden_system_root, is_sensitive_root
+
+    monkeypatch.setattr(launch_policy, "_pin", None)
+    ssh_ext = Path("\\\\?\\" + str(Path.home() / ".ssh"))
+    tmp_ext = "\\\\?\\" + str(tmp_path)
+    assert is_forbidden_system_root(Path(r"\\?\C:\Windows"))
+    assert is_sensitive_root(ssh_ext)
+    roots_file = tmp_path / "roots.json"
+    roots_file.write_text(json.dumps([str(ssh_ext), tmp_ext]), encoding="utf-8")
+    assert load_allowed_roots_file(roots_file) == ()
 
 
 def test_liveness_boundaries():
