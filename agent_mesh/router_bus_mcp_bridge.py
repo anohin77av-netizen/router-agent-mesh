@@ -64,6 +64,7 @@ class RouterBusMcpStdioBridge:
         pins: tuple[str, ...] = (),
         hide_operator_only: bool = False,
         allowed_modules: tuple[str, ...] = (),
+        worktree_path: str | Path | None = None,
     ) -> None:
         self.runtime_config = runtime_config
         self.endpoint_url = f"{runtime_config.gateway_url.rstrip('/')}/mcp"
@@ -75,6 +76,7 @@ class RouterBusMcpStdioBridge:
         self._last_list: tuple[bytes, float, dict[str, Any]] | None = None
         self.board_only = bool(board_only)
         self.read_tools = bool(read_tools)
+        self.worktree_path = Path(worktree_path) if worktree_path else None
         if self.board_only and self.read_tools:
             self._worker_tool_allowlist: frozenset[str] | None = _BOARD_INBOX_TOOLS | _ACP_WORKER_READ_TOOLS
         elif self.board_only:
@@ -140,7 +142,17 @@ class RouterBusMcpStdioBridge:
         is_leaf_or_worker = bool(getattr(self.runtime_config, "leaf", False)) or (
             str(getattr(self.runtime_config, "role", "")).strip().lower() == "worker"
         )
-        if ws is not None:
+        if self.worktree_path is not None:
+            if (not present("stage_task_id", "board_task_id") and "workspace_id" not in meta
+                    and self.worktree_path.name):
+                meta["workspace_id"] = self.worktree_path.name
+            if "worktree_path" not in meta:
+                try:
+                    if self.worktree_path.is_dir():
+                        meta["worktree_path"] = str(self.worktree_path.resolve())
+                except OSError:
+                    pass
+        elif ws is not None:
             ws_path = Path(ws)
             if (not present("stage_task_id", "board_task_id") and "workspace_id" not in meta
                     and ws_path.name):
@@ -471,6 +483,11 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Restrict exposed/callable catalog modules (repeatable)",
     )
+    parser.add_argument(
+        "--worktree-path",
+        default=None,
+        help="Assigned worktree path injected into _meta.worktree_path without changing --state-dir workspace binding.",
+    )
     args, _ = parser.parse_known_args(argv)
     if getattr(args, "workspace", None) is None:
         args.workspace = str(Path(__file__).resolve().parent.parent)
@@ -485,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         pins=tuple(args.pin),
         hide_operator_only=bool(args.hide_operator_only),
         allowed_modules=tuple(args.module),
+        worktree_path=args.worktree_path,
     )
     serve_stdio_stream(bridge, sys.stdin, sys.stdout)
     return 0

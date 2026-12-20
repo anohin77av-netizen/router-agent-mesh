@@ -240,7 +240,7 @@ class AcpDispatchMixin:
             "-m",
             "agent_mesh.router_bus_mcp_bridge",
             "--workspace",
-            str(workspace or self.repo_root),
+            str(self.repo_root),
             "--state-dir",
             str(Path(self.state_dir).resolve()),
             "--gateway-url",
@@ -250,6 +250,8 @@ class AcpDispatchMixin:
             "--token-file",
             str(token_path),
         ]
+        if workspace:
+            args.extend(["--worktree-path", str(workspace)])
         if board_mcp:
             args.append("--board-only")
         if read_tools_mcp:

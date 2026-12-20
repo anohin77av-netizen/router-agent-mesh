@@ -249,7 +249,8 @@ def test_acp_dispatch_mixin_wires_read_tools_with_worktree_and_token_file(tmp_pa
     srv = servers[0]
     assert srv["name"] == "router-bus-read"
     args = srv["args"]
-    assert args[args.index("--workspace") + 1] == str(wt.resolve())
+    assert args[args.index("--workspace") + 1] == str(repo)
+    assert args[args.index("--worktree-path") + 1] == str(wt.resolve())
     assert "--read-tools" in args
     assert args[args.index("--mcp-view") + 1] == "full"
     assert "--board-only" not in args
@@ -273,3 +274,20 @@ def test_bind_worktree_read_args_router_ast_search(tmp_path: Path):
     with pytest.raises(ContractHookRejection) as exc_info:
         _bind_worktree_read_args("router_ast_search", plan, {"path": "../../outside.py", "query": "overview"})
     assert exc_info.value.code == "WORKTREE_SCOPE_VIOLATION"
+
+
+def test_bridge_worktree_path_injects_meta_without_changing_workspace_binding(tmp_path: Path):
+    wt = tmp_path / "repo" / ".worktrees" / "T_wt"
+    wt.mkdir(parents=True)
+    bridge, post = _make_bridge(read_tools=True, worktree_path=wt)
+    bridge.handle_frame({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {"name": "code_slicer", "arguments": {"path": "a.py"}},
+    })
+    assert post.call_count == 1
+    sent_body = json.loads(post.call_args[0][2].decode("utf-8"))
+    meta = sent_body["params"]["_meta"]
+    assert meta["worktree_path"] == str(wt.resolve())
+    assert meta["workspace_id"] == "T_wt"
