@@ -201,18 +201,11 @@ class StdioHttpMcpBridge:
         """Hook to filter/transform a successful gateway response."""
         return resp
 
-    def _forward_rpc(
-        self,
-        frame: dict[str, Any],
-        *,
-        timeout_s: float,
-    ) -> tuple[bool, dict[str, Any] | None, str | None]:
-        try:
-            token = self.runtime_config.read_token()
-        except Exception as exc:
-            return False, None, f"credential error: {redact_secrets(str(exc))}"
+    def _on_auth_failure(self) -> None:
+        """Drop any credential-bound state in subclasses."""
 
-        payload = json.dumps(frame, ensure_ascii=False).encode("utf-8")
+    def _request_headers(self) -> dict[str, str]:
+        token = self.runtime_config.read_token()
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
@@ -220,7 +213,23 @@ class StdioHttpMcpBridge:
         hop_token = getattr(self.runtime_config, "hop_token", None)
         if hop_token:
             headers["X-Router-Bus-Hop"] = str(hop_token)
+        return headers
 
+    def _forward_rpc(
+        self,
+        frame: dict[str, Any],
+        *,
+        timeout_s: float,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[bool, dict[str, Any] | None, str | None]:
+        try:
+            if headers is None:
+                headers = self._request_headers()
+        except Exception as exc:
+            self._on_auth_failure()
+            return False, None, f"credential error: {redact_secrets(str(exc))}"
+
+        payload = json.dumps(frame, ensure_ascii=False).encode("utf-8")
         try:
             poster = self.http_post
             if poster is default_http_post and frame.get("method") in {"ping", "initialize", "tools/list"}:
@@ -238,6 +247,8 @@ class StdioHttpMcpBridge:
             )
 
         if status >= 400:
+            if status in (401, 403):
+                self._on_auth_failure()
             detail = redact_secrets(resp_bytes.decode("utf-8", errors="replace"))
             return False, None, f"Gateway HTTP {status}: {detail}"
         if status == 204 or not resp_bytes:

@@ -173,7 +173,7 @@ class AcpDispatchMixin:
         board_mcp = bool(raw_board_mcp) if raw_board_mcp is not None else (
             worker_owner_id is not None and raw_read_tools_mcp is not True
         )
-        read_tools_mcp = bool(raw_read_tools_mcp) if raw_read_tools_mcp is not None else False
+        read_tools_mcp = allow_fs_read and raw_read_tools_mcp is True
         normalized = dict(payload)
         normalized.update(
             skill=_ACP_SESSION_SKILL,

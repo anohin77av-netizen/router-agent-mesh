@@ -144,9 +144,9 @@ class WarmAcpDispatcher:
         tid = str(request.get("task_id") or "")
         raw_wd = request.get("watchdog")
         if isinstance(raw_wd, TurnWatchdogConfig):
-            wd: TurnWatchdogConfig | None = raw_wd
+            wd: TurnWatchdogConfig | dict[str, Any] | None = raw_wd
         elif isinstance(raw_wd, dict):
-            wd = TurnWatchdogConfig(**raw_wd)
+            wd = dict(raw_wd)
         else:
             wd = None
         raw_cwd = request.get("cwd") or request.get("worktree_path")
@@ -205,7 +205,7 @@ class WarmAcpDispatcher:
         operation: str | None = None,
         session_id: str | None = None, fallback_profiles: Sequence[str] | None = None,
         retry_budget: int = 1, deadline_s: float = 120.0,
-        workspace: Path | None = None, watchdog: TurnWatchdogConfig | None = None,
+        workspace: Path | None = None, watchdog: TurnWatchdogConfig | dict[str, Any] | None = None,
         session_affinity_key: str | None = None,
         model_id: str | None = None, reasoning_effort: str | None = None,
         requested_mode: str | None = None,
@@ -246,9 +246,11 @@ class WarmAcpDispatcher:
         for attempt, candidate in enumerate(profiles[:retry_budget + 1]):
             sid = session_id if attempt == 0 else None
             op = (eff_op if eff_op is not None else ("resume" if sid else "start")) if attempt == 0 else "start"
-            eff_watchdog = watchdog if watchdog is not None else (
-                self.watchdog if self.watchdog is not None else resolve_default_acp_watchdog(candidate)
-            )
+            if isinstance(watchdog, TurnWatchdogConfig):
+                eff_watchdog = watchdog
+            else:
+                base = self.watchdog or resolve_default_acp_watchdog(candidate)
+                eff_watchdog = replace(base, **watchdog) if watchdog else base
             pool_key = self.key_factory(candidate, read_only)
             eff_owner = pool_key.owner_key
             if session_affinity_key:

@@ -11,6 +11,8 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import sys
 import threading
@@ -107,7 +109,15 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
         self.mcp_view = mcp_view
         self._tools_lock = threading.Lock()
         self._tools_generation = 0
-        self._tools_cache: dict[tuple[str, bool, bool], tuple[int, float, dict[str, Any]]] = {}
+        self._tools_cache: tuple[bytes, float, dict[str, Any]] | None = None
+
+    def _invalidate_tools(self) -> None:
+        with self._tools_lock:
+            self._tools_generation += 1
+            self._tools_cache = None
+
+    def _on_auth_failure(self) -> None:
+        self._invalidate_tools()
 
     def _post_forward_response(
         self,
@@ -130,22 +140,34 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
                 if short_circuit is not None:
                     return short_circuit
                 flags = _tool_flags()
-                key = (self.mcp_view, *flags)
+                if method == "initialize":
+                    self._invalidate_tools()
                 with self._tools_lock:
                     self._tools_generation += 1
                     generation = self._tools_generation
-                ok, resp, err_msg = self._forward_rpc(outbound, timeout_s=self.control_timeout_s)
+                try:
+                    headers = self._request_headers()
+                except Exception:
+                    self._invalidate_tools()
+                    return {"jsonrpc": "2.0", "id": req_id,
+                            "error": {"code": -32000, "message": "credential error"}}
+                # Bind to the exact headers sent, without retaining credentials.
+                context = (self.endpoint_url, self.mcp_view, flags, headers, outbound.get("params", {}))
+                key = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).digest()
+                with self._tools_lock:
+                    if generation == self._tools_generation and self._tools_cache and self._tools_cache[0] != key:
+                        self._tools_cache = None
+                ok, resp, err_msg = self._forward_rpc(outbound, timeout_s=self.control_timeout_s, headers=headers)
                 if ok:
                     if method == "initialize":
                         return self._post_forward_response(outbound, resp)
                     response = _filter_stdio_tools_list(resp, flags=flags)
-                    if response and "error" not in response:
-                        result = response.get("result")
-                        if isinstance(result, dict) and isinstance(result.get("tools"), list):
-                            with self._tools_lock:
-                                previous = self._tools_cache.get(key)
-                                if previous is None or generation > previous[0]:
-                                    self._tools_cache[key] = (generation, time.monotonic(), deepcopy(response))
+                    result = response.get("result") if response and "error" not in response else None
+                    with self._tools_lock:
+                        if generation == self._tools_generation:
+                            self._tools_cache = None
+                            if response and isinstance(result, dict) and isinstance(result.get("tools"), list):
+                                self._tools_cache = (key, time.monotonic(), deepcopy(response))
                     return response
                 if method == "initialize":
                     return {
@@ -166,12 +188,13 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
                     )
                 ):
                     with self._tools_lock:
-                        cached = self._tools_cache.get(key)
-                        if cached and time.monotonic() - cached[1] <= 60.0:
+                        cached = self._tools_cache
+                        if cached and cached[0] == key and time.monotonic() - cached[1] <= 60.0:
                             return {**deepcopy(cached[2]), "id": req_id}
                     return _filter_stdio_tools_list(
                         {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(GeminiMcpIngress.TOOLS)}}, flags=flags
                     )
+                self._invalidate_tools()
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

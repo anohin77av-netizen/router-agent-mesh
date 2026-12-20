@@ -1117,15 +1117,18 @@ class RouterBusMcpServer:
                         data_part[key] = item[key]
                 if "release_after_turn" in item or "release_after_turn" in arguments:
                     data_part["release_after_turn"] = item.get("release_after_turn", arguments.get("release_after_turn"))
-                raw_read_tools = item.get("read_tools_mcp")
-                if raw_read_tools is None:
-                    raw_read_tools = arguments.get("read_tools_mcp")
-                if raw_read_tools is None:
-                    eff_allow_fs = item.get("allow_fs_read")
-                    if eff_allow_fs is None:
-                        eff_allow_fs = arguments.get("allow_fs_read", True)
-                    raw_read_tools = bool(eff_allow_fs)
-                data_part["read_tools_mcp"] = bool(raw_read_tools)
+                # A batch-wide restriction also applies to every child.
+                for flag in ("allow_fs_read", "read_tools_mcp"):
+                    for source in (arguments, item):
+                        if source.get(flag) is not None and type(source[flag]) is not bool:
+                            raise ValueError(f"{flag} must be a boolean")
+                allow_fs = arguments.get("allow_fs_read") is not False and item.get("allow_fs_read") is not False
+                if not allow_fs:
+                    data_part["allow_fs_read"] = False
+                data_part["read_tools_mcp"] = (
+                    allow_fs and arguments.get("read_tools_mcp") is not False
+                    and item.get("read_tools_mcp") is not False
+                )
                 wd_raw = item.get("watchdog") if item.get("watchdog") is not None else arguments.get("watchdog")
                 wd_cfg: dict[str, Any] = dict(wd_raw) if isinstance(wd_raw, dict) else {}
                 eff_idle = item.get("idle_timeout_s") if item.get("idle_timeout_s") is not None else arguments.get("idle_timeout_s")
