@@ -291,3 +291,24 @@ def test_bridge_worktree_path_injects_meta_without_changing_workspace_binding(tm
     meta = sent_body["params"]["_meta"]
     assert meta["worktree_path"] == str(wt.resolve())
     assert meta["workspace_id"] == "T_wt"
+
+
+def test_bridge_allowlist_reflects_post_init_flag_mutations():
+    bridge, _post = _make_bridge()
+    assert bridge._worker_tool_allowlist is None
+
+    bridge.board_only = True
+    assert bridge._worker_tool_allowlist is not None
+    assert "board_read" in bridge._worker_tool_allowlist
+    assert "code_slicer" not in bridge._worker_tool_allowlist
+
+    bridge.read_tools = True
+    assert bridge._worker_tool_allowlist is not None
+    assert "board_read" in bridge._worker_tool_allowlist
+    assert _ACP_WORKER_READ_TOOLS <= bridge._worker_tool_allowlist
+
+    bridge.board_only = False
+    assert bridge._worker_tool_allowlist == _ACP_WORKER_READ_TOOLS
+
+    bridge.read_tools = False
+    assert bridge._worker_tool_allowlist is None

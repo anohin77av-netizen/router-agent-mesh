@@ -77,20 +77,22 @@ class RouterBusMcpStdioBridge:
         self.board_only = bool(board_only)
         self.read_tools = bool(read_tools)
         self.worktree_path = Path(worktree_path) if worktree_path else None
-        if self.board_only and self.read_tools:
-            self._worker_tool_allowlist: frozenset[str] | None = _BOARD_INBOX_TOOLS | _ACP_WORKER_READ_TOOLS
-        elif self.board_only:
-            self._worker_tool_allowlist = _BOARD_INBOX_TOOLS
-        elif self.read_tools:
-            self._worker_tool_allowlist = _ACP_WORKER_READ_TOOLS
-        else:
-            self._worker_tool_allowlist = None
         if mcp_view not in VALID_VIEWS:
             raise ValueError("invalid MCP view")
         self.mcp_view = mcp_view
         self.pins = set(pins)
         self.hide_operator_only = bool(hide_operator_only)
         self.allowed_modules = tuple(m.strip() for m in allowed_modules if isinstance(m, str) and m.strip())
+
+    @property
+    def _worker_tool_allowlist(self) -> frozenset[str] | None:
+        if self.board_only and self.read_tools:
+            return _BOARD_INBOX_TOOLS | _ACP_WORKER_READ_TOOLS
+        if self.board_only:
+            return _BOARD_INBOX_TOOLS
+        if self.read_tools:
+            return _ACP_WORKER_READ_TOOLS
+        return None
 
     def _is_isolated_worktree(self, path: Path) -> bool:
         try:
@@ -187,12 +189,13 @@ class RouterBusMcpStdioBridge:
         tools = list(RouterBusMcpServer.TOOLS)
         if self.mcp_view == "minimal":
             tools.extend(RouterBusMcpServer.CONTROL_PLANE_TOOLS)
+        allowlist = self._worker_tool_allowlist
         visible = []
         for tool in tools:
             name = tool["name"]
             if not isinstance(name, str):
                 continue
-            if self._worker_tool_allowlist is not None and name not in self._worker_tool_allowlist:
+            if allowlist is not None and name not in allowlist:
                 continue
             module = "board" if name in _BOARD_INBOX_TOOLS else "tasks"
             if modules is not None and (not isinstance(modules, (list, tuple)) or module not in modules):
@@ -324,10 +327,11 @@ class RouterBusMcpStdioBridge:
         if method == "notifications/initialized":
             return None
 
-        if self._worker_tool_allowlist is not None and method == "tools/call":
+        allowlist = self._worker_tool_allowlist
+        if allowlist is not None and method == "tools/call":
             raw_params = frame.get("params")
             tool_name = str(raw_params.get("name") or "") if isinstance(raw_params, dict) else ""
-            if tool_name not in self._worker_tool_allowlist:
+            if tool_name not in allowlist:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -356,10 +360,10 @@ class RouterBusMcpStdioBridge:
                 method, resp, eff_view, self.pins, hide_operator_only=self.hide_operator_only,
             )
             result = resp.get("result")
-            if (self._worker_tool_allowlist is not None and method == "tools/list" and "error" not in resp
+            if (allowlist is not None and method == "tools/list" and "error" not in resp
                     and isinstance(result, dict) and isinstance(result.get("tools"), list)):
                 filtered = [t for t in result["tools"]
-                            if isinstance(t, dict) and t.get("name") in self._worker_tool_allowlist]
+                            if isinstance(t, dict) and t.get("name") in allowlist]
                 result = {**result, "tools": filtered}
                 if "count" in result:
                     result["count"] = len(filtered)
