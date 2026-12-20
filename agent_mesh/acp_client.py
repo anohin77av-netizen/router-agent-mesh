@@ -1190,6 +1190,8 @@ class AcpClient:
         on_update: Callable[[dict[str, Any]], None] | None = None,
         cancel_event: Any = None,
         persist_receipt: bool = True,
+        prolong_step_s: float = 0.0,
+        max_budget_s: float | None = None,
     ) -> dict[str, Any]:
         """Runs a single turn (session/prompt) and returns turn receipt."""
         if self.active_turn_id is not None:
@@ -1224,6 +1226,11 @@ class AcpClient:
         }
 
         effective_budget = turn_budget_s or self.turn_budget_s
+        eff_prolong = float(prolong_step_s) if prolong_step_s and prolong_step_s > 0.0 else 0.0
+        if eff_prolong > 0.0 and max_budget_s is not None:
+            hard_budget = min(3600.0, max(effective_budget, float(max_budget_s)))
+        else:
+            hard_budget = effective_budget
         op_id = f"op_prompt_{turn_id}"
         self.active_turn_id = turn_id
         audit_ctx = getattr(self, "_turn_audit_context", None)
@@ -1234,7 +1241,7 @@ class AcpClient:
         )
         if isinstance(self.guardian_client, GuardianControlClient):
             submit_res = self.guardian_client.submit_frame(
-                op_id, turn_id, frame, turn_budget_s=effective_budget
+                op_id, turn_id, frame, turn_budget_s=hard_budget
             )
         else:
             submit_res = self.guardian_client.submit_frame(op_id, turn_id, frame)
@@ -1243,6 +1250,8 @@ class AcpClient:
             raise AcpClientError("Guardian rejected the ACP prompt frame")
 
         deadline = turn_start + effective_budget
+        hard_deadline = turn_start + hard_budget
+        prolongations = 0
         final_result = None
         stop_reason = "unknown"
         cancel_requested = False
@@ -1250,6 +1259,15 @@ class AcpClient:
         iters = 0
         max_frames = 50
         next_inspect_at = 0.0
+
+        def _prolong_deadline() -> None:
+            nonlocal deadline, prolongations
+            if eff_prolong <= 0.0 or cancel_requested:
+                return
+            candidate = min(hard_deadline, time.monotonic() + eff_prolong)
+            if candidate > deadline:
+                deadline = candidate
+                prolongations += 1
 
         def _process_update(params: dict[str, Any]) -> None:
             event_sess_id = params.get("sessionId")
@@ -1283,6 +1301,16 @@ class AcpClient:
                     )
                 if on_update:
                     on_update(params)
+                upd_body = params.get("update", params)
+                if isinstance(upd_body, dict) and upd_body.get("sessionUpdate") in {
+                    "tool_call",
+                    "tool_call_update",
+                    "agent_message_chunk",
+                    "agent_thought_chunk",
+                    "usage_update",
+                    "plan",
+                }:
+                    _prolong_deadline()
 
         if self._pending_updates:
             pending = list(self._pending_updates)
@@ -1326,6 +1354,7 @@ class AcpClient:
                                 )
                             else:
                                 tool_resp = self._handle_callback(parsed)
+                                _prolong_deadline()
                             tool_op_id = f"op_cb_{parsed['id']}_{secrets.token_hex(4)}"
                             self.guardian_client.submit_frame(tool_op_id, turn_id, tool_resp)
                         # Notification update
@@ -1393,6 +1422,7 @@ class AcpClient:
             "turn_id": turn_id,
             "session_id": target_sess_id,
             "turn_index": self.turns_count,
+            "prolongations": prolongations,
             "elapsed_s": round(turn_elapsed, 4),
             "stop_reason": stop_reason,
             "result": final_result,

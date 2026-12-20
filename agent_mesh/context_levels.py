@@ -34,6 +34,9 @@ _LEAF_INVARIANT_HEADER = (
     "- MK1: Never run win32com/KOMPAS-3D in-process; isolate COM work in a child subprocess.\n"
     "- MK4: Depth=1 leaf; do not spawn or chain other external CLIs (return needs_clarification instead).\n"
     "- MK7: Never print or leak secrets, bearer tokens, or credentials in outputs or diffs.\n"
+    "- Reading & timeouts: Prefer targeted read tools (code_slicer/AST/search) over reading whole files; "
+    "if reading exceeds expectations, emit a brief progress notice ([READING_EXTEND] reading <target>, "
+    "taking additional time) so active-progress timeouts prolong instead of stalling.\n"
     "- Output: Return ONLY a valid JSON object matching "
     '{"status":"ok|error|needs_clarification","summary":"...","files_modified":[],"action_items":[],"data":{}}.'
 )
@@ -47,6 +50,9 @@ _ORCHESTRATOR_INVARIANT_HEADER = (
     "- MK6: Return canonical JSON envelope "
     '{"status":"ok|error|needs_clarification","summary":"...","files_modified":[],"action_items":[],"data":{}}.\n'
     "- MK7: Never print or leak secrets, tokens, or credentials in reports, logs, or diffs.\n"
+    "- Reading & timeouts: Prefer targeted read tools (code_slicer/AST/search) over reading whole files; "
+    "if reading exceeds expectations, emit a brief progress notice ([READING_EXTEND] reading <target>, "
+    "taking additional time) so active-progress timeouts prolong instead of stalling.\n"
     "- Channels: Prefer kompas-v6:8766 (code/AST/SDK/gates) and router-bus:4940 (Agent Mesh orchestration)."
 )
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -29,6 +30,35 @@ DEFAULT_FALLBACK_MATRIX = {
     "read_only": ("grok_acp", "claude_acp", "qwen_acp", "agy_acp", "codex_acp"),
     "code_edit": ("codex_acp", "claude_acp", "agy_acp", "grok_acp", "qwen_acp"),
 }
+
+DEFAULT_ACP_IDLE_TIMEOUT_S: float = 480.0
+MIN_ACP_WATCHDOG_IDLE_S: float = 420.0
+MAX_ACP_WATCHDOG_IDLE_S: float = 620.0
+DEFAULT_ACP_WATCHDOG_BY_PROFILE: dict[str, TurnWatchdogConfig] = {
+    "codex_acp": TurnWatchdogConfig(ttft_timeout_s=120.0, idle_timeout_s=600.0, keepalive_grace_s=120.0),
+    "agy_acp": TurnWatchdogConfig(ttft_timeout_s=120.0, idle_timeout_s=600.0, keepalive_grace_s=120.0),
+    "grok_acp": TurnWatchdogConfig(ttft_timeout_s=120.0, idle_timeout_s=540.0, keepalive_grace_s=120.0),
+    "claude_acp": TurnWatchdogConfig(ttft_timeout_s=90.0, idle_timeout_s=480.0, keepalive_grace_s=120.0),
+    "qwen_acp": TurnWatchdogConfig(ttft_timeout_s=90.0, idle_timeout_s=420.0, keepalive_grace_s=120.0),
+}
+
+
+def resolve_default_acp_watchdog(profile: str) -> TurnWatchdogConfig:
+    """Resolve per-profile default ACP watchdog (420-620 s idle stall budget)."""
+    base = DEFAULT_ACP_WATCHDOG_BY_PROFILE.get(
+        profile,
+        TurnWatchdogConfig(ttft_timeout_s=120.0, idle_timeout_s=DEFAULT_ACP_IDLE_TIMEOUT_S, keepalive_grace_s=120.0),
+    )
+    raw = os.environ.get("ACP_WATCHDOG_IDLE_TIMEOUT_S")
+    if raw:
+        try:
+            idle = float(raw)
+        except ValueError:
+            return base
+        if idle > 0:
+            clamped = max(MIN_ACP_WATCHDOG_IDLE_S, min(MAX_ACP_WATCHDOG_IDLE_S, idle))
+            return replace(base, idle_timeout_s=clamped)
+    return base
 
 
 def _task_dir(state_dir: Path, task_id: str) -> Path:
@@ -66,7 +96,7 @@ class WarmAcpDispatcher:
         key_factory: Callable[[str, bool], SessionPoolKey] | None = None,
         pool: AcpSessionPool | None = None, guard: AcpContractGuard | None = None,
         write_turn: Callable[[AcpTurnRequest], AcpTurnResult] | None = None,
-        watchdog: TurnWatchdogConfig = TurnWatchdogConfig(),
+        watchdog: TurnWatchdogConfig | None = None,
     ):
         self.state_dir = Path(state_dir).resolve()
         ws = workspace if workspace is not None else (repo_root if repo_root is not None else Path.cwd())
@@ -203,7 +233,6 @@ class WarmAcpDispatcher:
         if execute is None:
             raise PermissionError("Code edits require an authorized write_two_step executor")
         eff_workspace = Path(workspace).resolve() if workspace is not None else self.workspace
-        eff_watchdog = self.watchdog if watchdog is None else watchdog
         clean_mcp_servers = tuple(dict(s) for s in mcp_servers) if mcp_servers else ()
         clean_allowed_mcp_tools = tuple(str(t) for t in allowed_mcp_tools) if allowed_mcp_tools else ()
         clean_worker_owner = (
@@ -217,6 +246,9 @@ class WarmAcpDispatcher:
         for attempt, candidate in enumerate(profiles[:retry_budget + 1]):
             sid = session_id if attempt == 0 else None
             op = (eff_op if eff_op is not None else ("resume" if sid else "start")) if attempt == 0 else "start"
+            eff_watchdog = watchdog if watchdog is not None else (
+                self.watchdog if self.watchdog is not None else resolve_default_acp_watchdog(candidate)
+            )
             pool_key = self.key_factory(candidate, read_only)
             eff_owner = pool_key.owner_key
             if session_affinity_key:

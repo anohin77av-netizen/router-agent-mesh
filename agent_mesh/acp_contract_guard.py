@@ -139,6 +139,10 @@ _FORBIDDEN_WRITE_MODES: frozenset[str] = frozenset(
 )
 
 _LEADING_SLASH_CMD_RE = re.compile(r"^\s*(/[^\s]+)")
+_READING_EXTEND_RE = re.compile(
+    r"(\[READING_EXTEND\]|беру\s+время\s+на\s+чтение|taking\s+(?:more|additional)\s+time\s+to\s+read)",
+    re.IGNORECASE,
+)
 
 _FALLBACK_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}"),
@@ -299,11 +303,19 @@ class TurnTelemetryTracker:
             text = content.get("text") if isinstance(content, dict) else content
             if not text:
                 return
-            if self.config.suppress_repeated_status and isinstance(text, str) and len(text.strip()) >= 8:
+            is_reading_extend = isinstance(text, str) and bool(_READING_EXTEND_RE.search(text))
+            if (
+                not is_reading_extend
+                and self.config.suppress_repeated_status
+                and isinstance(text, str)
+                and len(text.strip()) >= 8
+            ):
                 status = hashlib.sha256(text.strip().encode()).digest()
                 if status == self._last_status:
                     return  # repeated chatter never holds the turn open: a looping model sounds like this
                 self._last_status = status
+            elif is_reading_extend:
+                self._last_status = None
         elif kind == "usage_update":
             used = update.get("used")
             if isinstance(used, int) and not isinstance(used, bool) and used > self._max_usage_used:
@@ -1354,13 +1366,21 @@ class AcpContractGuard:
                         else 0
                     )
                     try:
+                        rem_budget = remaining_budget()
+                        prolong_kwargs: dict[str, Any] = {}
+                        if rem_budget >= 10.0 and isinstance(client, AcpClient):
+                            prolong_kwargs = {
+                                "prolong_step_s": min(180.0, max(30.0, rem_budget * 0.5)),
+                                "max_budget_s": min(3600.0, max(req.deadline_s * 2.5, req.deadline_s + 600.0)),
+                            }
                         turn_receipt = client.prompt(
                             req.prompt,
                             session_id=active_sid,
-                            turn_budget_s=remaining_budget(),
+                            turn_budget_s=rem_budget,
                             on_update=_capture_update,
                             cancel_event=cancel_event,
                             **receipt_options,
+                            **prolong_kwargs,
                         )
                         if self.state_dir is not None:
                             audit_errors_after = int(getattr(client, "_audit_write_errors", 0))

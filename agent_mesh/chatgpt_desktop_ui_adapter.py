@@ -68,6 +68,12 @@ _UI_TEXT_RE = re.compile(
     r"|Temporary\s+chat"
     r"|Работайте\s+с\s+ChatGPT"
     r"|Над\s+чем\s+поработаем\?"
+    r"|Что\s+будем\s+создавать\?"
+    r"|Поручите\s+что\s+угодно"
+    r"|What\s+shall\s+we\s+build\?"
+    r"|Assign\s+anything"
+    r"|Место\s+выполнения"
+    r"|Изменить\s+разрешения"
     r"|GPT-\d+(?:\.\d+)?(?:\s+[A-Za-zА-Яа-яЁё0-9_-]+)*"
     r"|(?:Л[её]гкое|Среднее|Высокое|Быстрое|Light|Fast|Medium|High|Pro)"
     r"|ChatGPT\s+(?:сказал|said):?"
@@ -166,18 +172,32 @@ try {
         $r = $c.BoundingRectangle
         $ct = $c.ControlType.ProgrammaticName
         if ($ct -eq 'ControlType.Edit') {
-          if (-not $result.composer -and -not $c.IsOffscreen -and ([string]$c.Name -notmatch $addrBarRe)) {
-            $val = ''
-            try {
-              if ($c.IsValuePatternAvailable) {
-                $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-                $val = [string]$vp.Current.Value
+          if (-not $c.IsOffscreen -and ([string]$c.Name -notmatch $addrBarRe)) {
+            $isProse = ([string]$c.ClassName -match 'ProseMirror')
+            $replaceComposer = (-not $result.composer) -or ($isProse -and ([string]$result.composer.cls -notmatch 'ProseMirror'))
+            if ($replaceComposer) {
+              $val = ''
+              try {
+                $vp = $null
+                if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                  $val = [string]$vp.Current.Value
+                }
+              } catch { }
+              if ([string]::IsNullOrWhiteSpace($val)) {
+                try {
+                  $tp = $null
+                  if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+                    $val = [string]$tp.DocumentRange.GetText(-1)
+                  }
+                } catch { }
               }
-            } catch { }
-            $result.composer = [ordered]@{
-              name = [string]$c.Name
-              x = SafeInt $r.X; y = SafeInt $r.Y; w = SafeInt $r.Width; h = SafeInt $r.Height
-              value = $val
+              $val = $val -replace "^[\r\n]+|[\r\n]+$", ""
+              $result.composer = [ordered]@{
+                name = [string]$c.Name
+                cls = [string]$c.ClassName
+                x = SafeInt $r.X; y = SafeInt $r.Y; w = SafeInt $r.Width; h = SafeInt $r.Height
+                value = $val
+              }
             }
           }
         } elseif ($ct -in @('ControlType.Text', 'ControlType.ListItem', 'ControlType.Heading',
@@ -242,6 +262,18 @@ class ChatGptDriverError(UIAdapterError):
     """The UIA bridge returned an unusable payload."""
 
     code = "CHATGPT_DRIVER_ERROR"
+
+
+class ChatGptPromptNotInsertedError(ChatGptDriverError):
+    """Prompt paste/insertion did not land in the ChatGPT composer."""
+
+    code = "CHATGPT_PROMPT_NOT_INSERTED"
+
+
+class ChatGptSubmitFailedError(ChatGptDriverError):
+    """Prompt stayed in the composer after Enter and Send button attempts."""
+
+    code = "CHATGPT_SUBMIT_FAILED"
 
 
 # One duration part of a status label: "12s", "1 minute", "1 мин", "2h". Parts can be chained ("1m 5s").
@@ -908,6 +940,80 @@ class ChatGptDesktopUIAdapter:
         finally:
             self._busy.release()
 
+    def submit_desktop_chat(
+        self,
+        *,
+        workspace_id: str,
+        prompt: str,
+        new_chat: bool = False,
+        attachments: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Submit a prompt under the short UI lease and return metadata for async polling."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise UIAdapterError("prompt must be a non-empty string")
+        assert_safe_for_ui(prompt)
+        if not self._busy.acquire(blocking=False):
+            raise UILeaseBusyError("ChatGPT desktop UI roundtrip is already in progress")
+        try:
+            hwnd = self._require_window()
+            state = self._state(hwnd)
+            self._require_accessibility(state)
+            previous_texts = self._texts(state)
+            previous = extract_reply_texts(previous_texts, "")
+            attached = self._attach_all(hwnd, attachments)
+            self._submit(hwnd, prompt, keep_composer=bool(attached))
+            return {
+                "hwnd": int(hwnd),
+                "window_title": str(state.get("title") or ""),
+                "previous": previous,
+                "ready_before": _answer_ready_count(previous_texts),
+                "attached": attached,
+                "new_chat": bool(new_chat),
+                "workspace_id": workspace_id,
+            }
+        finally:
+            self._busy.release()
+
+    def await_desktop_chat_reply(
+        self,
+        *,
+        workspace_id: str,
+        hwnd: int,
+        window_title: str,
+        previous: str,
+        prompt: str,
+        ready_before: int = 0,
+        reply_timeout_s: float | None = None,
+        stable_ms: int | None = None,
+        attached: list[str] | None = None,
+        new_chat: bool = False,
+    ) -> dict[str, Any]:
+        """Passively poll for the stabilized reply without holding the UI input lease."""
+        timeout_s = float(self.default_reply_timeout_s if reply_timeout_s is None else reply_timeout_s)
+        stable = int(self.default_stable_ms if stable_ms is None else stable_ms)
+        reply = self._await_reply(
+            int(hwnd),
+            prompt,
+            previous,
+            ready_before=int(ready_before),
+            timeout_s=timeout_s,
+            stable_ms=stable,
+        )
+        result: dict[str, Any] = {
+            "ok": True,
+            "app": "chatgpt",
+            "surface": "desktop-ui",
+            "workspace_id": workspace_id,
+            "hwnd": int(hwnd),
+            "window_title": str(window_title or ""),
+            "reply": reply,
+        }
+        if new_chat:
+            result["new_chat"] = "ignored"
+        if attached:
+            result["attachments"] = list(attached)
+        return _redacted_reply(result)
+
     def read_desktop_chat(self, *, workspace_id: str) -> dict[str, Any]:
         if not self._busy.acquire(blocking=False):
             raise UILeaseBusyError("ChatGPT desktop UI roundtrip is already in progress")
@@ -980,6 +1086,13 @@ class ChatGptDesktopUIAdapter:
             names.append(Path(raw).name)
         return names
 
+    @staticmethod
+    def _find_send_button(state: dict[str, Any]) -> dict[str, Any] | None:
+        return Win32ChatGptDriver._find_button(
+            state,
+            ("отправить", "send", "отправить сообщение", "send prompt"),
+        )
+
     def _submit(self, hwnd: int, prompt: str, *, keep_composer: bool = False) -> None:
         state = self._state(hwnd)
         composer = state.get("composer") or {}
@@ -997,17 +1110,30 @@ class ChatGptDesktopUIAdapter:
             time.sleep(0.15)
         if len(prompt) >= _PASTE_THRESHOLD:
             self._driver.paste_text(prompt)
-            time.sleep(0.3)
+            time.sleep(0.35)
             if not self._composer_contains(hwnd, prompt):
                 if keep_composer:
                     # Clearing here would delete the attached chips: fail loudly instead.
-                    raise ChatGptDriverError(
-                        "CHATGPT_PASTE_FAILED: long prompt did not land while attachments are attached"
+                    raise ChatGptPromptNotInsertedError(
+                        "CHATGPT_PROMPT_NOT_INSERTED: long prompt did not land while attachments are attached"
                     )
-                # Paste did not land: fall back to per-character typing once.
+                # Retry paste once after refocusing and clicking composer.
+                self._ensure_focus(hwnd, action="paste-retry")
+                self._driver.click(cx, cy)
+                time.sleep(0.15)
                 self._driver.clear_composer()
                 time.sleep(0.15)
-                self._driver.type_text(prompt)
+                self._driver.paste_text(prompt)
+                time.sleep(0.35)
+                if not self._composer_contains(hwnd, prompt):
+                    if len(prompt) < 1200:
+                        self._driver.clear_composer()
+                        time.sleep(0.15)
+                        self._driver.type_text(prompt)
+                    else:
+                        raise ChatGptPromptNotInsertedError(
+                            "CHATGPT_PROMPT_NOT_INSERTED: prompt did not land in the ChatGPT composer after paste retry"
+                        )
         else:
             self._driver.type_text(prompt)
         time.sleep(0.25)
@@ -1015,10 +1141,24 @@ class ChatGptDesktopUIAdapter:
         self._driver.press_enter()
         time.sleep(0.4)
         if self._composer_still_holds(hwnd, prompt):
-            # Enter is occasionally swallowed when the page takes focus back; a second
-            # Enter after re-activation is the deterministic fallback.
-            self._ensure_focus(hwnd, action="send-fallback")
-            self._driver.press_enter()
+            fresh = self._state(hwnd)
+            send_btn = self._find_send_button(fresh)
+            if send_btn is not None and int(send_btn.get("w") or 0) > 0 and int(send_btn.get("h") or 0) > 0:
+                self._ensure_focus(hwnd, action="send-button")
+                self._driver.click(
+                    int(send_btn["x"]) + int(send_btn["w"]) // 2,
+                    int(send_btn["y"]) + int(send_btn["h"]) // 2,
+                )
+            else:
+                # Enter is occasionally swallowed when the page takes focus back; a second
+                # Enter after re-activation is the deterministic fallback.
+                self._ensure_focus(hwnd, action="send-fallback")
+                self._driver.press_enter()
+            time.sleep(0.4)
+            if self._composer_still_holds(hwnd, prompt):
+                raise ChatGptSubmitFailedError(
+                    "CHATGPT_SUBMIT_FAILED: prompt remained in composer after Enter and Send button click"
+                )
 
     def _composer_text(self, hwnd: int) -> str:
         try:
@@ -1029,7 +1169,15 @@ class ChatGptDesktopUIAdapter:
 
     def _composer_contains(self, hwnd: int, text: str) -> bool:
         value = self._composer_text(hwnd)
-        return bool(value.strip()) and _norm(value) == _norm(text)
+        norm_val = _norm(value)
+        norm_txt = _norm(text)
+        if not norm_val or not norm_txt:
+            return False
+        if norm_val == norm_txt:
+            return True
+        if len(norm_txt) >= 200 and len(norm_val) >= int(len(norm_txt) * 0.8):
+            return norm_val.startswith(norm_txt[:60]) and norm_val.endswith(norm_txt[-40:])
+        return False
 
     def _composer_still_holds(self, hwnd: int, prompt: str) -> bool:
         return self._composer_contains(hwnd, prompt)

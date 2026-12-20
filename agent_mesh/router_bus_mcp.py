@@ -87,6 +87,9 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                 "session_id": {"type": "string"},
                 "reasoning_effort": {"type": "string", "enum": ["none", "low", "medium", "high", "xhigh", "max"]},
                 "deadline_s": {"type": "number", "minimum": 5, "maximum": 3600, "default": 120},
+                "idle_timeout_s": {"type": "number", "minimum": 30, "maximum": 620, "description": "ACP watchdog idle stall limit in seconds (default 420-600 by profile)"},
+                "ttft_timeout_s": {"type": "number", "minimum": 15, "maximum": 600},
+                "watchdog": {"type": "object", "description": "Optional explicit TurnWatchdogConfig overrides"},
                 "board_mcp": {"type": "boolean", "default": False},
                 "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                 "feedback_envelope": {"type": "boolean", "default": False},
@@ -106,6 +109,9 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                             "session_id": {"type": "string"},
                             "reasoning_effort": {"type": "string"},
                             "deadline_s": {"type": "number"},
+                            "idle_timeout_s": {"type": "number", "minimum": 30, "maximum": 620},
+                            "ttft_timeout_s": {"type": "number", "minimum": 15, "maximum": 600},
+                            "watchdog": {"type": "object"},
                             "board_mcp": {"type": "boolean"},
                             "allow_fs_read": {"type": "boolean", "description": "Allow ACP read-only filesystem callbacks (default true; set false for zero-FS tasks)"},
                         },
@@ -1091,6 +1097,16 @@ class RouterBusMcpServer:
                 for key in ("worktree_path", "operation", "session_id", "reasoning_effort", "deadline_s", "board_mcp", "fallback_profiles", "allow_fs_read"):
                     if item.get(key) is not None:
                         data_part[key] = item[key]
+                wd_raw = item.get("watchdog") if item.get("watchdog") is not None else arguments.get("watchdog")
+                wd_cfg: dict[str, Any] = dict(wd_raw) if isinstance(wd_raw, dict) else {}
+                eff_idle = item.get("idle_timeout_s") if item.get("idle_timeout_s") is not None else arguments.get("idle_timeout_s")
+                eff_ttft = item.get("ttft_timeout_s") if item.get("ttft_timeout_s") is not None else arguments.get("ttft_timeout_s")
+                if eff_idle is not None:
+                    wd_cfg["idle_timeout_s"] = float(eff_idle)
+                if eff_ttft is not None:
+                    wd_cfg["ttft_timeout_s"] = float(eff_ttft)
+                if wd_cfg:
+                    data_part["watchdog"] = wd_cfg
                 rpc_meta: dict[str, Any] = {"delegationDepth": next_depth, "ownerId": caller_owner}
                 if root_convo:
                     rpc_meta["root_conversation_id"] = root_convo

@@ -167,6 +167,7 @@ def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path, monkeypat
                     "prompt": "Write add(a,b)",
                     "repair_feedback": "Handle ints",
                     "app": "chatgpt",
+                    "wait": True,
                 },
             },
         },
@@ -179,6 +180,112 @@ def test_desktop_author_to_worktree_chatgpt_sync_and_missing(tmp_path, monkeypat
     assert (wt / "mod.py").read_text(encoding="utf-8").strip() == "def add(a, b):\n    return a + b"
     sent_prompt = mock_gpt.ask_desktop_chat.call_args.kwargs["prompt"]
     assert "Handle ints" in sent_prompt
+
+
+def test_desktop_author_to_worktree_defaults_async_chatgpt_split_lease_and_fail_fast(tmp_path, monkeypatch):
+    from agent_mesh.chatgpt_desktop_ui_adapter import ChatGptPromptNotInsertedError
+
+    ws = tmp_path / "ws"
+    wt = ws / ".worktrees" / "T_gpt_async"
+    ws.mkdir()
+    wt.mkdir(parents=True)
+    adapter = HandoffAdapter(workspace=ws, state_dir=tmp_path / "state")
+    reg = ScopedTokenRegistry({"operator": "op"})
+
+    class _SplitGpt:
+        def __init__(self) -> None:
+            self.submitted = []
+            self.awaited = []
+
+        def submit_desktop_chat(self, *, workspace_id, prompt, new_chat=False, attachments=None):
+            self.submitted.append((workspace_id, prompt, new_chat, attachments))
+            return {
+                "hwnd": 77,
+                "window_title": "ChatGPT",
+                "previous": "",
+                "ready_before": 0,
+                "attached": [],
+                "new_chat": new_chat,
+            }
+
+        def await_desktop_chat_reply(self, **kwargs):
+            self.awaited.append(kwargs)
+            return {"ok": True, "reply": "```python\ndef mul(a, b):\n    return a * b\n```"}
+
+        def ask_desktop_chat(self, **kwargs):
+            raise AssertionError("split-lease must avoid ask_desktop_chat")
+
+    gpt = _SplitGpt()
+    ingress = GeminiMcpIngress(adapter, token_registry=reg, chatgpt_ui_adapter=gpt)
+    tools = ingress.handle_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}, authorization="Bearer op")
+    dt_tool = next(t for t in tools["result"]["tools"] if t["name"] == "desktop_author_to_worktree")
+    assert dt_tool["inputSchema"]["properties"]["wait"]["default"] is False
+
+    # Omitting wait must default to async split-lease.
+    resp = ingress.handle_rpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_author_to_worktree",
+                "arguments": {
+                    "workspace_id": "ws1",
+                    "worktree_path": str(wt),
+                    "target_rel_path": "mul.py",
+                    "prompt": "Write mul(a,b)",
+                    "app": "chatgpt",
+                },
+            },
+        },
+        authorization="Bearer op",
+    )
+    job = json.loads(resp["result"]["content"][0]["text"])
+    assert job["mode"] == "async" and job["app"] == "chatgpt"
+    assert len(gpt.submitted) == 1
+
+    done_resp = ingress.handle_rpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "get_desktop_job", "arguments": {"workspace_id": "ws1", "job_id": job["job_id"], "wait_s": 5.0}},
+        },
+        authorization="Bearer op",
+    )
+    done = json.loads(done_resp["result"]["content"][0]["text"])
+    assert done["status"] == "completed"
+    assert (wt / "mul.py").read_text(encoding="utf-8").strip() == "def mul(a, b):\n    return a * b"
+    assert len(gpt.awaited) == 1
+
+    # Fail-fast synchronously on CHATGPT_PROMPT_NOT_INSERTED even when wait=False.
+    class _FailInsertGpt:
+        def submit_desktop_chat(self, **kwargs):
+            raise ChatGptPromptNotInsertedError("CHATGPT_PROMPT_NOT_INSERTED: failed")
+
+        def await_desktop_chat_reply(self, **kwargs):
+            raise AssertionError("must not poll after failed submit")
+
+    ingress_fail = GeminiMcpIngress(adapter, token_registry=reg, chatgpt_ui_adapter=_FailInsertGpt())
+    fail_resp = ingress_fail.handle_rpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_author_to_worktree",
+                "arguments": {
+                    "workspace_id": "ws1",
+                    "worktree_path": str(wt),
+                    "target_rel_path": "x.py",
+                    "prompt": "Write x",
+                    "app": "chatgpt",
+                },
+            },
+        },
+        authorization="Bearer op",
+    )
+    assert fail_resp["error"]["data"]["error_code"] == "CHATGPT_PROMPT_NOT_INSERTED"
 
 
 def test_dispatch_lifecycle_records_canonical_acp_and_pipeline_ids(tmp_path):

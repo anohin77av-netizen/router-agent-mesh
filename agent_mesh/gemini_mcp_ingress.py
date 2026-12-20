@@ -438,6 +438,7 @@ class GeminiMcpIngress:
                     "new_chat": {"type": "boolean", "default": False},
                     "reply_timeout_s": {"type": "number", "default": 90.0, "maximum": 300.0},
                     "stable_ms": {"type": "integer", "default": 1500},
+                    "wait": {"type": "boolean", "default": True},
                     "attachments": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -474,7 +475,8 @@ class GeminiMcpIngress:
             "name": "desktop_author_to_worktree",
             "description": (
                 "Generate code via Qwen Desktop CDP, Gemini Desktop UI, or ChatGPT Desktop UI and safely "
-                "extract+stage it into an isolated worktree with MK1 COM and MK7 secret checks."
+                "extract+stage it into an isolated worktree with MK1 COM and MK7 secret checks. "
+                "Defaults to wait=false (async split-lease + get_desktop_job) to avoid the 3m0s MCP call deadline."
             ),
             "inputSchema": {
                 "type": "object",
@@ -494,7 +496,7 @@ class GeminiMcpIngress:
                     "title_prefix": {"type": "string", "default": DEFAULT_CHAT_PREFIX},
                     "reply_timeout_s": {"type": "number", "default": 180.0, "maximum": 300.0},
                     "stable_ms": {"type": "integer", "default": 1800},
-                    "wait": {"type": "boolean", "default": True},
+                    "wait": {"type": "boolean", "default": False},
                 },
                 "required": ["workspace_id", "worktree_path", "target_rel_path", "prompt"],
             },
@@ -1126,6 +1128,7 @@ class GeminiMcpIngress:
         model: str = DEFAULT_QWEN_MODEL,
         title_prefix: str = DEFAULT_CHAT_PREFIX,
         stage_spec: dict[str, Any] | None = None,
+        attachments: list[str] | None = None,
     ) -> dict[str, Any]:
         job_id = f"djob-{secrets.token_hex(6)}"
         done_event = threading.Event()
@@ -1144,7 +1147,18 @@ class GeminiMcpIngress:
                 err = UIAdapterError("ChatGPT Desktop UI adapter is not configured")
                 err.code = "CHATGPT_UNAVAILABLE"
                 raise err
-            use_split_lease = False
+            submit_fn = getattr(chatgpt_adapter, "submit_desktop_chat", None)
+            await_fn = getattr(chatgpt_adapter, "await_desktop_chat_reply", None)
+            if callable(submit_fn) and callable(await_fn):
+                cand = submit_fn(
+                    workspace_id=workspace_id,
+                    prompt=prompt,
+                    new_chat=new_chat,
+                    attachments=attachments,
+                )
+                if isinstance(cand, dict) and "hwnd" in cand:
+                    submit_meta = cand
+                    use_split_lease = True
         else:
             submit_fn = getattr(self.desktop_ui_adapter, "submit_desktop_chat", None)
             await_fn = getattr(self.desktop_ui_adapter, "await_desktop_chat_reply", None)
@@ -1189,13 +1203,28 @@ class GeminiMcpIngress:
                             model=model,
                         )
                 elif app == "chatgpt":
-                    res = chatgpt_adapter.ask_desktop_chat(
-                        workspace_id=workspace_id,
-                        prompt=prompt,
-                        new_chat=new_chat,
-                        reply_timeout_s=reply_timeout_s,
-                        stable_ms=stable_ms,
-                    )
+                    if use_split_lease:
+                        res = chatgpt_adapter.await_desktop_chat_reply(
+                            workspace_id=workspace_id,
+                            hwnd=submit_meta["hwnd"],
+                            window_title=submit_meta.get("window_title") or "",
+                            previous=submit_meta.get("previous") or "",
+                            prompt=prompt,
+                            ready_before=int(submit_meta.get("ready_before") or 0),
+                            reply_timeout_s=reply_timeout_s,
+                            stable_ms=stable_ms,
+                            attached=submit_meta.get("attached"),
+                            new_chat=bool(submit_meta.get("new_chat", new_chat)),
+                        )
+                    else:
+                        res = chatgpt_adapter.ask_desktop_chat(
+                            workspace_id=workspace_id,
+                            prompt=prompt,
+                            new_chat=new_chat,
+                            reply_timeout_s=reply_timeout_s,
+                            stable_ms=stable_ms,
+                            **({"attachments": attachments} if attachments is not None else {}),
+                        )
                 else:
                     if use_split_lease:
                         res = self.desktop_ui_adapter.await_desktop_chat_reply(
@@ -1387,7 +1416,7 @@ class GeminiMcpIngress:
                 f"{prepared_prompt}\n\n--- CLI VERIFICATION FEEDBACK TO FIX ---\n{redact_secrets(feedback)}"
             )
         new_chat = bool(args.get("new_chat", False))
-        wait = bool(args.get("wait", True))
+        wait = bool(args.get("wait", False))
         model = str(args.get("model") or DEFAULT_QWEN_MODEL).strip() or DEFAULT_QWEN_MODEL
         title_prefix = str(args.get("title_prefix") or DEFAULT_CHAT_PREFIX).strip() or DEFAULT_CHAT_PREFIX
         stage_spec = {
@@ -1522,8 +1551,18 @@ class GeminiMcpIngress:
             return self._rpc_err(req_id, -32602, "stable_ms must be within [50, 30000]")
         wait = bool(args.get("wait", True))
         try:
-            if name in {"ask_desktop_gemini_ui", "ask_desktop_qwen_ui"} and not wait:
-                app = "gemini" if name == "ask_desktop_gemini_ui" else "qwen"
+            if name in {"ask_desktop_gemini_ui", "ask_desktop_qwen_ui", "ask_desktop_chatgpt_ui"} and not wait:
+                if name == "ask_desktop_chatgpt_ui":
+                    attachments = args.get("attachments")
+                    if attachments is not None and (
+                        not isinstance(attachments, list)
+                        or not all(isinstance(item, str) for item in attachments)
+                    ):
+                        return self._rpc_err(req_id, -32602, "attachments must be a list of paths")
+                    app = "chatgpt"
+                else:
+                    attachments = None
+                    app = "gemini" if name == "ask_desktop_gemini_ui" else "qwen"
                 model = str(args.get("model") or DEFAULT_QWEN_MODEL).strip() or DEFAULT_QWEN_MODEL
                 title_prefix = str(args.get("title_prefix") or DEFAULT_CHAT_PREFIX).strip() or DEFAULT_CHAT_PREFIX
                 return self._tool_result(
@@ -1537,6 +1576,7 @@ class GeminiMcpIngress:
                         stable_ms=stable_ms,
                         model=model,
                         title_prefix=title_prefix,
+                        attachments=attachments,
                     ),
                 )
             if name == "ask_desktop_gemini_ui":
