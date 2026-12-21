@@ -62,37 +62,54 @@ _SNAPSHOT_HASH_MAX_BYTES = 2_097_152
 _WorktreeSnapshot = tuple[str, str, tuple[tuple[str, str], ...], str]
 
 
-def _parse_porcelain_z(stdout: str) -> list[tuple[str, str]]:
-    """Parse `git status --porcelain -z` into (status, rel_path) entries (rename sources included)."""
+_HEAD_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _parse_porcelain_v2_z(stdout: str) -> tuple[str | None, list[tuple[str, str]]]:
+    """Parse `git status --porcelain=v2 --branch -z` into (head_oid, entries)."""
+    head_oid: str | None = None
     entries: list[tuple[str, str]] = []
     tokens = stdout.split("\0")
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         i += 1
-        if len(tok) < 4:
+        if not tok:
             continue
-        status, path = tok[:2], tok[3:]
-        entries.append((status, path))
-        if "R" in status or "C" in status:
+        if tok.startswith("# "):
+            if tok.startswith("# branch.oid "):
+                oid = tok[13:].strip()
+                if _HEAD_OID_RE.fullmatch(oid):
+                    head_oid = oid
+            continue
+        if tok.startswith("1 "):
+            parts = tok.split(" ", 8)
+            if len(parts) == 9:
+                entries.append((f"1:{parts[1]}:{parts[2]}", parts[8]))
+        elif tok.startswith("2 "):
+            parts = tok.split(" ", 9)
+            if len(parts) == 10:
+                entries.append((f"2:{parts[1]}:{parts[2]}", parts[9]))
             if i < len(tokens) and tokens[i]:
                 entries.append(("<-", tokens[i]))
             i += 1
-    return entries
+        elif tok.startswith("u "):
+            parts = tok.split(" ", 10)
+            if len(parts) == 11:
+                entries.append((f"u:{parts[1]}:{parts[2]}", parts[10]))
+        elif tok.startswith("? "):
+            entries.append(("??", tok[2:]))
+        elif tok.startswith("! "):
+            continue
+    return head_oid, entries
 
 
 def _snapshot_worktree_state(worktree_path: str) -> _WorktreeSnapshot | None:
-    """Fail-closed snapshot of a git worktree: porcelain status + per-dirty-file content digests."""
+    """Fail-closed snapshot of a git worktree: HEAD + porcelain=v2 status + content digests."""
     try:
         wt = Path(worktree_path).expanduser().resolve()
-        head = subprocess.run(
-            ["git", "-C", str(wt), "rev-parse", "--verify", "HEAD"],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=5.0, check=False,
-        )
-        if head.returncode or not re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?", head.stdout.strip()):
-            return None
         proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+            ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain=v2", "--branch", "-z", "-uall"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -105,9 +122,14 @@ def _snapshot_worktree_state(worktree_path: str) -> _WorktreeSnapshot | None:
         return None
     if proc.returncode != 0:
         return None
+    head_oid, entries = _parse_porcelain_v2_z(proc.stdout)
+    if head_oid is None:
+        return None
     file_digests: dict[str, str] = {}
-    for status, rel in _parse_porcelain_z(proc.stdout):
-        if status == "<-" or "D" in status:
+    for status, rel in entries:
+        if status == "<-":
+            continue
+        if status.startswith(("1:", "2:", "u:")) and "D" in status.split(":", 2)[1]:
             continue
         try:
             target = (wt / rel).resolve()
@@ -123,13 +145,13 @@ def _snapshot_worktree_state(worktree_path: str) -> _WorktreeSnapshot | None:
                 file_digests[rel] = f"stat:{st.st_mtime_ns}:{st.st_size}"
         except (OSError, RuntimeError, ValueError):
             file_digests[rel] = "stat_err"
-    return (str(wt), proc.stdout, tuple(sorted(file_digests.items())), head.stdout.strip().decode("ascii"))
+    return (str(wt), proc.stdout, tuple(sorted(file_digests.items())), head_oid)
 
 
 def _diff_worktree_snapshots(before: _WorktreeSnapshot, after: _WorktreeSnapshot) -> tuple[str, ...]:
     """Relative paths added/deleted/status-changed/content-modified between two snapshots."""
-    st_before = {p: s for s, p in _parse_porcelain_z(before[1])}
-    st_after = {p: s for s, p in _parse_porcelain_z(after[1])}
+    st_before = {p: s for s, p in _parse_porcelain_v2_z(before[1])[1]}
+    st_after = {p: s for s, p in _parse_porcelain_v2_z(after[1])[1]}
     dg_before = dict(before[2])
     dg_after = dict(after[2])
     changed = {p for p in st_before.keys() | st_after.keys() if st_before.get(p) != st_after.get(p)}
