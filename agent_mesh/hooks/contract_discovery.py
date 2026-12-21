@@ -13,6 +13,7 @@ from ..contracts.capability_catalog import CapabilityCatalog, CapabilityRecord, 
 from ..contracts.catalog_loader import compute_catalog_digest
 from .contract_builders import (
     MAX_INLINE_SCHEMA_ITEMS,
+    TASK_TOOLS,
     _build_meta_tools,
     _compact_summary,
     _normalize_allowed_modules,
@@ -276,6 +277,7 @@ def catalog_index(
     hop_depth: int = 0,
     module: str | None = None,
     query: str | None = None,
+    task_kind: str | None = None,
     effect: str | None = None,
     include_schemas: bool = False,
     max_inline_schemas: int = MAX_INLINE_SCHEMA_ITEMS,
@@ -288,6 +290,8 @@ def catalog_index(
     session_id: str | None = None,
 ) -> dict[str, Any]:
     """Level-2 meta-method: 1-line index of allowed capabilities (optional inline schemas when <= max_inline_schemas)."""
+    if task_kind is not None and (not isinstance(task_kind, str) or task_kind not in TASK_TOOLS):
+        raise ContractHookRejection(-32602, "INVALID_TASK_KIND", "Unknown task_kind")
     if not isinstance(include_schemas, bool):
         raise ContractHookRejection(
             -32602,
@@ -375,6 +379,8 @@ def catalog_index(
         if eff_scopes is not None and not set(rec.principal_scope.required_scopes).issubset(
             eff_scopes
         ):
+            continue
+        if task_kind is not None and rec.name_mapping.canonical_id not in TASK_TOOLS[task_kind]:
             continue
         if query_norm is not None:
             haystack = " ".join(

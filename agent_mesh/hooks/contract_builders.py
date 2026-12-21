@@ -128,6 +128,19 @@ def _compact_summary(description: str, *, max_words: int = 10, max_chars: int = 
 MAX_INLINE_SCHEMA_ITEMS: int = 3
 
 
+# Suggestions only. The caller still passes all scope, module and stage filters.
+TASK_TOOLS = {
+    "search": ("code.universal.search", "code.ast.search", "code.source.slice"),
+    "symbol": ("code.ast.search", "code.lsp.navigate", "code.source.slice"),
+    "test": ("workspace.fact.probe", "code.tests.run"),
+    "review": ("code.anomaly.check", "config.anomaly.check", "sql.anomaly.check"),
+    "edit": ("code.write.preview", "code.write.commit"),
+    "sdk": ("code.sdk.search", "code.ai_sdk.search", "code.sdk.reuse_check"),
+    "cad": ("cad.kompas.search", "cad.kompas.snapshot", "cad.kompas.assembly_tree"),
+    "delegate": ("ops.cli.agent_bridge", "mesh.agent.handoff_envelope", "mesh.cli.anomaly_check"),
+}
+
+
 def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
     valid_effects = [e.value for e in EffectClass if e != EffectClass.DISABLED]
     tools: list[dict[str, Any]] = [
@@ -146,6 +159,8 @@ def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
                 "additionalProperties": False,
                 "properties": {
                     "module": {"type": "string", "enum": sorted(VALID_CAPABILITY_MODULES)},
+                    "task_kind": {"type": "string", "enum": sorted(TASK_TOOLS),
+                                  "description": "Shortlist for one task. Omit for all allowed capabilities."},
                     "query": {"type": "string", "maxLength": 128},
                     "effect": {"type": "string", "enum": valid_effects},
                     "include_schemas": {

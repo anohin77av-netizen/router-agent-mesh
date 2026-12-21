@@ -365,6 +365,7 @@ class GatewayContractHook(_PolicyReloadMixin, _StageKitBridgeMixin, _Idempotency
         session_id: str | None = None,
         module: str | None = None,
         query: str | None = None,
+        task_kind: str | None = None,
         effect: str | None = None,
         include_schemas: bool = False,
     ) -> dict[str, Any]:
@@ -383,6 +384,7 @@ class GatewayContractHook(_PolicyReloadMixin, _StageKitBridgeMixin, _Idempotency
             hop_depth=hop_depth,
             module=module,
             query=query,
+            task_kind=task_kind,
             effect=effect,
             include_schemas=include_schemas,
             modular_adapters_enabled=snap.modular_adapters_enabled,

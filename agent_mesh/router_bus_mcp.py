@@ -560,7 +560,7 @@ class RouterBusMcpServer:
         contract_hook: Any = None,
     ) -> None:
         self._view = os.getenv("MESH_MCP_VIEW", "full").strip().lower()
-        if self._view not in mcp_view.VALID_VIEWS:
+        if self._view not in mcp_view.VALID_VIEWS and self._view != "virtual":
             raise ValueError("invalid MESH_MCP_VIEW")
         self._hide_operator_only = os.getenv("MESH_MCP_HIDE_OPERATOR_ONLY", "").strip().lower() in {
             "1",
@@ -1480,6 +1480,23 @@ class RouterBusMcpServer:
         root_conversation_id: Optional[str] = None,
         tool_call_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        if self._view == "virtual" and isinstance(request, dict):
+            from .virtual_tools import route
+            return route(request, self._handle_rpc, self._pins, authorization=authorization,
+                         hop_token=hop_token, root_conversation_id=root_conversation_id,
+                         tool_call_id=tool_call_id)
+        return self._handle_rpc(request, authorization=authorization, hop_token=hop_token,
+                                root_conversation_id=root_conversation_id, tool_call_id=tool_call_id)
+
+    def _handle_rpc(
+        self,
+        request: Any,
+        *,
+        authorization: Optional[str] = None,
+        hop_token: Optional[str] = None,
+        root_conversation_id: Optional[str] = None,
+        tool_call_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         if not isinstance(request, dict):
             return {
                 "jsonrpc": "2.0",
@@ -1576,7 +1593,7 @@ class RouterBusMcpServer:
                             tools[tool["name"]] = tool
             listed = (
                 list(tools.values())
-                if self._view == "full"
+                if self._view in {"full", "virtual"}
                 else mcp_view.selected_tools(
                     tools,
                     self._pins,

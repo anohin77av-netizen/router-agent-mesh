@@ -220,6 +220,7 @@ class ContractDispatchContext:
     caller: str = ""
     stage_agent_id: str = ""
     modular_adapters_enabled: bool = False
+    assigned_checks: tuple[tuple[str, str | None], ...] = ()
 
 
 DispatchPlan = ContractDispatchContext

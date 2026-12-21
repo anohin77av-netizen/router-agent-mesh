@@ -464,7 +464,7 @@ class StatelessReadOnlyAdapter:
             if "network:egress" not in plan.principal_scopes:
                 raise ContractHookRejection(-32002, "INSUFFICIENT_SCOPE", "Web egress requires network:egress scope")
 
-        if name in {"workspace_fact_probe", "probe_fact"}:
+        if name == "workspace_fact_probe":
             outgoing: Mapping[str, Any] = _bind_workspace_fact_probe_args(plan, arguments)
         elif name in {"universal_code_search", "code_slicer", "router_ast_search"}:
             outgoing = _bind_worktree_read_args(name, plan, arguments)
@@ -487,10 +487,10 @@ class StatelessReadOnlyAdapter:
             payload = source
         else:
             payload = self.client.artifact_payload(source)
-        if name in {"workspace_fact_probe", "probe_fact", "universal_code_search", "code_slicer"}:
+        if name in {"workspace_fact_probe", "universal_code_search", "code_slicer"}:
             _verify_worktree_response(name, plan, payload)
         result = nonprocess_result(payload)
-        if name in {"workspace_fact_probe", "probe_fact"} and str(payload.get("status", "")).lower() == "unavailable":
+        if name == "workspace_fact_probe" and str(payload.get("status", "")).lower() == "unavailable":
             result["verification_result"] = {"disposition": "INCOMPLETE", "reason": "TESTS_CACHE_UNAVAILABLE"}
         return publish_result(self.client, capability, source, result)
 

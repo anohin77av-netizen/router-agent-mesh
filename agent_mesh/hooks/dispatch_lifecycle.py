@@ -380,6 +380,11 @@ class DispatchLifecycleMixin:
                     worktree_path=worktree_path,
                 )
 
+        assigned_checks: tuple[tuple[str, str | None], ...] = ()
+        if cap is not None and cap.effect == EffectClass.WRITE_TWO_STEP and canonical_id == "code.write.commit":
+            from .check_plan import bind_checks
+            assigned_checks = bind_checks(worktree_path, self.worktree_verifier)
+
         # Serialize same-(workspace_id, idempotency_key) calls so idempotent pre-check
         # executes strictly BEFORE permit redemption without cross-key contention.
         stripe_lock = self._idempotency_stripe_lock(workspace_id, idempotency_key)
@@ -719,6 +724,7 @@ class DispatchLifecycleMixin:
                     root_conversation_id=root_conversation_id,
                     caller=caller,
                     stage_agent_id=eff_stage_caller,
+                    assigned_checks=assigned_checks,
                 )
 
     def authorize_cancel(
@@ -1095,15 +1101,21 @@ class DispatchLifecycleMixin:
             and ctx.capability is not None and ctx.capability.effect == EffectClass.WRITE_TWO_STEP
             and ctx.worktree_path
         ):
-            wt_decision = self.worktree_verifier.verify(
-                ctx.worktree_path,
-                metadata={
-                    "correlation_id": ctx.correlation_id,
-                    "task_id": ctx.ledger_task_id,
-                    "attempt_id": ctx.attempt_id,
-                    "root_conversation_id": ctx.root_conversation_id,
-                },
-            )
+            verification_meta = {
+                "correlation_id": ctx.correlation_id,
+                "task_id": ctx.ledger_task_id,
+                "attempt_id": ctx.attempt_id,
+                "root_conversation_id": ctx.root_conversation_id,
+            }
+            if ctx.assigned_checks:
+                wt_decision = self.worktree_verifier.verify_plan(
+                    ctx.worktree_path, ctx.assigned_checks, metadata=verification_meta,
+                )
+            else:
+                wt_decision = self.worktree_verifier.verify(ctx.worktree_path, metadata=verification_meta)
+        if ctx.assigned_checks and wt_decision is None and not (error or cancel_requested or timed_out or kompas_busy) and raw_exit_code == 0:
+            from ..adapters.worktree_verifier import _WorktreeObservation
+            wt_decision = _WorktreeObservation().decide("INCOMPLETE", "CHECK_VERIFIER_UNAVAILABLE")
         egress_report: Any = None
         if (
             self.post_run_filter is not None

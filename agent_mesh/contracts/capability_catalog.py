@@ -354,6 +354,8 @@ class CapabilityCatalog(BaseModel):
             for name in candidates:
                 if not name:
                     continue
+                if name == "probe_fact" and cid == "workspace.fact.probe":
+                    raise CatalogConflictError("probe_fact is a separate software probe; rebuild the WP3 catalog")
                 owner = seen.get(name)
                 if owner is not None and owner != cid:
                     raise CatalogConflictError(

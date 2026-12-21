@@ -43,6 +43,7 @@ class WorktreeVerificationDecision:
     missing_evidence_fields: tuple[str, ...]
     reasons: tuple[str, ...]
     tests_cache_status: str
+    check_receipts: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,6 +56,7 @@ class WorktreeVerificationDecision:
             "missing_evidence_fields": list(self.missing_evidence_fields),
             "reasons": list(self.reasons),
             "tests_cache_status": self.tests_cache_status,
+            **({"check_receipts": list(self.check_receipts)} if self.check_receipts else {}),
         }
 
 
@@ -284,6 +286,56 @@ class WorktreeEvidenceVerifier:
         status, facts = payload.get("status"), payload.get("result")
         return status if isinstance(status, str) else "invalid", facts if isinstance(facts, Mapping) else {}
 
+    def supports_assigned_checks(self) -> bool:
+        return callable(getattr(self._client, "run_assigned_check", None))
+
+    def verify_plan(
+        self, workspace: str, checks: tuple[tuple[str, str | None], ...], *, metadata: Mapping[str, Any],
+    ) -> WorktreeVerificationDecision:
+        """Run explicit operator checks after the write. Never use an older passing cache entry."""
+        observation = _WorktreeObservation()
+        receipts: list[str] = []
+        try:
+            if not checks or not metadata.get("attempt_id"):
+                return observation.decide("INCOMPLETE", "CHECK_PLAN_MISSING")
+            root = _normalize_win_path(workspace)
+            observation = _observe_worktree(root)
+            for path, match in checks:
+                if receipts and _observe_worktree(root) != observation:
+                    return observation.decide("STALE", "CANDIDATE_HASH_DRIFT")
+                target = root / path.partition("::")[0]
+                if not target.is_file() or target.resolve(strict=True) != target or not target.is_relative_to(root):
+                    return observation.decide("INCOMPLETE", "CHECK_TARGET_CHANGED")
+                params = {"path": path, **({"filter": match} if match is not None else {})}
+                run = getattr(self._client, "run_assigned_check", None)
+                if not callable(run):
+                    return observation.decide("INCOMPLETE", "CHECK_BACKEND_UNAVAILABLE")
+                result = run(
+                    {**params, "workspace": str(root), "output_mode": "compact"},
+                    metadata={**metadata, "canonical_id": "code.tests.run"},
+                )
+                execution = result.get("execution") or {}
+                run_id = execution.get("run_id")
+                if not isinstance(run_id, str) or not re.fullmatch("[0-9a-f]{32}", run_id):
+                    return observation.decide("INCOMPLETE", "CHECK_RUN_UNBOUND")
+                decision = self.verify(
+                    root, test_params=params, metadata=metadata,
+                    expected_head=observation.head, expected_candidate_hash=observation.candidate_hash,
+                    required_run_id=run_id, required_junit=result.get("junit_sha256"),
+                )
+                if not decision.can_accept or decision.verifier_verdict != "PASS":
+                    return replace(decision, check_receipts=tuple(receipts))
+                if (execution.get("verification") != "passed" or execution.get("complete_tree") is not True
+                        or result.get("status") != "success" or _missing_passing_test_fields(result)):
+                    return observation.decide("INCOMPLETE", "CHECK_RESULT_UNCONFIRMED")
+                receipts.append(sha256_canonical({
+                    "attempt": metadata["attempt_id"], "selector": params, "run": run_id,
+                    "junit": result["junit_sha256"], "candidate": observation.candidate_hash,
+                }))
+            return replace(observation.decide("PASS", cache_status="success"), check_receipts=tuple(receipts))
+        except Exception:
+            return observation.decide("INCOMPLETE", "CHECK_EXECUTION_UNAVAILABLE")
+
     def verify(
         self,
         ctx: _WorktreeContext | str | Path,
@@ -293,6 +345,8 @@ class WorktreeEvidenceVerifier:
         test_params: Mapping[str, Any] | None = None,
         direct_test_result: Mapping[str, Any] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        required_run_id: str | None = None,
+        required_junit: str | None = None,
     ) -> WorktreeVerificationDecision:
         """Check both probes. Direct results must come from the trusted test runner."""
         workspace = ctx if isinstance(ctx, (str, Path)) else ctx.worktree_path
@@ -382,6 +436,10 @@ class WorktreeEvidenceVerifier:
             )
         if cached_hash != after.candidate_hash:
             return after.decide("STALE", "CANDIDATE_HASH_DRIFT", cache_status=cache_status)
+        if required_run_id is not None and test_facts.get("run_id") != required_run_id:
+            return after.decide("INCOMPLETE", "CHECK_RUN_MISMATCH", cache_status=cache_status)
+        if required_run_id is not None and required_junit != test_facts.get("junit_sha256"):
+            return after.decide("INCOMPLETE", "CHECK_REPORT_MISMATCH", cache_status=cache_status)
         if test_facts.get("passed") is False:
             return after.decide("FAIL", "TESTS_FAILED", cache_status=cache_status)
         missing = _missing_passing_test_fields(test_facts)

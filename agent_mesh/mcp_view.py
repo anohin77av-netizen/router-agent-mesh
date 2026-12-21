@@ -28,6 +28,7 @@ _ORCHESTRATOR_CORE_TOOLS = frozenset({
     "forum_write",
 })
 _PROFILES = {
+    "task": _ORCHESTRATOR_CORE_TOOLS,
     "minimal": _DISCOVERY | {"board_summary", "tasks_wait_any"},
     "worker": _DISCOVERY | {"board_summary", "forum_read", "forum_write", "inbox_lease", "inbox_ack"},
     "reviewer": _DISCOVERY | {"board_summary", "board_read", "forum_read", "forum_write", "get_task"},

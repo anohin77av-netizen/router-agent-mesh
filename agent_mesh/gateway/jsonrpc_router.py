@@ -866,6 +866,7 @@ class JsonRpcRouterMixin:
                 **self._stage_discovery_context(caller, params, meta, root_conversation_id),
                 module=params.get("module"),
                 query=params.get("query"),
+                **({"task_kind": params["task_kind"]} if "task_kind" in params else {}),
                 effect=params.get("effect"),
                 include_schemas=params.get("include_schemas", False),
             )
