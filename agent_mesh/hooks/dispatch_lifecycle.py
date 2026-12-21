@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
 import math
 import re
 import secrets
 import sqlite3
+import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -55,6 +57,80 @@ from ..contracts.execution_contracts import (
 from ..storage.ledger_init import LedgerBoundaryError, LedgerIdempotencyConflictError, LedgerTransitionError
 
 logger = logging.getLogger("agent_mesh.gateway_contract_hook")
+
+_SNAPSHOT_HASH_MAX_BYTES = 2_097_152
+_WorktreeSnapshot = tuple[str, str, tuple[tuple[str, str], ...]]
+
+
+def _parse_porcelain_z(stdout: str) -> list[tuple[str, str]]:
+    """Parse `git status --porcelain -z` into (status, rel_path) entries (rename sources included)."""
+    entries: list[tuple[str, str]] = []
+    tokens = stdout.split("\0")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if len(tok) < 4:
+            continue
+        status, path = tok[:2], tok[3:]
+        entries.append((status, path))
+        if "R" in status or "C" in status:
+            if i < len(tokens) and tokens[i]:
+                entries.append(("<-", tokens[i]))
+            i += 1
+    return entries
+
+
+def _snapshot_worktree_state(worktree_path: str) -> _WorktreeSnapshot | None:
+    """Fail-closed snapshot of a git worktree: porcelain status + per-dirty-file content digests."""
+    try:
+        wt = Path(worktree_path).expanduser().resolve()
+        proc = subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    file_digests: dict[str, str] = {}
+    for status, rel in _parse_porcelain_z(proc.stdout):
+        if status == "<-" or "D" in status:
+            continue
+        try:
+            target = (wt / rel).resolve()
+            if not target.is_relative_to(wt):
+                continue
+            if not target.is_file():
+                file_digests[rel] = "missing"
+                continue
+            st = target.stat()
+            if st.st_size <= _SNAPSHOT_HASH_MAX_BYTES:
+                file_digests[rel] = "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
+            else:
+                file_digests[rel] = f"stat:{st.st_mtime_ns}:{st.st_size}"
+        except (OSError, RuntimeError, ValueError):
+            file_digests[rel] = "stat_err"
+    return (str(wt), proc.stdout, tuple(sorted(file_digests.items())))
+
+
+def _diff_worktree_snapshots(before: _WorktreeSnapshot, after: _WorktreeSnapshot) -> tuple[str, ...]:
+    """Relative paths added/deleted/status-changed/content-modified between two snapshots."""
+    st_before = {p: s for s, p in _parse_porcelain_z(before[1])}
+    st_after = {p: s for s, p in _parse_porcelain_z(after[1])}
+    dg_before = dict(before[2])
+    dg_after = dict(after[2])
+    changed = {p for p in st_before.keys() | st_after.keys() if st_before.get(p) != st_after.get(p)}
+    changed |= {p for p in dg_before.keys() | dg_after.keys() if dg_before.get(p) != dg_after.get(p)}
+    if not changed and before[1] != after[1]:
+        return ("<worktree>",)
+    return tuple(sorted(changed))
 
 
 _ROOT_OPERATOR_LEGACY_SKILLS = frozenset(
@@ -379,6 +455,17 @@ class DispatchLifecycleMixin:
                     payload["arguments"],
                     worktree_path=worktree_path,
                 )
+
+        # READ_ONLY post-run guard: snapshot the worktree OUTSIDE stripe_lock/self._lock.
+        pre_worktree_snapshot = None
+        if (
+            self.post_run_filter is not None
+            and self.post_run_filter is self._default_stage3_post_run_filter
+            and cap is not None
+            and cap.effect == EffectClass.READ_ONLY
+            and worktree_path is not None
+        ):
+            pre_worktree_snapshot = _snapshot_worktree_state(worktree_path)
 
         assigned_checks: tuple[tuple[str, str | None], ...] = ()
         if cap is not None and cap.effect == EffectClass.WRITE_TWO_STEP and canonical_id == "code.write.commit":
@@ -725,6 +812,7 @@ class DispatchLifecycleMixin:
                     caller=caller,
                     stage_agent_id=eff_stage_caller,
                     assigned_checks=assigned_checks,
+                    pre_worktree_snapshot=pre_worktree_snapshot,
                 )
 
     def authorize_cancel(
@@ -1029,6 +1117,85 @@ class DispatchLifecycleMixin:
         finally:
             self._release_stage_call(ctx.ledger_task_id)
 
+    def _readonly_mutation_report(
+        self,
+        *,
+        ctx: ContractDispatchContext,
+        eff_wt: str,
+        mutated: tuple[str, ...],
+        raw_trace: str | None,
+        trace_agent: str,
+        is_ro: bool,
+        inline_cap: int | None,
+    ) -> Any:
+        """Fail-closed EgressFilterReport for a READ_ONLY capability that mutated its worktree."""
+        from ..pipeline_anomaly_filter import (
+            EgressFilterReport,
+            GateCheckDetail,
+            map_gate_exit_code_to_observation,
+        )
+
+        msg = f"READ_ONLY capability {ctx.canonical_id} mutated worktree: {', '.join(mutated)}"
+        checks: list[Any] = [
+            GateCheckDetail(
+                gate="readonly_worktree_guard",
+                target=eff_wt,
+                raw_exit_code=3,
+                effective_exit_code=3,
+                verdict="FAIL",
+                policy_denied=True,
+                reasons=(msg,),
+                complete=True,
+            )
+        ]
+        reasons: list[str] = [msg]
+        warnings: list[str] = []
+        review_required = False
+        r1_triggered = False
+        if raw_trace:
+            trace_report = self.post_run_filter.evaluate(
+                worktree_path=None,
+                trace_text=raw_trace,
+                agent=trace_agent,
+                read_only=is_ro,
+                receipt_hint=ctx.attempt_id,
+                max_inline_bytes=inline_cap,
+            )
+            checks.extend(trace_report.checks)
+            reasons.extend(trace_report.reasons)
+            warnings.extend(trace_report.warnings)
+            review_required = bool(trace_report.review_required)
+            r1_triggered = bool(trace_report.r1_triggered)
+        _, failure_class, can_accept = map_gate_exit_code_to_observation(
+            exit_code=3, policy_denied=True,
+        )
+        verifier_digest = sha256_canonical(
+            {
+                "verdict": "FAIL",
+                "effective_exit_code": 3,
+                "changed_files": list(mutated),
+                "checks": [c.to_dict() for c in checks],
+            }
+        )
+        return EgressFilterReport(
+            mode=self.post_run_filter.mode,
+            verdict="FAIL",
+            effective_exit_code=3,
+            failure_class=failure_class,
+            can_accept=can_accept,
+            policy_denied=True,
+            review_required=review_required,
+            allow_inline_suppress=False,
+            changed_files=mutated,
+            checks=tuple(checks),
+            reasons=tuple(reasons),
+            warnings=tuple(warnings),
+            r1_triggered=r1_triggered,
+            egress_summary=f"FAIL: {msg}"[:2000],
+            artifact_ref=None,
+            verifier_digest=verifier_digest,
+        )
+
     def _finalize_dispatch(
         self, ctx: ContractDispatchContext, gateway_record: dict[str, Any],
         result_data: dict[str, Any] | None, error: BaseException | None,
@@ -1156,9 +1323,42 @@ class DispatchLifecycleMixin:
                 ctx.capability.max_inline_bytes if ctx.capability is not None else None
             )
             default_filter = self.post_run_filter is self._default_stage3_post_run_filter
-            if default_filter and is_ro:
-                eff_wt = None
-            if not default_filter or eff_wt or raw_trace:
+            # Never treat an uncatalogued capability (ctx.capability is None) as READ_ONLY for skipping.
+            is_catalog_ro = (
+                ctx.capability is not None and ctx.capability.effect == EffectClass.READ_ONLY
+            )
+            full_evaluate = True
+            pre_snap = ctx.pre_worktree_snapshot
+            if default_filter and eff_wt and is_catalog_ro and pre_snap is not None:
+                try:
+                    same_wt = Path(str(eff_wt)).expanduser().resolve() == Path(pre_snap[0])
+                except (OSError, RuntimeError, ValueError):
+                    same_wt = False
+                post_snap = _snapshot_worktree_state(str(eff_wt)) if same_wt else None
+                if post_snap is not None and post_snap == pre_snap:
+                    # Worktree proven unchanged during the call (clean or pre-existing dirty).
+                    full_evaluate = False
+                    if raw_trace or require_independent_verifier:
+                        egress_report = self.post_run_filter.evaluate(
+                            worktree_path=None,
+                            trace_text=raw_trace or None,
+                            agent=trace_agent,
+                            read_only=is_ro,
+                            receipt_hint=ctx.attempt_id,
+                            max_inline_bytes=inline_cap,
+                        )
+                elif post_snap is not None:
+                    full_evaluate = False
+                    egress_report = self._readonly_mutation_report(
+                        ctx=ctx,
+                        eff_wt=str(eff_wt),
+                        mutated=_diff_worktree_snapshots(pre_snap, post_snap),
+                        raw_trace=raw_trace,
+                        trace_agent=trace_agent,
+                        is_ro=is_ro,
+                        inline_cap=inline_cap,
+                    )
+            if full_evaluate and (not default_filter or eff_wt or raw_trace):
                 egress_report = self.post_run_filter.evaluate(
                     worktree_path=eff_wt,
                     trace_text=raw_trace,
