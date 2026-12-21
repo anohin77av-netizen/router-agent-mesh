@@ -59,7 +59,7 @@ from ..storage.ledger_init import LedgerBoundaryError, LedgerIdempotencyConflict
 logger = logging.getLogger("agent_mesh.gateway_contract_hook")
 
 _SNAPSHOT_HASH_MAX_BYTES = 2_097_152
-_WorktreeSnapshot = tuple[str, str, tuple[tuple[str, str], ...]]
+_WorktreeSnapshot = tuple[str, str, tuple[tuple[str, str], ...], str]
 
 
 def _parse_porcelain_z(stdout: str) -> list[tuple[str, str]]:
@@ -85,8 +85,14 @@ def _snapshot_worktree_state(worktree_path: str) -> _WorktreeSnapshot | None:
     """Fail-closed snapshot of a git worktree: porcelain status + per-dirty-file content digests."""
     try:
         wt = Path(worktree_path).expanduser().resolve()
+        head = subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "--verify", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5.0, check=False,
+        )
+        if head.returncode or not re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?", head.stdout.strip()):
+            return None
         proc = subprocess.run(
-            ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+            ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -117,7 +123,7 @@ def _snapshot_worktree_state(worktree_path: str) -> _WorktreeSnapshot | None:
                 file_digests[rel] = f"stat:{st.st_mtime_ns}:{st.st_size}"
         except (OSError, RuntimeError, ValueError):
             file_digests[rel] = "stat_err"
-    return (str(wt), proc.stdout, tuple(sorted(file_digests.items())))
+    return (str(wt), proc.stdout, tuple(sorted(file_digests.items())), head.stdout.strip().decode("ascii"))
 
 
 def _diff_worktree_snapshots(before: _WorktreeSnapshot, after: _WorktreeSnapshot) -> tuple[str, ...]:
@@ -128,6 +134,8 @@ def _diff_worktree_snapshots(before: _WorktreeSnapshot, after: _WorktreeSnapshot
     dg_after = dict(after[2])
     changed = {p for p in st_before.keys() | st_after.keys() if st_before.get(p) != st_after.get(p)}
     changed |= {p for p in dg_before.keys() | dg_after.keys() if dg_before.get(p) != dg_after.get(p)}
+    if before[3] != after[3]:
+        changed.add("<HEAD>")
     if not changed and before[1] != after[1]:
         return ("<worktree>",)
     return tuple(sorted(changed))
@@ -1128,14 +1136,14 @@ class DispatchLifecycleMixin:
         is_ro: bool,
         inline_cap: int | None,
     ) -> Any:
-        """Fail-closed EgressFilterReport for a READ_ONLY capability that mutated its worktree."""
+        """Fail-closed EgressFilterReport for a READ_ONLY capability with concurrent worktree changes."""
         from ..pipeline_anomaly_filter import (
             EgressFilterReport,
             GateCheckDetail,
             map_gate_exit_code_to_observation,
         )
 
-        msg = f"READ_ONLY capability {ctx.canonical_id} mutated worktree: {', '.join(mutated)}"
+        msg = f"Worktree changed during READ_ONLY call {ctx.canonical_id} (author unknown): {', '.join(mutated)}"
         checks: list[Any] = [
             GateCheckDetail(
                 gate="readonly_worktree_guard",
@@ -1336,7 +1344,7 @@ class DispatchLifecycleMixin:
                     same_wt = False
                 post_snap = _snapshot_worktree_state(str(eff_wt)) if same_wt else None
                 if post_snap is not None and post_snap == pre_snap:
-                    # Worktree proven unchanged during the call (clean or pre-existing dirty).
+                    # No observed worktree delta during the call (clean or pre-existing dirty).
                     full_evaluate = False
                     if raw_trace or require_independent_verifier:
                         egress_report = self.post_run_filter.evaluate(

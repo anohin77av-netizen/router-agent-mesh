@@ -221,7 +221,7 @@ class ContractDispatchContext:
     stage_agent_id: str = ""
     modular_adapters_enabled: bool = False
     assigned_checks: tuple[tuple[str, str | None], ...] = ()
-    pre_worktree_snapshot: tuple[str, str, tuple[tuple[str, str], ...]] | None = None
+    pre_worktree_snapshot: tuple[str, str, tuple[tuple[str, str], ...], str] | None = None
 
 
 DispatchPlan = ContractDispatchContext
