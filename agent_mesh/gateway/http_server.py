@@ -350,7 +350,7 @@ def create_a2a_http_server(
     staging_store: PersistentStagingStore | None = None
     if (
         contract_hook is not None and not getattr(contract_hook, "modular_adapters_enabled", False)
-        and getattr(getattr(contract_hook, "catalog", None), "catalog_version", None) == "3.0.0"
+        and getattr(getattr(contract_hook, "catalog", None), "catalog_version", None) in {"3.0.0", "3.0.1"}
     ):
         try:
             from router_mesh_extensions.adapters.mcp_http_client import McpHttpClient

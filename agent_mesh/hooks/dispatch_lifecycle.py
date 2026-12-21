@@ -1156,9 +1156,7 @@ class DispatchLifecycleMixin:
                 ctx.capability.max_inline_bytes if ctx.capability is not None else None
             )
             default_filter = self.post_run_filter is self._default_stage3_post_run_filter
-            if default_filter and is_ro and (
-                not isinstance(eff_wt, (str, Path)) or not (Path(eff_wt) / ".git").exists()
-            ):
+            if default_filter and is_ro:
                 eff_wt = None
             if not default_filter or eff_wt or raw_trace:
                 egress_report = self.post_run_filter.evaluate(
