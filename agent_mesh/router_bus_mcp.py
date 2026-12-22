@@ -398,9 +398,25 @@ _REJECTION_FINDING_FIELDS: tuple[str, ...] = (
     "target_location",
     "details",
 )
+_REJECTION_FINDING_SOURCES: dict[str, tuple[str, ...]] = {
+    "anomaly_type": ("anomaly_type", "finding_type", "type", "rule_id"),
+    "target_location": ("target_location", "location"),
+    "details": ("details", "message"),
+}
 _MAX_REJECTION_FINDINGS = 5
 _MAX_REJECTION_DETAILS_CHARS = 200
 _MAX_REJECTION_JSON_CHARS = 2000
+
+
+def _first_finding_value(raw: Mapping[str, Any], sources: tuple[str, ...]) -> tuple[bool, Any]:
+    for src in sources:
+        if src not in raw:
+            continue
+        candidate = raw[src]
+        if candidate is None or (isinstance(candidate, str) and not candidate.strip()):
+            continue
+        return True, candidate
+    return False, None
 
 
 def _to_json_safe(value: Any, *, max_depth: int = 8) -> Any:
@@ -428,9 +444,16 @@ def _to_json_safe(value: Any, *, max_depth: int = 8) -> Any:
 def _format_rejection_finding(raw: Mapping[str, Any]) -> dict[str, Any]:
     entry: dict[str, Any] = {}
     for key in _REJECTION_FINDING_FIELDS:
-        if key not in raw or raw[key] is None:
-            continue
-        val = redact_secrets(_to_json_safe(raw[key]))
+        sources = _REJECTION_FINDING_SOURCES.get(key)
+        if sources is not None:
+            found, raw_val = _first_finding_value(raw, sources)
+            if not found:
+                continue
+        else:
+            if key not in raw or raw[key] is None:
+                continue
+            raw_val = raw[key]
+        val = redact_secrets(_to_json_safe(raw_val))
         if key == "details":
             if isinstance(val, str):
                 text_val = val
