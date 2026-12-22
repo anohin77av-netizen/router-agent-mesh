@@ -332,3 +332,294 @@ def test_rejection_redacts_secret_like_values_in_details(monkeypatch):
     parsed = json.loads(lines[1])
     assert "<redacted>" in parsed["findings"][0]["details"]
     assert len(parsed["findings"][1]["details"]) <= 200
+
+
+def test_rejection_formats_gpu_check_finding_and_excludes_evidence(monkeypatch):
+    long_message = "Forbidden CPU fallback in GPU kernel; " + ("g" * 240)
+    evidence_marker = "EVIDENCE_GPU_ONLY_SECRET_SNIPPET_42"
+    task = {
+        "id": "task-gpu-1",
+        "status": {"state": "rejected"},
+        "error_code": "REJECT",
+        "error_cause": "GPU gate rejected patch",
+        "tool_result": {
+            "counts": {"GPU_HOST_SYNC": 1},
+            "severity_counts": {"CRITICAL": 1},
+            "receipt_id": "rcpt_gpu_check_001",
+            "findings": [
+                {
+                    "rule_id": "GPU-SYNC-001",
+                    "type": "gpu_sync",
+                    "finding_type": "GPU_HOST_SYNC",
+                    "severity": "CRITICAL",
+                    "message": long_message,
+                    "location": "kernels/embed.py:118",
+                    "change_key": "kernels/embed.py::run",
+                    "evidence": evidence_marker,
+                    "source": "ast_gpu_gate",
+                    "required_property": "async_stream",
+                    "forbidden_shortcuts": ["torch.cuda.synchronize"],
+                    "recommended_strategy": "use CUDA events",
+                }
+            ],
+        },
+    }
+    snapshot = copy.deepcopy(task)
+
+    result = _call_rejected(monkeypatch, task)
+    assert result["isError"] is True
+    assert result["structuredContent"] == {
+        "code": "REJECT",
+        "message": "GPU gate rejected patch",
+        "data": snapshot,
+    }
+
+    text = result["content"][0]["text"]
+    assert evidence_marker not in text
+    assert "async_stream" not in text
+    assert "use CUDA events" not in text
+
+    lines = text.split("\n")
+    assert len(lines) == 2
+    assert lines[0] == "REJECT: GPU gate rejected patch"
+    assert len(lines[1]) <= 2000
+
+    parsed = json.loads(lines[1])
+    assert parsed["findings_total"] == 1
+    assert len(parsed["findings"]) == 1
+    finding = parsed["findings"][0]
+    assert list(finding.keys()) == ["anomaly_type", "severity", "target_location", "details"]
+    assert finding["anomaly_type"] == "GPU_HOST_SYNC"
+    assert finding["severity"] == "CRITICAL"
+    assert finding["target_location"] == "kernels/embed.py:118"
+    assert len(finding["details"]) <= 200
+    assert finding["details"].endswith("...")
+    assert finding["details"].startswith("Forbidden CPU fallback in GPU kernel;")
+
+
+def test_rejection_formats_cli_anomaly_check_finding_and_excludes_evidence(monkeypatch):
+    evidence_marker = "EVIDENCE_CLI_TRACE_LEAK_99"
+    task = {
+        "id": "task-cli-1",
+        "status": {"state": "rejected"},
+        "error_code": "REJECT",
+        "error_cause": "CLI trace anomaly detected",
+        "tool_result": {
+            "counts": {"REPEATED_TOOL_LOOP": 1},
+            "severity_counts": {"HIGH": 1},
+            "findings": [
+                {
+                    "rule_id": "CLI-LOOP-002",
+                    "type": "REPEATED_TOOL_LOOP",
+                    "severity": "HIGH",
+                    "message": "Agent called identical tool 6 times without progress",
+                    "evidence": evidence_marker,
+                    "confidence": 0.96,
+                    "recommendation": "abort and inspect inputs",
+                    "event_index": 14,
+                    "tool_call_id": "call_abc123",
+                }
+            ],
+        },
+    }
+
+    result = _call_rejected(monkeypatch, task)
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert evidence_marker not in text
+    assert "call_abc123" not in text
+    assert "abort and inspect inputs" not in text
+
+    lines = text.split("\n")
+    assert len(lines) == 2
+    assert lines[0] == "REJECT: CLI trace anomaly detected"
+
+    parsed = json.loads(lines[1])
+    assert parsed["findings_total"] == 1
+    finding = parsed["findings"][0]
+    assert list(finding.keys()) == ["anomaly_type", "severity", "details"]
+    assert finding["anomaly_type"] == "REPEATED_TOOL_LOOP"
+    assert finding["severity"] == "HIGH"
+    assert finding["details"] == "Agent called identical tool 6 times without progress"
+
+
+def test_rejection_finding_field_source_priority(monkeypatch):
+    task = {
+        "status": {"state": "rejected"},
+        "error_code": "REJECT",
+        "error_cause": "Priority check",
+        "tool_result": {
+            "findings": [
+                {
+                    "anomaly_type": "FROM_ANOMALY_TYPE",
+                    "finding_type": "FROM_FINDING_TYPE",
+                    "type": "FROM_TYPE",
+                    "rule_id": "FROM_RULE_ID",
+                    "severity": "CRITICAL",
+                    "target_location": "src/primary.py:1",
+                    "location": "src/secondary.py:2",
+                    "details": "primary details",
+                    "message": "secondary message",
+                },
+                {
+                    "finding_type": "FROM_FINDING_TYPE",
+                    "type": "FROM_TYPE",
+                    "rule_id": "FROM_RULE_ID",
+                    "severity": "HIGH",
+                    "location": "src/secondary.py:2",
+                    "message": "secondary message",
+                },
+                {
+                    "type": "FROM_TYPE",
+                    "rule_id": "FROM_RULE_ID",
+                    "severity": "MEDIUM",
+                },
+                {
+                    "rule_id": "FROM_RULE_ID",
+                    "severity": "LOW",
+                },
+            ]
+        },
+    }
+
+    result = _call_rejected(monkeypatch, task)
+    lines = result["content"][0]["text"].split("\n")
+    assert len(lines) == 2
+    findings = json.loads(lines[1])["findings"]
+    assert findings == [
+        {
+            "anomaly_type": "FROM_ANOMALY_TYPE",
+            "severity": "CRITICAL",
+            "target_location": "src/primary.py:1",
+            "details": "primary details",
+        },
+        {
+            "anomaly_type": "FROM_FINDING_TYPE",
+            "severity": "HIGH",
+            "target_location": "src/secondary.py:2",
+            "details": "secondary message",
+        },
+        {
+            "anomaly_type": "FROM_TYPE",
+            "severity": "MEDIUM",
+        },
+        {
+            "anomaly_type": "FROM_RULE_ID",
+            "severity": "LOW",
+        },
+    ]
+
+
+def test_rejection_finding_falls_back_when_primary_source_is_empty_or_none(monkeypatch):
+    task = {
+        "status": {"state": "rejected"},
+        "error_code": "REJECT",
+        "error_cause": "Empty and None fallback",
+        "tool_result": {
+            "findings": [
+                {
+                    "anomaly_type": "",
+                    "finding_type": "FALLBACK_FINDING_TYPE",
+                    "type": "IGNORED_TYPE",
+                    "rule_id": "IGNORED_RULE",
+                    "severity": "HIGH",
+                    "target_location": "",
+                    "location": "gpu/op.py:20",
+                    "details": "",
+                    "message": "message after empty details",
+                },
+                {
+                    "anomaly_type": None,
+                    "finding_type": "   ",
+                    "type": None,
+                    "rule_id": "FALLBACK_RULE_ID",
+                    "severity": "MEDIUM",
+                    "target_location": None,
+                    "location": "cli/runner.py:55",
+                    "details": None,
+                    "message": "message after None details",
+                },
+                {
+                    "anomaly_type": "",
+                    "finding_type": None,
+                    "type": "   ",
+                    "rule_id": "",
+                    "severity": "LOW",
+                    "target_location": None,
+                    "location": "",
+                    "details": "",
+                    "message": None,
+                },
+            ]
+        },
+    }
+
+    result = _call_rejected(monkeypatch, task)
+    lines = result["content"][0]["text"].split("\n")
+    assert len(lines) == 2
+    findings = json.loads(lines[1])["findings"]
+    assert findings == [
+        {
+            "anomaly_type": "FALLBACK_FINDING_TYPE",
+            "severity": "HIGH",
+            "target_location": "gpu/op.py:20",
+            "details": "message after empty details",
+        },
+        {
+            "anomaly_type": "FALLBACK_RULE_ID",
+            "severity": "MEDIUM",
+            "target_location": "cli/runner.py:55",
+            "details": "message after None details",
+        },
+        {
+            "severity": "LOW",
+        },
+    ]
+
+
+def test_rejection_redacts_secret_like_values_in_message_and_drops_evidence(monkeypatch):
+    fake_sk = "sk" + "-" + "gpuCli" + "SecretToken987654321"
+    fake_bearer = "Bea" + "rer " + "tok_msg_secret_value_1122334455"
+    evidence_secret = "sk" + "-" + "evid" + "NeverLeakThisSecret55555"
+    task = {
+        "status": {"state": "rejected"},
+        "error_code": "REJECT",
+        "error_cause": "Gate secret check",
+        "tool_result": {
+            "counts": {"CLI_SECRET": 2},
+            "severity_counts": {"CRITICAL": 2},
+            "findings": [
+                {
+                    "rule_id": "CLI-SEC-01",
+                    "type": "CLI_SECRET",
+                    "severity": "CRITICAL",
+                    "location": "runner/cli.py:77",
+                    "message": f"leaked key={fake_sk} auth={fake_bearer}",
+                    "evidence": f"raw_trace={evidence_secret}",
+                },
+                {
+                    "rule_id": "CLI-SEC-02",
+                    "type": "CLI_SECRET",
+                    "severity": "CRITICAL",
+                    "message": ("m" * 190) + " " + fake_sk,
+                    "evidence": evidence_secret,
+                },
+            ],
+        },
+    }
+
+    result = _call_rejected(monkeypatch, task)
+    text = result["content"][0]["text"]
+    assert fake_sk not in text
+    assert "SecretToken987654321" not in text
+    assert "tok_msg_secret_value_1122334455" not in text
+    assert evidence_secret not in text
+    assert "NeverLeakThisSecret55555" not in text
+    assert "raw_trace=" not in text
+
+    lines = text.split("\n")
+    assert len(lines) == 2
+    parsed = json.loads(lines[1])
+    assert "<redacted>" in parsed["findings"][0]["details"]
+    assert len(parsed["findings"][1]["details"]) <= 200
+    assert parsed["findings"][1]["details"].endswith("...")
