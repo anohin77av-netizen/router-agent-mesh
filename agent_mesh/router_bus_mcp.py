@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -388,6 +389,134 @@ def _extract_task_failure_detail(failure_data: Mapping[str, Any], state: Any) ->
     if len(message) > 400:
         message = message[:397] + "..."
     return code_str, message
+
+
+_REJECTION_FINDING_FIELDS: tuple[str, ...] = (
+    "anomaly_type",
+    "severity",
+    "symbol_name",
+    "target_location",
+    "details",
+)
+_MAX_REJECTION_FINDINGS = 5
+_MAX_REJECTION_DETAILS_CHARS = 200
+_MAX_REJECTION_JSON_CHARS = 2000
+
+
+def _to_json_safe(value: Any, *, max_depth: int = 8) -> Any:
+    if max_depth <= 0:
+        return "<truncated>"
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            safe_k = redact_secrets(k if isinstance(k, str) else str(k))
+            out[str(safe_k)] = _to_json_safe(v, max_depth=max_depth - 1)
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_to_json_safe(item, max_depth=max_depth - 1) for item in value]
+    return str(value)
+
+
+def _format_rejection_finding(raw: Mapping[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {}
+    for key in _REJECTION_FINDING_FIELDS:
+        if key not in raw or raw[key] is None:
+            continue
+        val = redact_secrets(_to_json_safe(raw[key]))
+        if key == "details":
+            if isinstance(val, str):
+                text_val = val
+            elif isinstance(val, (dict, list)):
+                text_val = redact_secrets(json.dumps(val, ensure_ascii=False, separators=(",", ":"), default=str))
+            else:
+                text_val = redact_secrets(str(val))
+            if len(text_val) > _MAX_REJECTION_DETAILS_CHARS:
+                text_val = text_val[: _MAX_REJECTION_DETAILS_CHARS - 3] + "..."
+            entry[key] = text_val
+        else:
+            entry[key] = val
+    return entry
+
+
+def _format_rejection_details_json(failure_data: Mapping[str, Any]) -> str:
+    tool_res = _nested_tool_result(failure_data)
+    if not isinstance(tool_res, Mapping):
+        return ""
+
+    raw_counts = tool_res.get("counts")
+    safe_counts = redact_secrets(_to_json_safe(raw_counts)) if isinstance(raw_counts, Mapping) else {}
+    if not isinstance(safe_counts, dict):
+        safe_counts = {}
+
+    raw_sev = tool_res.get("severity_counts")
+    safe_severity_counts = redact_secrets(_to_json_safe(raw_sev)) if isinstance(raw_sev, Mapping) else {}
+    if not isinstance(safe_severity_counts, dict):
+        safe_severity_counts = {}
+
+    raw_findings = tool_res.get("findings")
+    if isinstance(raw_findings, (list, tuple)):
+        mapping_findings = [item for item in raw_findings if isinstance(item, Mapping)]
+    else:
+        mapping_findings = []
+    findings_total = len(mapping_findings)
+
+    if not (mapping_findings or safe_counts or safe_severity_counts):
+        return ""
+
+    receipt_obj = tool_res.get("receipt")
+    wp1 = failure_data.get("wp1_contract")
+    raw_receipt_id = _first_nonempty_str(
+        tool_res.get("receipt_id"),
+        receipt_obj.get("receipt_id") if isinstance(receipt_obj, Mapping) else None,
+        failure_data.get("receipt_id"),
+        wp1.get("receipt_id") if isinstance(wp1, Mapping) else None,
+    )
+    receipt_id = redact_secrets(raw_receipt_id) if raw_receipt_id else ""
+
+    payload: dict[str, Any] = {
+        "counts": safe_counts,
+        "severity_counts": safe_severity_counts,
+    }
+    if receipt_id:
+        payload["receipt_id"] = receipt_id
+    payload["findings"] = [
+        _format_rejection_finding(item) for item in mapping_findings[:_MAX_REJECTION_FINDINGS]
+    ]
+    payload["findings_total"] = findings_total
+
+    def _dump(obj: Mapping[str, Any]) -> str:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+
+    encoded = _dump(payload)
+    while len(encoded) > _MAX_REJECTION_JSON_CHARS and payload["findings"]:
+        payload["findings"].pop()
+        encoded = _dump(payload)
+
+    if len(encoded) > _MAX_REJECTION_JSON_CHARS:
+        if "receipt_id" in payload and len(str(payload["receipt_id"])) > 128:
+            payload["receipt_id"] = str(payload["receipt_id"])[:128]
+            encoded = _dump(payload)
+        while len(encoded) > _MAX_REJECTION_JSON_CHARS and payload["severity_counts"]:
+            last_key = next(reversed(payload["severity_counts"]))
+            del payload["severity_counts"][last_key]
+            encoded = _dump(payload)
+        while len(encoded) > _MAX_REJECTION_JSON_CHARS and payload["counts"]:
+            last_key = next(reversed(payload["counts"]))
+            del payload["counts"][last_key]
+            encoded = _dump(payload)
+        if len(encoded) > _MAX_REJECTION_JSON_CHARS and "receipt_id" in payload:
+            del payload["receipt_id"]
+            encoded = _dump(payload)
+
+    return encoded
 
 
 class RouterBusMcpServer:
@@ -1697,11 +1826,15 @@ class RouterBusMcpServer:
                         code_str = str(state or "TASK_FAILED")
                         message = f"Task ended in state '{state}'"
                     structured = {"code": code_str, "message": message, "data": failure_data}
+                    text = f"{code_str}: {message}"
+                    details_json = _format_rejection_details_json(failure_data)
+                    if details_json:
+                        text = f"{text}\n{details_json}"
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "content": [{"type": "text", "text": f"{code_str}: {message}"}],
+                            "content": [{"type": "text", "text": text}],
                             "structuredContent": structured,
                             "isError": True,
                         },
