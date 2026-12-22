@@ -13,7 +13,7 @@
       "read_only_flags": ["--mode", "plan", "--sandbox"],
       "write_flags": ["--mode", "accept-edits"],
       "trace_format": "agy_stream_json",
-      "default_model": "gemini-4-hydrogen-high",
+      "default_model": "gemini-helium-high",
       "acp_args": ["acp", "--sandbox", "--stdio"]
     },
     "codex": {

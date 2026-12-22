@@ -67,6 +67,20 @@ _NATIVE_ACP_ALLOWLIST_ALIASES: dict[str, str] = {
 }
 MAX_WP2_ACP_NATIVE_AGENTS: int = 1
 DEFAULT_MAX_INLINE_BYTES: int = 8192
+DEFAULT_AGY_ACP_MODEL: str = "gemini-helium-high"
+
+
+def _resolve_default_acp_model(
+    agent: str, env: Mapping[str, str] | None = None
+) -> str | None:
+    norm = _NATIVE_ACP_ALLOWLIST_ALIASES.get(agent.strip().lower(), agent.strip().lower())
+    if norm != "agy":
+        return None
+    source = os.environ if env is None else env
+    override = str(source.get("ROUTER_AGY_ACP_DEFAULT_MODEL", "")).strip()
+    if override.lower() in {"none", "off", "default"}:
+        return None
+    return override or DEFAULT_AGY_ACP_MODEL
 
 
 def resolve_acp_native_allowlist(
@@ -1357,6 +1371,34 @@ class AcpContractGuard:
                             client.set_mode(req.requested_mode, session_id=active_sid, timeout_s=rpc_timeout())
                     if req.model_id and hasattr(client, "set_model"):
                         client.set_model(req.model_id, session_id=active_sid, timeout_s=rpc_timeout())
+                    elif hasattr(client, "set_model"):
+                        default_model = _resolve_default_acp_model(norm_agent)
+                        if default_model:
+                            raw_models = getattr(client, "last_session_models", None)
+                            current_model = (
+                                raw_models.get("currentModelId")
+                                if isinstance(raw_models, dict)
+                                else None
+                            )
+                            available = (
+                                client._collect_available_models()
+                                if hasattr(client, "_collect_available_models")
+                                else []
+                            )
+                            supported = (
+                                not available
+                                or default_model in available
+                                or any(
+                                    cand.startswith(f"{default_model}[")
+                                    for cand in available
+                                )
+                            )
+                            if supported and current_model != default_model:
+                                client.set_model(
+                                    default_model,
+                                    session_id=active_sid,
+                                    timeout_s=rpc_timeout(),
+                                )
                     if req.reasoning_effort and hasattr(client, "apply_reasoning_effort"):
                         client.apply_reasoning_effort(
                             req.reasoning_effort, session_id=active_sid, timeout_s=rpc_timeout()

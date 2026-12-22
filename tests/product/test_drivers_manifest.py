@@ -52,7 +52,7 @@ def test_bundled_manifest_loads_and_validates(tmp_path: Path) -> None:
         assert profile["executable"] == cli_key
 
     assert profiles["agy"]["tested_version"] == "1.5.31"
-    assert profiles["agy"]["default_model"] == "gemini-4-hydrogen-high"
+    assert profiles["agy"]["default_model"] == "gemini-helium-high"
     assert profiles["agy"]["acp_args"] == ["acp", "--sandbox", "--stdio"]
     assert profiles["agy"]["trace_format"] == "agy_stream_json"
 

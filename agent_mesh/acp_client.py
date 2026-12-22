@@ -1119,6 +1119,10 @@ class AcpClient:
         )
         if not isinstance(res, dict):
             raise AcpClientError(f"session/set_model returned invalid response: {res!r}")
+        if isinstance(self.last_session_models, dict):
+            self.last_session_models["currentModelId"] = resolved_model
+        else:
+            self.last_session_models = {"currentModelId": resolved_model}
         return res
 
     def set_config_option(
