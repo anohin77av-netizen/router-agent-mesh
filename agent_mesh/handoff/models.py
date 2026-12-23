@@ -98,7 +98,7 @@ READONLY_LEAF_TEMPLATES: dict[str, list[str]] = {
     "dsh": list(_DSH_LEAF_TEMPLATE),
 }
 WRITE_LEAF_TEMPLATES: dict[str, list[str]] = {
-    "codex": ["codex", "exec", "-s", "workspace-write", "--json", "--skip-git-repo-check", "--", "{prompt}"],
+    "codex": ["codex", "exec", "-s", "workspace-write", "--no-subagents", "--json", "--skip-git-repo-check", "--", "{prompt}"],
     "grok": [
         "grok",
         "--max-turns",

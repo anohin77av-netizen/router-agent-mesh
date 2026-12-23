@@ -100,7 +100,7 @@ AGENT_ARGV_TEMPLATES: dict[str, list[str]] = {
     ],
     "claude": ["claude", "-p", "--output-format", "json", "--permission-mode", "plan", "{prompt}"],
     "agy": ["agy", "--mode", "plan", "--sandbox", "--output-format", "json", "-p", "{prompt}"],
-    "codex": ["codex", "exec", "-s", "read-only", "--ephemeral", "--json", "--", "{prompt}"],
+    "codex": ["codex", "exec", "-s", "read-only", "--no-subagents", "--ephemeral", "--json", "--", "{prompt}"],
     "pytest": ["python", "-m", "pytest", "-q"],
     "ruff": ["python", "-m", "ruff", "check", "."],
 }
