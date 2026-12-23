@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import os
 import re
 import secrets
 import sqlite3
@@ -30,9 +31,13 @@ from agent_mesh.hooks.contract_models import (
     _PolicyRuntimeSnapshot as _PolicyRuntimeSnapshot,
     _TERMINAL_ATTEMPT_STATES as _TERMINAL_ATTEMPT_STATES,
 )
-from .readonly_manifest import Snapshot as _WorktreeSnapshot, snapshot as _snapshot_worktree_state
+from .readonly_manifest import (
+    Snapshot as _WorktreeSnapshot,
+    snapshot as _snapshot_worktree_state,
+    snapshot_trusted_git_fast,
+)
 from ..safe_git import linked_gitdir
-from ..gui.git_trust import _is_unsafe_git_pointer
+from ..gui.git_trust import _is_link_or_reparse, _is_unsafe_git_pointer
 from ..stage_kit_board import StageKitPolicy
 from ..hooks.contract_discovery import (
     stage_allows,
@@ -103,13 +108,31 @@ def _parse_porcelain_v2_z(stdout: str) -> tuple[str | None, list[tuple[str, str]
 
 def _diff_worktree_snapshots(before: _WorktreeSnapshot, after: _WorktreeSnapshot) -> tuple[str, ...]:
     """Relative paths added/deleted/status-changed/content-modified between two snapshots."""
+    if before[0] != after[0] or before[1] != after[1]:
+        return ("<snapshot-mode-mismatch>",)
     left, right = dict(before[2]), dict(after[2])
     changed = {path for path in left.keys() | right.keys() if left.get(path) != right.get(path)}
     if before[3] != after[3]:
         changed.add("<HEAD>")
-    if not changed and before[1] != after[1]:
-        return ("<worktree>",)
     return tuple(sorted(changed))
+
+
+_TRUSTED_GIT_FAST_ALLOWLIST = frozenset({
+    "code.universal.search",
+    "code.ast.search",
+    "code.source.slice",
+    "code.lsp.navigate",
+    "code.ai_sdk.search",
+    "code.sdk.search",
+    "code.sdk.reuse_check",
+    "code.anomaly.check",
+    "code.anomaly.gpu_check",
+    "config.anomaly.check",
+    "sql.anomaly.check",
+    "workspace.fact.probe",
+    "ops.vscode.bridge_diagnostics",
+    "data.sql.query",
+})
 
 
 _ROOT_OPERATOR_LEGACY_SKILLS = frozenset(
@@ -389,6 +412,8 @@ class DispatchLifecycleMixin:
                 "WORKTREE_REQUIRED",
                 "Capability requires an assigned worktree (pass metadata.worktree_path, or arguments.workspace for operator read/verify tools)",
             )
+        explicit_zero_hop = (type(hop_depth) is int and hop_depth == 0)
+        is_registered_root_git = False
         if worktree_path is not None:
             from agent_mesh.allowed_roots import resolve_extra_allowed_roots
 
@@ -406,6 +431,12 @@ class DispatchLifecycleMixin:
                     for root in (primary_root, *extra_roots):
                         if requested_worktree == root and (root == primary_root or not is_write_two_step):
                             inside = True
+                            if (
+                                (requested_worktree / ".git").is_dir()
+                                and not _is_link_or_reparse(requested_worktree)
+                                and all(Path(value).absolute() == requested_worktree for value in paths)
+                            ):
+                                is_registered_root_git = True
                             break
                         if requested_worktree.parent == root / ".worktrees":
                             linked_gitdir(requested_worktree, root / ".git" / "worktrees")
@@ -424,6 +455,15 @@ class DispatchLifecycleMixin:
                 )
 
         # READ_ONLY post-run guard: snapshot the worktree OUTSIDE stripe_lock/self._lock.
+        fast_guard_eligible = (
+            os.environ.get("MESH_READONLY_GUARD_MODE", "").strip().lower() == "trusted_git_fast"
+            and eff_role == "operator"
+            and explicit_zero_hop
+            and cap is not None
+            and cap.effect == EffectClass.READ_ONLY
+            and cap.name_mapping.canonical_id in _TRUSTED_GIT_FAST_ALLOWLIST
+            and is_registered_root_git
+        )
         pre_worktree_snapshot = None
         if (
             self.post_run_filter is not None
@@ -432,7 +472,12 @@ class DispatchLifecycleMixin:
             and cap.effect == EffectClass.READ_ONLY
             and worktree_path is not None
         ):
-            pre_worktree_snapshot = _snapshot_worktree_state(worktree_path)
+            if fast_guard_eligible:
+                pre_worktree_snapshot = snapshot_trusted_git_fast(worktree_path)
+                if pre_worktree_snapshot is None:
+                    pre_worktree_snapshot = _snapshot_worktree_state(worktree_path)
+            else:
+                pre_worktree_snapshot = _snapshot_worktree_state(worktree_path)
             if pre_worktree_snapshot is None:
                 raise ContractHookRejection(-32002, "WORKTREE_SNAPSHOT_UNAVAILABLE", "Cannot establish read-only baseline")
 
@@ -1319,7 +1364,12 @@ class DispatchLifecycleMixin:
                     same_wt = Path(str(eff_wt)).expanduser().resolve() == Path(pre_snap[0])
                 except (OSError, RuntimeError, ValueError):
                     same_wt = False
-                post_snap = _snapshot_worktree_state(str(eff_wt)) if same_wt else None
+                post_snap = None
+                if same_wt:
+                    if pre_snap[1] == "git-fast-v1":
+                        post_snap = snapshot_trusted_git_fast(str(eff_wt))
+                    elif pre_snap[1] == "manifest-v1":
+                        post_snap = _snapshot_worktree_state(str(eff_wt))
                 if post_snap is not None and post_snap == pre_snap:
                     # No observed worktree delta during the call (clean or pre-existing dirty).
                     full_evaluate = False
