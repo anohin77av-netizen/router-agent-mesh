@@ -359,7 +359,7 @@ def test_qwen_unclosed_fence_and_pre_copy_button_handling(monkeypatch, tmp_path)
     monkeypatch.setattr("agent_mesh.qwen_desktop_cdp_adapter.discover_cdp_targets", lambda *a, **kw: [target])
     monkeypatch.setattr("agent_mesh.qwen_desktop_cdp_adapter.select_qwen_cdp_target", lambda ts: ts[0])
     ws = _FakeWS([
-        {"assistantCount": 0, "reply": "", "generating": False},
+        {"hasInput": True, "assistantCount": 0, "reply": "", "generating": False},
         {"ok": True, "method": "button", "prevTurns": 0},
         {"assistantCount": 1, "reply": "```python\ndef f():\n    return", "hasPhaseAnswer": True, "hasFooterCopy": False, "hasStreamingCodeBody": True, "streamingIncomplete": True, "generating": False},
     ])
@@ -953,3 +953,57 @@ def test_qwen_poll_deadline_recovers_fallback_markdown_with_persistent_thinking(
     assert res["ok"] is True
     assert res["reply"] == "fallback markdown answer"
     assert res["recovered_on_deadline"] is True
+
+
+def test_qwen_wait_input_ready_hydration_and_timeout(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import agent_mesh.qwen_desktop_cdp_adapter as mod
+
+    now = [0.0]
+    monkeypatch.setattr(
+        mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delta: now.__setitem__(0, now[0] + delta),
+        ),
+    )
+    seq = iter([
+        {"hasInput": False},
+        {"hasInput": False},
+        {"hasInput": True},
+    ])
+    monkeypatch.setattr(mod, "_cdp_eval_on_ws", lambda *a, **k: next(seq))
+    next_id, ready_state = mod._wait_qwen_input_ready(None, 1, timeout_s=5.0, poll_s=0.25)
+    assert next_id == 4 and ready_state["hasInput"] is True
+
+    monkeypatch.setattr(mod, "_cdp_eval_on_ws", lambda *a, **k: {"hasInput": False})
+    with pytest.raises(mod.CdpProtocolError, match="QWEN_INPUT_NOT_FOUND"):
+        mod._wait_qwen_input_ready(None, 1, timeout_s=0.5, poll_s=0.25)
+
+
+def test_async_desktop_default_timeout_and_cap(tmp_path):
+    seen: list[dict] = []
+
+    class _RecordingIngress(GeminiMcpIngress):
+        def _spawn_desktop_job(self, **kwargs):
+            seen.append(kwargs)
+            return {"mode": "async", "job_id": "j1", "app": kwargs["app"]}
+
+    reg = ScopedTokenRegistry({"operator": "op-tok"})
+    adapter = _FakeHandoffAdapter(tmp_path, tmp_path / "state")
+    ingress = _RecordingIngress(
+        adapter,
+        token_registry=reg,
+        desktop_ui_adapter=_FakeGeminiAdapter("ok"),
+        qwen_cdp_adapter=_FakeQwenAdapter("ok"),
+    )
+    _rpc(ingress, "ask_desktop_gemini_ui", {"workspace_id": "ws1", "prompt": "hi", "wait": False})
+    _rpc(ingress, "ask_desktop_qwen_ui", {"workspace_id": "ws1", "prompt": "hi", "wait": False, "reply_timeout_s": 350})
+    assert seen[0]["reply_timeout_s"] == 240.0
+    assert seen[1]["reply_timeout_s"] == 350.0
+    over = _rpc(ingress, "ask_desktop_qwen_ui", {"workspace_id": "ws1", "prompt": "hi", "wait": False, "reply_timeout_s": 400})
+    assert over["error"]["code"] == -32602
+    sync_over = _rpc(ingress, "ask_desktop_qwen_ui", {"workspace_id": "ws1", "prompt": "hi", "wait": True, "reply_timeout_s": 350})
+    assert sync_over["error"]["code"] == -32602
