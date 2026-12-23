@@ -246,6 +246,7 @@ def snapshot_critical(root: Path, *, end: float, remaining: int) -> tuple[dict[s
 
         _record_direct_file(".git/packed-refs", git_dir / "packed-refs")
         _record_direct_file(".git/config", git_dir / "config")
+        _record_direct_file(".git/index", git_dir / "index")
 
         for name in ("hooks", "info"):
             base = git_dir / name
@@ -437,8 +438,9 @@ def snapshot_trusted_git_fast(worktree_path: str) -> Snapshot | None:
                     return None
                 xy = os.fsdecode(parts[1])
                 sub = os.fsdecode(parts[2])
+                meta = ":".join(os.fsdecode(p) for p in parts[3:8])
                 rel = os.fsdecode(parts[8]).replace("\\", "/")
-                if not _record_status_entry(f"1:{xy}:{sub}", xy, rel):
+                if not _record_status_entry(f"1:{xy}:{sub}:{meta}", xy, rel):
                     return None
             elif tok.startswith(b"2 "):
                 parts = tok.split(b" ", 9)
@@ -446,10 +448,11 @@ def snapshot_trusted_git_fast(worktree_path: str) -> Snapshot | None:
                     return None
                 xy = os.fsdecode(parts[1])
                 sub = os.fsdecode(parts[2])
+                meta = ":".join(os.fsdecode(p) for p in parts[3:9])
                 rel = os.fsdecode(parts[9]).replace("\\", "/")
                 orig_raw = tokens[i]
                 i += 1
-                status = f"2:{xy}:{sub}"
+                status = f"2:{xy}:{sub}:{meta}"
                 if not _record_status_entry(status, xy, rel):
                     return None
                 if orig_raw:
@@ -464,8 +467,9 @@ def snapshot_trusted_git_fast(worktree_path: str) -> Snapshot | None:
                     return None
                 xy = os.fsdecode(parts[1])
                 sub = os.fsdecode(parts[2])
+                meta = ":".join(os.fsdecode(p) for p in parts[3:10])
                 rel = os.fsdecode(parts[10]).replace("\\", "/")
-                if not _record_status_entry(f"u:{xy}:{sub}", xy, rel):
+                if not _record_status_entry(f"u:{xy}:{sub}:{meta}", xy, rel):
                     return None
             elif tok.startswith(b"? "):
                 rel = os.fsdecode(tok[2:]).replace("\\", "/")

@@ -412,3 +412,43 @@ def test_snapshot_packed_ref_head_mutation_attributes_to_head(tmp_path: Path) ->
     changed = _diff_worktree_snapshots(before, after)
     assert "<HEAD>" in changed
     assert ".git/packed-refs" in changed
+
+
+def test_trusted_git_fast_detects_index_only_and_staged_blob_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MESH_READONLY_GUARD_MODE", "trusted_git_fast")
+    repo = _init_repo(tmp_path, dirty=False)
+    mod = repo / "mod.py"
+    hook, _ = _make_fast_hook(tmp_path, repo)
+
+    def flip_assume_unchanged() -> None:
+        _git(repo, "update-index", "--assume-unchanged", "mod.py")
+
+    ctx1, res1 = _dispatch(hook, repo, task_id="task-fast-index-flag", rogue=flip_assume_unchanged)
+    assert ctx1.pre_worktree_snapshot is not None
+    assert ctx1.pre_worktree_snapshot[1] == "git-fast-v1"
+    assert res1.acceptance_state == "REJECTED_VERIFICATION"
+    assert ".git/index" in res1.shadow_diff["anomaly_filter"]["changed_files"]
+    _git(repo, "update-index", "--no-assume-unchanged", "mod.py")
+
+    # Pre-existing MM state (HEAD=v1, index=v2, WT=v3); mutate staged blob to v4 without changing XY.
+    mod.write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "mod.py")
+    mod.write_text("x = 3\n", encoding="utf-8")
+    blob_v4 = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+        input=b"x = 4\n",
+        capture_output=True,
+        check=True,
+    ).stdout.decode("ascii").strip()
+
+    def mutate_staged_blob() -> None:
+        _git(repo, "update-index", "--cacheinfo", f"100644,{blob_v4},mod.py")
+
+    ctx2, res2 = _dispatch(hook, repo, task_id="task-fast-mm-blob", rogue=mutate_staged_blob)
+    assert ctx2.pre_worktree_snapshot is not None
+    assert ctx2.pre_worktree_snapshot[1] == "git-fast-v1"
+    assert res2.acceptance_state == "REJECTED_VERIFICATION"
+    changed2 = res2.shadow_diff["anomaly_filter"]["changed_files"]
+    assert "mod.py" in changed2 and ".git/index" in changed2
