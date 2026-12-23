@@ -472,7 +472,7 @@ class JsonRpcRouterMixin:
                         role=role,
                         scopes=scopes,
                         caller=caller,
-                        hop_depth=hop_depth,
+                        hop_depth=0 if (hop_depth is None and not hop_token) else hop_depth,
                         hop_token=hop_token,
                         correlation_id=effective_tc_id or effective_root_convo or None,
                         **before_kwargs,

@@ -452,3 +452,71 @@ def test_trusted_git_fast_detects_index_only_and_staged_blob_mutations(
     assert res2.acceptance_state == "REJECTED_VERIFICATION"
     changed2 = res2.shadow_diff["anomaly_filter"]["changed_files"]
     assert "mod.py" in changed2 and ".git/index" in changed2
+
+
+def test_jsonrpc_router_passes_explicit_zero_hop_only_without_hop_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_mesh.bus_lifecycle import sign_hop
+    from agent_mesh.gateway.jsonrpc_router import JsonRpcRouterMixin
+
+    monkeypatch.setenv("MESH_READONLY_GUARD_MODE", "trusted_git_fast")
+    repo = _init_repo(tmp_path, dirty=False)
+    hook, _ = _make_fast_hook(tmp_path, repo)
+    secret = b"hop-secret-fixture-bytes"
+    seen: list[tuple[object, str | None]] = []
+
+    class _Stop(RuntimeError):
+        pass
+
+    orig_before = hook.before_dispatch
+
+    def _capture_before(*args, **kwargs):
+        ctx = orig_before(*args, **kwargs)
+        seen.append((kwargs.get("hop_depth"), ctx.pre_worktree_snapshot[1] if ctx.pre_worktree_snapshot else None))
+        raise _Stop("captured")
+
+    monkeypatch.setattr(hook, "before_dispatch", _capture_before)
+    principal = SimpleNamespace(
+        role="operator",
+        scopes=frozenset({"task:send", "task:get"}),
+        max_depth=2,
+        token="op-token",
+        owner_id="op-owner",
+    )
+
+    class _Router(JsonRpcRouterMixin):
+        def __init__(self) -> None:
+            self.token_registry = SimpleNamespace(authenticate=lambda tok: principal if tok == "op-token" else None)
+            self._hop_secret = secret
+            self._book = SimpleNamespace(owner_of=lambda _tid: None)
+            self.contract_hook = hook
+
+    router = _Router()
+    rpc = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "mesh.invoke",
+        "params": {
+            "canonical_id": "code.universal.search",
+            "arguments": {"path": "mod.py", "workspace": str(repo)},
+        },
+    }
+
+    rpc_hop = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "mesh.invoke",
+        "params": {
+            "canonical_id": "code.universal.search",
+            "arguments": {"path": "mod.py"},
+            "metadata": {"worktree_path": str(repo)},
+        },
+    }
+
+    with pytest.raises(_Stop):
+        router.handle_jsonrpc(rpc, authorization="Bearer op-token", hop_token=None)
+    with pytest.raises(_Stop):
+        router.handle_jsonrpc(rpc_hop, authorization="Bearer op-token", hop_token=sign_hop(secret, 1))
+
+    assert seen == [(0, "git-fast-v1"), (1, "manifest-v1")]
