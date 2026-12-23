@@ -643,8 +643,7 @@ class QwenDesktopCdpAdapter:
                         poll_s=_NEW_CHAT_POLL_S,
                     )
 
-                before = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
-                call_id += 1
+                call_id, before = _wait_qwen_input_ready(ws, call_id)
                 prev_count = int(before.get("assistantCount") or 0)
                 prev_reply = str(before.get("reply") or "")
 
@@ -712,8 +711,7 @@ class QwenDesktopCdpAdapter:
                     call_id = _poll_assistant_count_zero(
                         ws, call_id, timeout_s=_NEW_CHAT_READY_TIMEOUT_S, poll_s=_NEW_CHAT_POLL_S
                     )
-                before = _cdp_eval_on_ws(ws, call_id, _QWEN_READ_STATE_JS, timeout_s=10.0) or {}
-                call_id += 1
+                call_id, before = _wait_qwen_input_ready(ws, call_id)
                 prev_count = int(before.get("assistantCount") or 0)
                 prev_reply = str(before.get("reply") or "")
                 submit_res = _cdp_eval_on_ws(
@@ -804,6 +802,35 @@ class QwenDesktopCdpAdapter:
             )
         finally:
             self._busy_lock.release()
+
+
+def _wait_qwen_input_ready(
+    ws: Any,
+    call_id: int,
+    *,
+    timeout_s: float = 15.0,
+    poll_s: float = 0.25,
+) -> tuple[int, dict[str, Any]]:
+    """Wait until Qwen Desktop composer textarea is hydrated in the DOM."""
+    deadline = time.monotonic() + float(timeout_s)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CdpProtocolError(
+                f"QWEN_INPUT_NOT_FOUND: composer textarea not hydrated within {timeout_s}s"
+            )
+        state = _cdp_eval_on_ws(
+            ws,
+            call_id,
+            _QWEN_READ_STATE_JS,
+            timeout_s=min(10.0, remaining),
+        ) or {}
+        call_id += 1
+        if isinstance(state, dict) and state.get("hasInput") is True:
+            return call_id, state
+        step = min(float(poll_s), max(0.0, deadline - time.monotonic()))
+        if step > 0:
+            time.sleep(step)
 
 
 def _poll_assistant_count_zero(ws: Any, call_id: int, *, timeout_s: float, poll_s: float) -> int:

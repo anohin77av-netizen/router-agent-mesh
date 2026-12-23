@@ -1604,6 +1604,19 @@ class AcpContractGuard:
             and cb.get("outcome") == "ok"
             for cb in raw_callbacks
         )
+        denied_tool_count = 0
+        successful_tool_count = 0
+        if isinstance(raw_callbacks, list):
+            for cb in raw_callbacks:
+                if not isinstance(cb, dict):
+                    continue
+                cb_method = str(cb.get("method") or "")
+                cb_outcome = str(cb.get("outcome") or "").strip().lower()
+                if cb_method == "session/request_permission" or cb_method.startswith("fs/"):
+                    if cb_outcome == "denied" or cb.get("error_code") is not None:
+                        denied_tool_count += 1
+                    elif cb_outcome in {"approved", "ok"}:
+                        successful_tool_count += 1
         files_modified: list[str] = []
         seen_files: set[str] = set()
         raw_files = turn_receipt.get("files_modified")
@@ -1636,12 +1649,26 @@ class AcpContractGuard:
             complete_tree = False
             stop_confirmed = False
         elif stop_reason == "end_turn" and not cancel_set:
-            if not raw_reply.strip() and not has_successful_write_cb:
+            reply_stripped = raw_reply.strip()
+            raw_errs_check = turn_receipt.get("tool_call_errors")
+            tool_err_count = len(raw_errs_check) if isinstance(raw_errs_check, list) else 0
+            if not reply_stripped and not has_successful_write_cb:
                 ok = False
                 stop_reason = "empty_response"
                 cleanup_state = "UNKNOWN"
                 complete_tree = False
                 stop_confirmed = False
+            elif (
+                (denied_tool_count > 0 or tool_err_count > 0)
+                and successful_tool_count == 0
+                and not has_successful_write_cb
+                and len(reply_stripped) < 512
+            ):
+                ok = False
+                stop_reason = "tool_denied_incomplete"
+                cleanup_state = "NOT_APPLICABLE"
+                complete_tree = True
+                stop_confirmed = True
             else:
                 ok = True
                 cleanup_state = "NOT_APPLICABLE"

@@ -1533,22 +1533,27 @@ class GeminiMcpIngress:
         if not prompt.strip():
             return self._rpc_err(req_id, -32602, "prompt must be a non-empty string")
         new_chat = bool(args.get("new_chat", False))
+        wait = bool(args.get("wait", True))
         default_stable = {"ask_desktop_gemini_ui": 2500, "ask_desktop_chatgpt_ui": 1500}.get(name, 1800)
-        default_timeout = (
-            120.0
-            if name == "ask_desktop_gemini_ui"
-            else (90.0 if name == "ask_desktop_chatgpt_ui" else 150.0)
-        )
+        if not wait and name in {"ask_desktop_gemini_ui", "ask_desktop_qwen_ui"}:
+            default_timeout = 240.0
+            max_timeout_s = 360.0
+        else:
+            default_timeout = (
+                120.0
+                if name == "ask_desktop_gemini_ui"
+                else (90.0 if name == "ask_desktop_chatgpt_ui" else 150.0)
+            )
+            max_timeout_s = 300.0
         try:
             reply_timeout_s = float(args.get("reply_timeout_s", default_timeout))
             stable_ms = int(args.get("stable_ms", default_stable))
         except (TypeError, ValueError) as exc:
             return self._rpc_err(req_id, -32602, f"invalid timing parameter: {exc}")
-        if not (0.1 <= reply_timeout_s <= 300.0):
-            return self._rpc_err(req_id, -32602, "reply_timeout_s must be within [0.1, 300.0]")
+        if not (0.1 <= reply_timeout_s <= max_timeout_s):
+            return self._rpc_err(req_id, -32602, f"reply_timeout_s must be within [0.1, {max_timeout_s}]")
         if not (50 <= stable_ms <= 30000):
             return self._rpc_err(req_id, -32602, "stable_ms must be within [50, 30000]")
-        wait = bool(args.get("wait", True))
         try:
             if name in {"ask_desktop_gemini_ui", "ask_desktop_qwen_ui", "ask_desktop_chatgpt_ui"} and not wait:
                 if name == "ask_desktop_chatgpt_ui":
