@@ -877,9 +877,16 @@ class AcpDispatchMixin:
             run.finish(self.state_dir, task_id, payload, context_level, record, result_data, exec_error)
         if self.contract_hook is not None and dispatch_ctx is not None:
             try:
-                self.contract_hook.after_dispatch(
+                post_res = self.contract_hook.after_dispatch(
                     dispatch_ctx, gateway_record=record, result_data=result_data, error=exec_error,
                 )
+                if post_res is not None:
+                    self.task_service.record_acceptance(
+                        task_id,
+                        post_res.acceptance_state,
+                        wp1_contract=post_res.to_dict(),
+                        task_state=post_res.task_state,
+                    )
             except Exception:
                 pass
 
@@ -987,6 +994,7 @@ class AcpDispatchMixin:
                         "id": tid,
                         "state": state,
                         "outcome": rec.get("outcome"),
+                        "acceptance": rec.get("acceptance"),
                         "cli_exit": rec.get("cli_exit"),
                     }
                     if rec.get("error_cause"):

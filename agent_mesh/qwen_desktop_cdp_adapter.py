@@ -22,6 +22,24 @@ class UIStreamStalledError(UITimeoutError):
 
     code = "UI_STREAM_STALLED"
 
+
+class UIReadyTimeoutError(UITimeoutError):
+    """Raised when Qwen CDP endpoint or composer input does not become ready in time."""
+
+    code = "UI_READY_TIMEOUT"
+
+
+class UISubmitTimeoutError(UITimeoutError):
+    """Raised when Qwen prompt insertion/submit does not confirm in time."""
+
+    code = "UI_SUBMIT_TIMEOUT"
+
+
+class UIFirstTokenTimeoutError(UITimeoutError):
+    """Raised when Qwen generation never starts before first_token_timeout_s."""
+
+    code = "UI_FIRST_TOKEN_TIMEOUT"
+
 DEFAULT_QWEN_CDP_ENDPOINT = "http://127.0.0.1:9229"
 DEFAULT_QWEN_MODEL = "Qwen4-Max"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -450,14 +468,27 @@ def _poll_qwen_ws_reply(
     requested_model: str = "",
     model_matched: bool | None = None,
     stream_stall_s: float = 45.0,
+    first_token_timeout_s: float | None = None,
+    completion_timeout_s: float | None = None,
+    ready_s: float | None = None,
+    submit_s: float | None = None,
 ) -> dict[str, Any]:
     """Shared stabilization poll loop for sync and split-lease Qwen CDP turns."""
-    deadline = time.monotonic() + float(reply_timeout_s)
+    poll_started = time.monotonic()
+    eff_completion = float(completion_timeout_s) if completion_timeout_s is not None else float(reply_timeout_s)
+    eff_first_token = (
+        float(first_token_timeout_s)
+        if first_token_timeout_s is not None
+        else min(45.0, eff_completion)
+    )
+    deadline = poll_started + eff_completion
+    first_token_deadline = poll_started + eff_first_token
+    first_token_at: float | None = None
     stable_s = max(0.05, float(stable_ms) / 1000.0)
     last_seen = ""
-    last_change = time.monotonic()
+    last_change = poll_started
     last_nonempty_reply = ""
-    last_content_change = time.monotonic()
+    last_content_change = poll_started
     inactive_since: float | None = None
 
     while time.monotonic() < deadline:
@@ -484,6 +515,13 @@ def _poll_qwen_ws_reply(
             is_active = False
             inactive_since = None
         has_new_turn = cur_count > prev_count or (cur_reply and cur_reply != prev_reply)
+        if first_token_at is None and (has_new_turn or is_active or bool(state.get("thinking"))):
+            first_token_at = now
+        if first_token_at is None and now >= first_token_deadline:
+            raise UIFirstTokenTimeoutError(
+                f"UI_FIRST_TOKEN_TIMEOUT: Qwen generation did not start within {eff_first_token:.1f}s "
+                f"(assistantCount={cur_count}, prev_count={prev_count})"
+            )
         has_unclosed_fence = _has_unclosed_code_fence(cur_reply)
         still_generating = (
             bool(state.get("generating"))
@@ -535,12 +573,19 @@ def _poll_qwen_ws_reply(
             and not _has_unclosed_code_fence(last_seen)
             and (now - last_change) >= required_stable_s
         ):
+            phase_timings = {
+                "ready_s": round(ready_s, 4) if ready_s is not None else None,
+                "submit_s": round(submit_s, 4) if submit_s is not None else None,
+                "first_token_s": round(first_token_at - poll_started, 4) if first_token_at is not None else None,
+                "completion_s": round(now - poll_started, 4),
+            }
             out: dict[str, Any] = {
                 "ok": True,
                 "app": "qwen",
                 "url": str(state.get("url") or url),
                 "title": str(state.get("title") or title),
                 "reply": last_seen,
+                "phase_timings_s": phase_timings,
             }
             if used_model:
                 out["model"] = used_model
@@ -571,6 +616,7 @@ def _poll_qwen_ws_reply(
         and not streaming_incomplete
         and not _has_unclosed_code_fence(cur_reply)
     ):
+        now_end = time.monotonic()
         out = {
             "ok": True,
             "app": "qwen",
@@ -578,6 +624,12 @@ def _poll_qwen_ws_reply(
             "title": str(state.get("title") or title),
             "reply": cur_reply,
             "recovered_on_deadline": True,
+            "phase_timings_s": {
+                "ready_s": round(ready_s, 4) if ready_s is not None else None,
+                "submit_s": round(submit_s, 4) if submit_s is not None else None,
+                "first_token_s": round(first_token_at - poll_started, 4) if first_token_at is not None else None,
+                "completion_s": round(now_end - poll_started, 4),
+            },
         }
         if used_model:
             out["model"] = used_model
@@ -610,6 +662,10 @@ class QwenDesktopCdpAdapter:
         reply_timeout_s: float = 150.0,
         stable_ms: int = 1800,
         model: str = DEFAULT_QWEN_MODEL,
+        ready_timeout_s: float = 15.0,
+        submit_timeout_s: float = 15.0,
+        first_token_timeout_s: float | None = None,
+        completion_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Submit a prompt to open Qwen Desktop <webview> over CDP and return stabilized reply."""
         if not isinstance(prompt, str) or not prompt.strip():
@@ -618,7 +674,8 @@ class QwenDesktopCdpAdapter:
         if not self._busy_lock.acquire(blocking=False):
             raise UILeaseBusyError("Qwen CDP chat roundtrip is already in progress")
         try:
-            targets = discover_cdp_targets(self.endpoint, timeout_s=3.0)
+            t_ready = time.monotonic()
+            targets = discover_cdp_targets(self.endpoint, timeout_s=min(3.0, float(ready_timeout_s)))
             selected = select_qwen_cdp_target(targets)
             if selected is None or not selected.ws_url:
                 raise CdpUnavailableError(
@@ -627,32 +684,43 @@ class QwenDesktopCdpAdapter:
 
             with ws_connect(
                 selected.ws_url,
-                open_timeout=10.0,
+                open_timeout=min(10.0, float(ready_timeout_s)),
                 close_timeout=2.0,
                 proxy=None,
                 max_size=None,
             ) as ws:
                 call_id = 1
                 if new_chat:
-                    _cdp_eval_on_ws(ws, call_id, _QWEN_NEW_CHAT_JS, timeout_s=10.0)
+                    _cdp_eval_on_ws(ws, call_id, _QWEN_NEW_CHAT_JS, timeout_s=min(10.0, float(ready_timeout_s)))
                     call_id += 1
                     call_id = _poll_assistant_count_zero(
                         ws,
                         call_id,
-                        timeout_s=_NEW_CHAT_READY_TIMEOUT_S,
+                        timeout_s=min(_NEW_CHAT_READY_TIMEOUT_S, float(ready_timeout_s)),
                         poll_s=_NEW_CHAT_POLL_S,
                     )
 
-                call_id, before = _wait_qwen_input_ready(ws, call_id)
+                try:
+                    call_id, before = _wait_qwen_input_ready(ws, call_id, timeout_s=float(ready_timeout_s))
+                except CdpProtocolError as exc:
+                    raise UIReadyTimeoutError(f"UI_READY_TIMEOUT: {exc}") from exc
+                ready_s = time.monotonic() - t_ready
                 prev_count = int(before.get("assistantCount") or 0)
                 prev_reply = str(before.get("reply") or "")
 
-                submit_res = _cdp_eval_on_ws(
-                    ws,
-                    call_id,
-                    _build_qwen_submit_js(prompt, model=model),
-                    timeout_s=10.0,
-                ) or {}
+                t_submit = time.monotonic()
+                try:
+                    submit_res = _cdp_eval_on_ws(
+                        ws,
+                        call_id,
+                        _build_qwen_submit_js(prompt, model=model),
+                        timeout_s=float(submit_timeout_s),
+                    ) or {}
+                except CdpProtocolError as exc:
+                    if "TimeoutError" in str(exc):
+                        raise UISubmitTimeoutError(f"UI_SUBMIT_TIMEOUT: {exc}") from exc
+                    raise
+                submit_s = time.monotonic() - t_submit
                 call_id += 1
                 if not submit_res.get("ok"):
                     raise CdpProtocolError(str(submit_res.get("error") or "Failed to submit prompt to Qwen DOM"))
@@ -672,6 +740,10 @@ class QwenDesktopCdpAdapter:
                     stable_ms=stable_ms,
                     requested_model=model,
                     model_matched=model_matched,
+                    first_token_timeout_s=first_token_timeout_s,
+                    completion_timeout_s=completion_timeout_s,
+                    ready_s=ready_s,
+                    submit_s=submit_s,
                 )
         finally:
             self._busy_lock.release()
@@ -683,6 +755,8 @@ class QwenDesktopCdpAdapter:
         prompt: str,
         new_chat: bool = False,
         model: str = DEFAULT_QWEN_MODEL,
+        ready_timeout_s: float = 15.0,
+        submit_timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         """Submit prompt to Qwen CDP and release the short busy lock immediately."""
         if not isinstance(prompt, str) or not prompt.strip():
@@ -691,7 +765,8 @@ class QwenDesktopCdpAdapter:
         if not self._busy_lock.acquire(blocking=False):
             raise UILeaseBusyError("Qwen CDP chat roundtrip is already in progress")
         try:
-            targets = discover_cdp_targets(self.endpoint, timeout_s=3.0)
+            t_ready = time.monotonic()
+            targets = discover_cdp_targets(self.endpoint, timeout_s=min(3.0, float(ready_timeout_s)))
             selected = select_qwen_cdp_target(targets)
             if selected is None or not selected.ws_url:
                 raise CdpUnavailableError(
@@ -699,24 +774,41 @@ class QwenDesktopCdpAdapter:
                 )
             with ws_connect(
                 selected.ws_url,
-                open_timeout=10.0,
+                open_timeout=min(10.0, float(ready_timeout_s)),
                 close_timeout=2.0,
                 proxy=None,
                 max_size=None,
             ) as ws:
                 call_id = 1
                 if new_chat:
-                    _cdp_eval_on_ws(ws, call_id, _QWEN_NEW_CHAT_JS, timeout_s=10.0)
+                    _cdp_eval_on_ws(ws, call_id, _QWEN_NEW_CHAT_JS, timeout_s=min(10.0, float(ready_timeout_s)))
                     call_id += 1
                     call_id = _poll_assistant_count_zero(
-                        ws, call_id, timeout_s=_NEW_CHAT_READY_TIMEOUT_S, poll_s=_NEW_CHAT_POLL_S
+                        ws,
+                        call_id,
+                        timeout_s=min(_NEW_CHAT_READY_TIMEOUT_S, float(ready_timeout_s)),
+                        poll_s=_NEW_CHAT_POLL_S,
                     )
-                call_id, before = _wait_qwen_input_ready(ws, call_id)
+                try:
+                    call_id, before = _wait_qwen_input_ready(ws, call_id, timeout_s=float(ready_timeout_s))
+                except CdpProtocolError as exc:
+                    raise UIReadyTimeoutError(f"UI_READY_TIMEOUT: {exc}") from exc
+                ready_s = time.monotonic() - t_ready
                 prev_count = int(before.get("assistantCount") or 0)
                 prev_reply = str(before.get("reply") or "")
-                submit_res = _cdp_eval_on_ws(
-                    ws, call_id, _build_qwen_submit_js(prompt, model=model), timeout_s=10.0
-                ) or {}
+                t_submit = time.monotonic()
+                try:
+                    submit_res = _cdp_eval_on_ws(
+                        ws,
+                        call_id,
+                        _build_qwen_submit_js(prompt, model=model),
+                        timeout_s=float(submit_timeout_s),
+                    ) or {}
+                except CdpProtocolError as exc:
+                    if "TimeoutError" in str(exc):
+                        raise UISubmitTimeoutError(f"UI_SUBMIT_TIMEOUT: {exc}") from exc
+                    raise
+                submit_s = time.monotonic() - t_submit
                 if not submit_res.get("ok"):
                     raise CdpProtocolError(str(submit_res.get("error") or "Failed to submit prompt to Qwen DOM"))
                 used_model = str(submit_res.get("selectedModel") or "").strip()
@@ -731,6 +823,10 @@ class QwenDesktopCdpAdapter:
                 "used_model": used_model,
                 "requested_model": model,
                 "model_matched": model_matched,
+                "phase_timings_s": {
+                    "ready_s": round(ready_s, 4),
+                    "submit_s": round(submit_s, 4),
+                },
             }
         finally:
             self._busy_lock.release()
@@ -746,6 +842,10 @@ class QwenDesktopCdpAdapter:
         used_model: str = "",
         reply_timeout_s: float = 180.0,
         stable_ms: int = 1800,
+        first_token_timeout_s: float | None = None,
+        completion_timeout_s: float | None = None,
+        ready_s: float | None = None,
+        submit_s: float | None = None,
     ) -> dict[str, Any]:
         """Poll an already-submitted Qwen CDP turn until stabilized without holding _busy_lock."""
         with ws_connect(
@@ -761,6 +861,10 @@ class QwenDesktopCdpAdapter:
                 used_model=used_model,
                 reply_timeout_s=reply_timeout_s,
                 stable_ms=stable_ms,
+                first_token_timeout_s=first_token_timeout_s,
+                completion_timeout_s=completion_timeout_s,
+                ready_s=ready_s,
+                submit_s=submit_s,
             )
 
     def read_desktop_chat(self, *, workspace_id: str) -> dict[str, Any]:

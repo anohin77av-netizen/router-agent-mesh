@@ -17,6 +17,7 @@ from collections import deque
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
+import hashlib
 import inspect
 import json
 import os
@@ -355,6 +356,14 @@ class UISecretBlockedError(UIAdapterError):
 
 class UITimeoutError(UIAdapterError):
     code = "UI_REPLY_TIMEOUT"
+
+
+class UIStaleContextError(UIAdapterError):
+    code = "UI_STALE_CONTEXT"
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -1432,18 +1441,39 @@ class GeminiDesktopUIAdapter:
         return str((read_fn(hwnd, use_markers=False) if supports_use_markers else read_fn(hwnd)) or "")
 
     def _fallback_unmarked_reply(
-        self, hwnd: int, *, previous_text: str, gen_probe: Any
+        self,
+        hwnd: int,
+        *,
+        previous_text: str,
+        gen_probe: Any,
+        initial_title: str | None = None,
+        prompt: str = "",
+        strict_correlation: bool = False,
     ) -> str | None:
         fallback = self._read_latest_reply_unmarked(hwnd).strip()
         fallback_gen = bool(gen_probe()) if callable(gen_probe) else False
-        if (
-            fallback
-            and fallback != previous_text
-            and not _is_gemini_refusal_reply(fallback)
-            and not fallback_gen
-        ):
-            return fallback
-        return None
+        if not fallback or fallback == previous_text or _is_gemini_refusal_reply(fallback) or fallback_gen:
+            if strict_correlation and previous_text and fallback == previous_text:
+                raise UIStaleContextError(
+                    "UI_STALE_CONTEXT: fallback reply matches previous turn text"
+                )
+            return None
+        if previous_text and strict_correlation:
+            start_marker = str(getattr(self.driver, "_last_start_marker", "") or "").strip()
+            title_changed = False
+            if initial_title is not None:
+                try:
+                    cur_title = str(self.driver.read_chat_title(hwnd) or "").strip()
+                    title_changed = bool(cur_title and cur_title != initial_title.strip())
+                except Exception:
+                    title_changed = False
+            prompt_prefix = (prompt.strip().splitlines()[0][:32] if (prompt or "").strip() else "")
+            marker_ok = bool(start_marker) or (bool(prompt_prefix) and prompt_prefix in fallback)
+            if not marker_ok and not title_changed:
+                raise UIStaleContextError(
+                    "UI_STALE_CONTEXT: cannot correlate unmarked Gemini reply with submitted prompt"
+                )
+        return fallback
 
     def poll_reply(
         self,
@@ -1454,6 +1484,9 @@ class GeminiDesktopUIAdapter:
         previous_text: str = "",
         stall_timeout_s: float = 45.0,
         require_focus: bool = True,
+        initial_title: str | None = None,
+        prompt: str = "",
+        strict_correlation: bool = False,
     ) -> str:
         timeout_val = max(0.2, float(timeout_s))
         deadline = time.monotonic() + timeout_val
@@ -1482,14 +1515,24 @@ class GeminiDesktopUIAdapter:
             elif (now - last_change) >= stall_limit and not still_generating:
                 if not last_seen or last_seen == previous_text:
                     recovered = self._fallback_unmarked_reply(
-                        hwnd, previous_text=previous_text, gen_probe=gen_probe
+                        hwnd,
+                        previous_text=previous_text,
+                        gen_probe=gen_probe,
+                        initial_title=initial_title,
+                        prompt=prompt,
+                        strict_correlation=strict_correlation,
                     )
                     if recovered is not None:
                         return recovered
                 raise UITimeoutError("UI_REPLY_TIMEOUT: Gemini reply stalled before timeout")
             time.sleep(min(0.15, stable_s / 3.0))
         recovered = self._fallback_unmarked_reply(
-            hwnd, previous_text=previous_text, gen_probe=gen_probe
+            hwnd,
+            previous_text=previous_text,
+            gen_probe=gen_probe,
+            initial_title=initial_title,
+            prompt=prompt,
+            strict_correlation=strict_correlation,
         )
         if recovered is not None:
             return recovered
@@ -1601,11 +1644,14 @@ class GeminiDesktopUIAdapter:
         new_chat: bool = False,
         reply_timeout_s: float = 90.0,
         stable_ms: int = 2500,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit a prompt to the interactive Gemini.exe window and return Gemini's stabilized reply."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise UIAdapterError("prompt must be a non-empty string")
         assert_safe_for_ui(prompt)
+        req_id = request_id or f"req_{secrets.token_hex(8)}"
+        turn_id = f"turn_{secrets.token_hex(6)}"
         with self.acquire_input_lease(owner_tag=workspace_id):
             hwnd = self.ensure_window_ready()
             used_prompt, chat_title, prev_reply, clear_verified = self._submit_with_new_chat_fallback(
@@ -1621,6 +1667,9 @@ class GeminiDesktopUIAdapter:
                 stable_ms=stable_ms,
                 previous_text=prev_reply,
                 stall_timeout_s=stall_s,
+                initial_title=chat_title,
+                prompt=used_prompt,
+                strict_correlation=True,
             )
             retried_on_refusal = False
             if _is_gemini_refusal_reply(reply):
@@ -1638,13 +1687,23 @@ class GeminiDesktopUIAdapter:
                     stable_ms=stable_ms,
                     previous_text=reply,
                     stall_timeout_s=stall_s,
+                    initial_title=chat_title,
+                    prompt=retry_prompt,
+                    strict_correlation=True,
                 )
                 retried_on_refusal = True
+            correlation_verified = bool(reply) and (reply != prev_reply)
             out: dict[str, Any] = {
                 "ok": True,
                 "hwnd": hwnd,
                 "chat_title": chat_title,
                 "reply": reply,
+                "request_id": req_id,
+                "turn_id": turn_id,
+                "prompt_sha256": _sha256_text(used_prompt),
+                "prev_reply_sha256": _sha256_text(prev_reply),
+                "response_sha256": _sha256_text(reply),
+                "correlation_verified": correlation_verified,
             }
             if retried_on_refusal:
                 out["retried_on_refusal"] = True
@@ -1659,14 +1718,17 @@ class GeminiDesktopUIAdapter:
         prompt: str,
         title_prefix: str = DEFAULT_CHAT_PREFIX,
         new_chat: bool = False,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit prompt under a short input lease and release immediately for async polling."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise UIAdapterError("prompt must be a non-empty string")
         assert_safe_for_ui(prompt)
+        req_id = request_id or f"req_{secrets.token_hex(8)}"
+        turn_id = f"turn_{secrets.token_hex(6)}"
         with self.acquire_input_lease(owner_tag=workspace_id):
             hwnd = self.ensure_window_ready()
-            _, chat_title, prev_reply, clear_verified = self._submit_with_new_chat_fallback(
+            used_prompt, chat_title, prev_reply, clear_verified = self._submit_with_new_chat_fallback(
                 hwnd,
                 prompt=prompt,
                 title_prefix=title_prefix,
@@ -1677,6 +1739,10 @@ class GeminiDesktopUIAdapter:
             "chat_title": chat_title,
             "prev_reply": prev_reply,
             "clear_verified": clear_verified,
+            "request_id": req_id,
+            "turn_id": turn_id,
+            "prompt_sha256": _sha256_text(used_prompt),
+            "prev_reply_sha256": _sha256_text(prev_reply),
         }
 
     def await_desktop_chat_reply(
@@ -1690,8 +1756,16 @@ class GeminiDesktopUIAdapter:
         reply_timeout_s: float = 180.0,
         stable_ms: int = 2500,
         clear_verified: bool | None = None,
+        request_id: str | None = None,
+        turn_id: str | None = None,
+        prompt_sha256: str | None = None,
+        prev_reply_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Poll for reply completion without holding the UI input lease."""
+        req_id = request_id or f"req_{secrets.token_hex(8)}"
+        eff_turn_id = turn_id or f"turn_{secrets.token_hex(6)}"
+        eff_prompt_sha = prompt_sha256 or _sha256_text(prompt)
+        eff_prev_sha = prev_reply_sha256 if prev_reply_sha256 is not None else _sha256_text(prev_reply)
         stall_s = max(45.0, min(float(reply_timeout_s) * 0.85, 180.0))
         reply = self.poll_reply(
             hwnd,
@@ -1700,6 +1774,9 @@ class GeminiDesktopUIAdapter:
             previous_text=prev_reply,
             stall_timeout_s=stall_s,
             require_focus=False,
+            initial_title=chat_title,
+            prompt=prompt,
+            strict_correlation=True,
         )
         retried_on_refusal = False
         if _is_gemini_refusal_reply(reply):
@@ -1719,13 +1796,23 @@ class GeminiDesktopUIAdapter:
                 previous_text=reply,
                 stall_timeout_s=stall_s,
                 require_focus=False,
+                initial_title=chat_title,
+                prompt=retry_prompt,
+                strict_correlation=True,
             )
             retried_on_refusal = True
+        correlation_verified = bool(reply) and (reply != prev_reply)
         out: dict[str, Any] = {
             "ok": True,
             "hwnd": hwnd,
             "chat_title": chat_title,
             "reply": reply,
+            "request_id": req_id,
+            "turn_id": eff_turn_id,
+            "prompt_sha256": eff_prompt_sha,
+            "prev_reply_sha256": eff_prev_sha,
+            "response_sha256": _sha256_text(reply),
+            "correlation_verified": correlation_verified,
         }
         if retried_on_refusal:
             out["retried_on_refusal"] = True

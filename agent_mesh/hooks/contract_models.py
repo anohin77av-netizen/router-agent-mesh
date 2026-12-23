@@ -222,6 +222,8 @@ class ContractDispatchContext:
     modular_adapters_enabled: bool = False
     assigned_checks: tuple[tuple[str, str | None], ...] = ()
     pre_worktree_snapshot: tuple[str, str, tuple[tuple[str, str], ...], str] | None = None
+    base_git_head: str | None = None
+    is_read_only_action: bool | None = None
 
 
 DispatchPlan = ContractDispatchContext

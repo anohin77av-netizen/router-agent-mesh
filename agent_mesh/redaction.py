@@ -40,6 +40,7 @@ SAFE_NON_SECRET_KEYS: frozenset[str] = frozenset(
         "max_tokens",
         "total_tokens",
         "meta_tokens",
+        "first_token_s",
     }
 )
 

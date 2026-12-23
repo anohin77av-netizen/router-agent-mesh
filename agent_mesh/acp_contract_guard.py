@@ -158,6 +158,76 @@ _READING_EXTEND_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PREAMBLE_INTENT_RE = re.compile(
+    r"^\s*(?:"
+    r"i(?:'ll|\s+will|\s*'m\s+going\s+to|\s+am\s+going\s+to)\b"
+    r"|let\s+me\b"
+    r"|now\s+i(?:'ll|\s+will)\b"
+    r"|first,?\s+i(?:'ll|\s+will)\b"
+    r"|сейчас\s+(?:я\s+)?(?:проверю|изучу|посмотрю|проанализирую|проведу)\b"
+    r"|начинаю\b"
+    r"|приступаю\b"
+    r")",
+    re.IGNORECASE,
+)
+_SUBSTANTIVE_RESULT_RE = re.compile(
+    r"(?:"
+    r"```"
+    r"|\{[^}\n]{2,}\}"
+    r"|\b(?:PASS|FAIL|P0|P1|P2|OK|VERDICT|FINDING|FINDINGS|COMPLETED|APPROVED|REJECTED)\b"
+    r"|\bline\s+\d+\b"
+    r"|\b[A-Za-z0-9_./\\-]+\.(?:py|js|ts|json|ya?ml|toml|sql|md):\d+"
+    r")",
+    re.IGNORECASE,
+)
+_EXPLICIT_NOOP_RE = re.compile(
+    r"(?:"
+    r"no\s+changes?\s+(?:needed|required|necessary|made)"
+    r"|already\s+(?:fixed|clean|implemented|up\s+to\s+date)"
+    r"|nothing\s+to\s+(?:change|fix|update)"
+    r"|изменени[яй]\s+не\s+требуется"
+    r"|уже\s+исправлено"
+    r"|правок\s+не\s+требуется"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _check_substantive_acp_output(
+    *,
+    reply_text: str,
+    read_only: bool,
+    allow_worktree_write: bool,
+    files_modified: Sequence[str],
+    has_successful_write_cb: bool,
+    denied_tool_count: int,
+    tool_err_count: int,
+) -> str | None:
+    """Reject preamble-only, tool-denied, and empty write completions (P0-2)."""
+    stripped = (reply_text or "").strip()
+    if not stripped:
+        return None if has_successful_write_cb else "empty_response"
+
+    has_substance = bool(_SUBSTANTIVE_RESULT_RE.search(stripped))
+    is_preamble = bool(_PREAMBLE_INTENT_RE.match(stripped)) and not has_substance
+
+    if (
+        (denied_tool_count > 0 or tool_err_count > 0)
+        and not has_successful_write_cb
+        and len(stripped) < 512
+        and not has_substance
+    ):
+        return "tool_denied_incomplete"
+
+    if allow_worktree_write and not read_only and not files_modified and not has_successful_write_cb:
+        if len(stripped) < 300 and is_preamble and not _EXPLICIT_NOOP_RE.search(stripped):
+            return "write_noop_incomplete"
+
+    if len(stripped) < 420 and is_preamble:
+        return "preamble_only_incomplete"
+
+    return None
+
 _FALLBACK_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|AIza|sk-)[A-Za-z0-9_\-]{12,}"),
@@ -1652,20 +1722,24 @@ class AcpContractGuard:
             reply_stripped = raw_reply.strip()
             raw_errs_check = turn_receipt.get("tool_call_errors")
             tool_err_count = len(raw_errs_check) if isinstance(raw_errs_check, list) else 0
-            if not reply_stripped and not has_successful_write_cb:
+            incomplete_reason = _check_substantive_acp_output(
+                reply_text=reply_stripped,
+                read_only=bool(req.read_only),
+                allow_worktree_write=bool(allow_worktree_write),
+                files_modified=files_modified,
+                has_successful_write_cb=has_successful_write_cb,
+                denied_tool_count=denied_tool_count,
+                tool_err_count=tool_err_count,
+            )
+            if incomplete_reason == "empty_response":
                 ok = False
                 stop_reason = "empty_response"
                 cleanup_state = "UNKNOWN"
                 complete_tree = False
                 stop_confirmed = False
-            elif (
-                (denied_tool_count > 0 or tool_err_count > 0)
-                and successful_tool_count == 0
-                and not has_successful_write_cb
-                and len(reply_stripped) < 512
-            ):
+            elif incomplete_reason is not None:
                 ok = False
-                stop_reason = "tool_denied_incomplete"
+                stop_reason = incomplete_reason
                 cleanup_state = "NOT_APPLICABLE"
                 complete_tree = True
                 stop_confirmed = True

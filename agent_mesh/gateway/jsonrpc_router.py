@@ -734,7 +734,17 @@ class JsonRpcRouterMixin:
                     error=exec_error,
                 )
                 if post_res is not None and isinstance(record, dict):
-                    record = {**record, "wp1_contract": post_res.to_dict()}
+                    wp1_dict = post_res.to_dict()
+                    updated = self.task_service.record_acceptance(
+                        task_id,
+                        post_res.acceptance_state,
+                        wp1_contract=wp1_dict,
+                        task_state=post_res.task_state,
+                    )
+                    if isinstance(updated, dict):
+                        record = {**updated, "wp1_contract": wp1_dict}
+                    else:
+                        record = {**record, "acceptance": post_res.acceptance_state, "wp1_contract": wp1_dict}
             if modular_call and exec_error is not None:
                 rpc_err = _rpc_error_from_exception(req_id, exec_error)
                 if rpc_err is not None:

@@ -424,6 +424,8 @@ class PostRunEgressFilter:
         self,
         worktree: Path,
         staging_dir: Path,
+        *,
+        changed_files_scope: Sequence[str] | None = None,
     ) -> tuple[list[tuple[str, Path, Path]], str, list[str]]:
         """Discover modified/added files from actual git state (not agent self-report).
 
@@ -432,6 +434,16 @@ class PostRunEgressFilter:
             - unified diff text
             - list of discovery errors (non-empty -> INCOMPLETE)
         """
+        scope_set: set[str] | None = None
+        if changed_files_scope is not None:
+            scope_set = {
+                str(p).replace("\\", "/").lstrip("./")
+                for p in changed_files_scope
+                if str(p).strip() and str(p).strip() != "<HEAD>"
+            }
+            if not scope_set:
+                return [], "", []
+
         def run(*args: str) -> GateSubprocessResult:
             try:
                 argv = git_command(worktree, args[0], *args[1:])
@@ -468,6 +480,9 @@ class PostRunEgressFilter:
                     idx += 1
             if "D" in xy:
                 continue
+            rel_norm = rel.lstrip("./")
+            if scope_set is not None and rel_norm not in scope_set:
+                continue
             target_path = (worktree / rel).resolve()
             if not target_path.is_relative_to(worktree.resolve()) or not target_path.is_file():
                 continue
@@ -478,7 +493,24 @@ class PostRunEgressFilter:
             ref_path = staging_dir / "ref" / rel
             ref_path.parent.mkdir(parents=True, exist_ok=True)
             if "?" in xy or "A" in xy:
-                ref_path.write_text("", encoding="utf-8")
+                empty_ref = ""
+                suffix = target_path.suffix.lower()
+                if suffix in {".json", ".yaml", ".yml"}:
+                    try:
+                        raw_txt = target_path.read_text(encoding="utf-8", errors="replace")
+                        if suffix == ".json":
+                            parsed = json.loads(raw_txt)
+                        else:
+                            import yaml
+
+                            parsed = yaml.safe_load(raw_txt)
+                        if isinstance(parsed, dict):
+                            empty_ref = "{}"
+                        elif isinstance(parsed, list):
+                            empty_ref = "[]"
+                    except Exception:
+                        empty_ref = "{}"
+                ref_path.write_text(empty_ref, encoding="utf-8")
             else:
                 show_res = run("show", f"HEAD:{rel}")
                 if show_res.exit_code == 0:
@@ -960,6 +992,7 @@ class PostRunEgressFilter:
         read_only: bool = True,
         receipt_hint: str = "pending",
         max_inline_bytes: int | None = None,
+        changed_files_scope: Sequence[str] | None = None,
     ) -> EgressFilterReport:
         """Execute Contour-2 checks outside DB transactions and pool locks."""
         self._assert_no_locks_held()
@@ -976,7 +1009,7 @@ class PostRunEgressFilter:
                 if candidate_wt.is_dir():
                     wt_resolved = candidate_wt
                     pairs, diff_text, git_errors = self._discover_git_changes(
-                        wt_resolved, staging_dir
+                        wt_resolved, staging_dir, changed_files_scope=changed_files_scope
                     )
                     if git_errors:
                         checks.append(

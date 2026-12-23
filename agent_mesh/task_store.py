@@ -640,6 +640,48 @@ class TaskBook:
 
         return self._apply(task_id, change)
 
+    def record_acceptance(
+        self,
+        task_id: str,
+        acceptance_state: str,
+        *,
+        wp1_contract: dict[str, Any] | None = None,
+        task_state: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist final contract acceptance on the task record and reconcile status truth."""
+        def change(task):
+            if task is None:
+                return None, None
+            task["acceptance"] = str(acceptance_state)
+            if wp1_contract is not None:
+                task["wp1_contract"] = dict(wp1_contract)
+            status = task.get("status")
+            cur_state = status.get("state") if isinstance(status, dict) else None
+            if acceptance_state == "REJECTED_VERIFICATION" or (
+                task_state == "FAILED" and cur_state == "completed"
+            ):
+                if "raw_outcome" not in task:
+                    task["raw_outcome"] = task.get("outcome")
+                task["outcome"] = "failed"
+                msg = f"verification_rejected:{acceptance_state}"
+                task["status"] = {"state": "failed", "message": msg}
+                if not task.get("error_cause"):
+                    task["error_cause"] = msg
+            elif (
+                acceptance_state == "EVIDENCE_INCOMPLETE"
+                and task_state == "QUARANTINED"
+                and cur_state == "completed"
+            ):
+                if "raw_outcome" not in task:
+                    task["raw_outcome"] = task.get("outcome")
+                task["status"] = {"state": "failed", "message": "evidence_incomplete"}
+                if not task.get("error_cause"):
+                    task["error_cause"] = "evidence_incomplete"
+            task["updated_at"] = time.time()
+            return task, task
+
+        return self._apply(task_id, change)
+
     def expire_queued(
         self,
         task_id: str,

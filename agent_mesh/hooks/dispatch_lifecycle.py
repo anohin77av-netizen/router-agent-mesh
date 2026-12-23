@@ -65,6 +65,63 @@ from ..storage.ledger_init import LedgerBoundaryError, LedgerIdempotencyConflict
 logger = logging.getLogger("agent_mesh.gateway_contract_hook")
 
 _HEAD_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_BASE_GIT_HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _resolve_base_git_head(worktree_path: str | None) -> str | None:
+    """Resolve current 40-hex git HEAD OID without spawning a subprocess."""
+    if not worktree_path:
+        return None
+    try:
+        wt = Path(worktree_path)
+        marker = wt / ".git"
+        if marker.is_file():
+            content = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if not content.startswith("gitdir:"):
+                return None
+            raw_dir = content[7:].strip()
+            git_dir = Path(raw_dir)
+            if not git_dir.is_absolute():
+                git_dir = (wt / git_dir).resolve()
+            common_file = git_dir / "commondir"
+            if common_file.is_file():
+                rel_common = common_file.read_text(encoding="utf-8", errors="replace").strip()
+                common_dir = (git_dir / rel_common).resolve()
+            else:
+                common_dir = git_dir
+        elif marker.is_dir():
+            git_dir = marker
+            common_dir = marker
+        else:
+            return None
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+        head_text = head_file.read_text(encoding="utf-8", errors="replace").strip()
+        if _BASE_GIT_HEAD_RE.fullmatch(head_text):
+            return head_text
+        if not head_text.startswith("ref:"):
+            return None
+        ref_rel = head_text[4:].strip()
+        if not ref_rel or ".." in ref_rel.split("/") or ref_rel.startswith("/"):
+            return None
+        for base in (git_dir, common_dir):
+            ref_path = base / ref_rel
+            if ref_path.is_file():
+                oid = ref_path.read_text(encoding="utf-8", errors="replace").strip()
+                return oid if _BASE_GIT_HEAD_RE.fullmatch(oid) else None
+        packed = common_dir / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line or line.startswith(("#", "^")):
+                    continue
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and parts[1].strip() == ref_rel:
+                    oid = parts[0].strip()
+                    return oid if _BASE_GIT_HEAD_RE.fullmatch(oid) else None
+        return None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _parse_porcelain_v2_z(stdout: str) -> tuple[str | None, list[tuple[str, str]]]:
@@ -379,7 +436,12 @@ class DispatchLifecycleMixin:
                 canonical_id = f"legacy.gateway.{_safe_fs_segment(skill).lower()}"
                 schema_digest = _sha256_text(f"legacy:{skill}:1.0.0")
                 backend_plane = "legacy_gateway"
-            effect = EffectClass.READ_ONLY
+            if skill == "delegate_acp_session":
+                is_acp_ro = bool(payload.get("read_only", True))
+                effect = EffectClass.READ_ONLY if is_acp_ro else EffectClass.EXECUTE
+            else:
+                is_acp_ro = None
+                effect = EffectClass.READ_ONLY
             session_mode = SessionMode.STATELESS_RPC
             initial_cleanup = "PENDING"
 
@@ -454,7 +516,10 @@ class DispatchLifecycleMixin:
                     worktree_path=worktree_path,
                 )
 
-        # READ_ONLY post-run guard: snapshot the worktree OUTSIDE stripe_lock/self._lock.
+        is_acp_session_call = (cap is None and skill == "delegate_acp_session")
+        base_git_head = _resolve_base_git_head(worktree_path) if worktree_path is not None else None
+
+        # READ_ONLY post-run guard (and ACP session diff scoping): snapshot OUTSIDE stripe_lock/self._lock.
         fast_guard_eligible = (
             os.environ.get("MESH_READONLY_GUARD_MODE", "").strip().lower() == "trusted_git_fast"
             and eff_role == "operator"
@@ -468,9 +533,11 @@ class DispatchLifecycleMixin:
         if (
             self.post_run_filter is not None
             and self.post_run_filter is self._default_stage3_post_run_filter
-            and cap is not None
-            and cap.effect == EffectClass.READ_ONLY
             and worktree_path is not None
+            and (
+                (cap is not None and cap.effect == EffectClass.READ_ONLY)
+                or is_acp_session_call
+            )
         ):
             if fast_guard_eligible:
                 pre_worktree_snapshot = snapshot_trusted_git_fast(worktree_path)
@@ -478,7 +545,7 @@ class DispatchLifecycleMixin:
                     pre_worktree_snapshot = _snapshot_worktree_state(worktree_path)
             else:
                 pre_worktree_snapshot = _snapshot_worktree_state(worktree_path)
-            if pre_worktree_snapshot is None:
+            if pre_worktree_snapshot is None and cap is not None and cap.effect == EffectClass.READ_ONLY:
                 raise ContractHookRejection(-32002, "WORKTREE_SNAPSHOT_UNAVAILABLE", "Cannot establish read-only baseline")
 
         assigned_checks: tuple[tuple[str, str | None], ...] = ()
@@ -710,6 +777,7 @@ class DispatchLifecycleMixin:
                         actor="a2a_gateway",
                         hop_depth=eff_hop_depth,
                         worktree_path=worktree_path,
+                        base_git_head=base_git_head,
                     )
                 except LedgerIdempotencyConflictError as exc:
                     raise ContractHookRejection(exc.rpc_code, exc.code, str(exc)) from exc
@@ -827,6 +895,8 @@ class DispatchLifecycleMixin:
                     stage_agent_id=eff_stage_caller,
                     assigned_checks=assigned_checks,
                     pre_worktree_snapshot=pre_worktree_snapshot,
+                    base_git_head=base_git_head,
+                    is_read_only_action=is_acp_ro if is_acp_session_call else None,
                 )
 
     def authorize_cancel(
@@ -1341,17 +1411,28 @@ class DispatchLifecycleMixin:
             is_ro = (
                 ctx.capability.effect == EffectClass.READ_ONLY
                 if ctx.capability is not None
-                else True
+                else (ctx.is_read_only_action if ctx.is_read_only_action is not None else True)
             )
             inline_cap = (
                 ctx.capability.max_inline_bytes if ctx.capability is not None else None
             )
             default_filter = self.post_run_filter is self._default_stage3_post_run_filter
-            # Never treat an uncatalogued capability (ctx.capability is None) as READ_ONLY for skipping.
+            # Never treat an uncatalogued non-ACP capability (ctx.capability is None) as READ_ONLY for skipping.
             is_catalog_ro = (
                 ctx.capability is not None and ctx.capability.effect == EffectClass.READ_ONLY
             )
+            is_acp_ro = (
+                ctx.capability is None
+                and ctx.canonical_id == "mesh.acp.session"
+                and ctx.is_read_only_action is True
+            )
+            is_acp_rw = (
+                ctx.capability is None
+                and ctx.canonical_id == "mesh.acp.session"
+                and ctx.is_read_only_action is False
+            )
             full_evaluate = True
+            changed_files_scope: tuple[str, ...] | None = None
             pre_snap = ctx.pre_worktree_snapshot
             if eff_wt and (path_changed or (default_filter and (not ctx.worktree_path or (is_catalog_ro and pre_snap is None)))):
                 full_evaluate = False
@@ -1359,7 +1440,7 @@ class DispatchLifecycleMixin:
                     ctx=ctx, eff_wt="<unverified>", mutated=("<unverified-worktree>",),
                     raw_trace=raw_trace, trace_agent=trace_agent, is_ro=is_ro, inline_cap=inline_cap,
                 )
-            elif default_filter and eff_wt and is_catalog_ro and pre_snap is not None:
+            elif default_filter and eff_wt and (is_catalog_ro or is_acp_ro) and pre_snap is not None:
                 try:
                     same_wt = Path(str(eff_wt)).expanduser().resolve() == Path(pre_snap[0])
                 except (OSError, RuntimeError, ValueError):
@@ -1393,15 +1474,33 @@ class DispatchLifecycleMixin:
                         is_ro=is_ro,
                         inline_cap=inline_cap,
                     )
+            elif default_filter and eff_wt and is_acp_rw and pre_snap is not None:
+                try:
+                    same_wt = Path(str(eff_wt)).expanduser().resolve() == Path(pre_snap[0])
+                except (OSError, RuntimeError, ValueError):
+                    same_wt = False
+                post_snap = None
+                if same_wt:
+                    if pre_snap[1] == "git-fast-v1":
+                        post_snap = snapshot_trusted_git_fast(str(eff_wt))
+                    elif pre_snap[1] == "manifest-v1":
+                        post_snap = _snapshot_worktree_state(str(eff_wt))
+                if post_snap is not None:
+                    changed_files_scope = tuple(
+                        p for p in _diff_worktree_snapshots(pre_snap, post_snap) if p != "<HEAD>"
+                    )
             if full_evaluate and (not default_filter or eff_wt or raw_trace):
-                egress_report = self.post_run_filter.evaluate(
-                    worktree_path=eff_wt,
-                    trace_text=raw_trace,
-                    agent=trace_agent,
-                    read_only=is_ro,
-                    receipt_hint=ctx.attempt_id,
-                    max_inline_bytes=inline_cap,
-                )
+                eval_kwargs: dict[str, Any] = {
+                    "worktree_path": eff_wt,
+                    "trace_text": raw_trace,
+                    "agent": trace_agent,
+                    "read_only": is_ro,
+                    "receipt_hint": ctx.attempt_id,
+                    "max_inline_bytes": inline_cap,
+                }
+                if changed_files_scope is not None:
+                    eval_kwargs["changed_files_scope"] = changed_files_scope
+                egress_report = self.post_run_filter.evaluate(**eval_kwargs)
 
         with self._lock:
             self._active_attempts.pop(ctx.gateway_task_id, None)

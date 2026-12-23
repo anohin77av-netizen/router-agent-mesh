@@ -404,6 +404,33 @@ class TaskService:
             self.record_event(task_id, "task_finished", {"state": state, "cli_exit": cli_exit})
             return rec
 
+    def record_acceptance(
+        self,
+        task_id: str,
+        acceptance_state: str,
+        *,
+        wp1_contract: dict[str, Any] | None = None,
+        task_state: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._book.record_acceptance(
+                task_id,
+                acceptance_state,
+                wp1_contract=wp1_contract,
+                task_state=task_state,
+            )
+            if rec is not None:
+                self.record_event(
+                    task_id,
+                    "task_acceptance_recorded",
+                    {
+                        "acceptance": str(acceptance_state),
+                        "task_state": task_state,
+                        "status_state": (rec.get("status") or {}).get("state") if isinstance(rec.get("status"), dict) else None,
+                    },
+                )
+            return rec
+
     def reconcile_task(self, task_id: str, *, wait_s: float = 0.0) -> dict[str, Any]:
         with self._lock:
             task = self.get_task(task_id)
