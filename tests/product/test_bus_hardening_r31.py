@@ -106,6 +106,8 @@ def test_task_service_record_acceptance_accepted_and_incomplete(tmp_path: Path):
     assert inc_rec["acceptance"] == "EVIDENCE_INCOMPLETE"
     assert inc_rec["status"]["state"] == "failed"
     assert inc_rec["status"]["message"] == "evidence_incomplete"
+    assert inc_rec["outcome"] == "failed"
+    assert inc_rec["raw_outcome"] == "completed"
 
 
 def test_tasks_wait_any_includes_acceptance(tmp_path: Path):
@@ -267,6 +269,67 @@ def test_substantive_acp_output_gate_rejects_preamble_and_tool_denied():
     assert (
         _check_substantive_acp_output(
             reply_text="No changes needed; already fixed in HEAD.",
+            read_only=False,
+            allow_worktree_write=True,
+            files_modified=[],
+            has_successful_write_cb=False,
+            denied_tool_count=0,
+            tool_err_count=0,
+        )
+        is None
+    )
+
+    for prose_preamble in (
+        "Let me check if the tests pass.",
+        "I'll review the code and report any findings.",
+        "I'll check if everything is ok.",
+        "Сейчас я проверю, есть ли finding в коде.",
+    ):
+        assert (
+            _check_substantive_acp_output(
+                reply_text=prose_preamble,
+                read_only=True,
+                allow_worktree_write=False,
+                files_modified=[],
+                has_successful_write_cb=False,
+                denied_tool_count=0,
+                tool_err_count=0,
+            )
+            == "preamble_only_incomplete"
+        ), prose_preamble
+
+    # Tool denied must fail even when prose mentions "pass"
+    assert (
+        _check_substantive_acp_output(
+            reply_text="I'll check if the tests pass.",
+            read_only=True,
+            allow_worktree_write=False,
+            files_modified=[],
+            has_successful_write_cb=False,
+            denied_tool_count=1,
+            tool_err_count=0,
+        )
+        == "tool_denied_incomplete"
+    )
+
+    # RW preamble mentioning "pass" with 0 modified files
+    assert (
+        _check_substantive_acp_output(
+            reply_text="I'll edit foo.py so the tests pass.",
+            read_only=False,
+            allow_worktree_write=True,
+            files_modified=[],
+            has_successful_write_cb=False,
+            denied_tool_count=0,
+            tool_err_count=0,
+        )
+        == "write_noop_incomplete"
+    )
+
+    # RW explicit no-op starting with preamble is accepted
+    assert (
+        _check_substantive_acp_output(
+            reply_text="Let me check — no changes needed.",
             read_only=False,
             allow_worktree_write=True,
             files_modified=[],
@@ -530,6 +593,13 @@ def test_export_wave_bundle_sanitizes_and_detects_secrets(tmp_path: Path):
         conn.execute("CREATE TABLE board_messages (seq INTEGER, summary TEXT)")
         conn.execute("INSERT INTO board_messages VALUES (1, 'hello')")
 
+    junit_dir = tmp_path / "junit"
+    junit_dir.mkdir()
+    fake_xml_tok = "sk" + "-" + "XmlSecretValue1234567890"
+    (junit_dir / "test.xml").write_text(
+        f'<testsuite name="s"><testcase name="t" file="C:\\\\Users\\\\OtherUser\\\\proj\\\\t.py">{fake_xml_tok}</testcase></testsuite>\n',
+        encoding="utf-8",
+    )
     script = Path(__file__).resolve().parents[2] / "scripts" / "export_wave_bundle.py"
     out_clean = tmp_path / "bundle_clean"
     r_ok = subprocess.run(
@@ -542,6 +612,8 @@ def test_export_wave_bundle_sanitizes_and_detects_secrets(tmp_path: Path):
             str(out_clean),
             "--wave-id",
             "test-wave",
+            "--junit-dir",
+            str(junit_dir),
             "--sanitize-paths",
         ],
         capture_output=True,
@@ -551,6 +623,9 @@ def test_export_wave_bundle_sanitizes_and_detects_secrets(tmp_path: Path):
     scan_ok = json.loads((out_clean / "secret_scan.json").read_text(encoding="utf-8"))
     assert scan_ok["status"] == "PASS"
     assert scan_ok["hits"] == 0
+    xml_out = (out_clean / "junit" / "test.xml").read_text(encoding="utf-8")
+    assert fake_xml_tok not in xml_out
+    assert "OtherUser" not in xml_out
     manifest = json.loads((out_clean / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["stats"]["worker_ok_count"] == 1
     assert manifest["stats"]["ledger_accepted_count"] == 1

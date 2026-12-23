@@ -173,12 +173,12 @@ _PREAMBLE_INTENT_RE = re.compile(
 _SUBSTANTIVE_RESULT_RE = re.compile(
     r"(?:"
     r"```"
-    r"|\{[^}\n]{2,}\}"
-    r"|\b(?:PASS|FAIL|P0|P1|P2|OK|VERDICT|FINDING|FINDINGS|COMPLETED|APPROVED|REJECTED)\b"
+    r"|\{[^{}\n]*:[^{}\n]*\}"
+    r"|\b(?:VERDICT|FINDING|FINDINGS)\s*[:=-]"
+    r"|\b(?:P[012]|PASS|FAIL|APPROVED|REJECTED)\b"
     r"|\bline\s+\d+\b"
     r"|\b[A-Za-z0-9_./\\-]+\.(?:py|js|ts|json|ya?ml|toml|sql|md):\d+"
-    r")",
-    re.IGNORECASE,
+    r")"
 )
 _EXPLICIT_NOOP_RE = re.compile(
     r"(?:"
@@ -220,7 +220,9 @@ def _check_substantive_acp_output(
         return "tool_denied_incomplete"
 
     if allow_worktree_write and not read_only and not files_modified and not has_successful_write_cb:
-        if len(stripped) < 300 and is_preamble and not _EXPLICIT_NOOP_RE.search(stripped):
+        if _EXPLICIT_NOOP_RE.search(stripped) and denied_tool_count == 0 and tool_err_count == 0:
+            return None
+        if len(stripped) < 300 and is_preamble:
             return "write_noop_incomplete"
 
     if len(stripped) < 420 and is_preamble:

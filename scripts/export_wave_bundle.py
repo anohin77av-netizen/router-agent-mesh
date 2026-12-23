@@ -31,10 +31,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from agent_mesh.redaction import redact_secrets, scan_secrets  # noqa: E402
+from agent_mesh.redaction import redact_secrets, redact_text, scan_secrets  # noqa: E402
 
 _TEXT_SUFFIXES = frozenset({".json", ".jsonl", ".xml", ".md", ".txt", ".log", ".csv"})
-_WIN_USER_HOME_RE = re.compile(r"(?i)(?:file:///)?[A-Za-z]:[/\\]Users[/\\][^/\\\"'\s,;]+")
+_WIN_USER_HOME_RE = re.compile(
+    r"(?i)(?:file:///)?[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[^/\\\"'\s,;]+"
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -316,10 +318,10 @@ def export_wave_bundle(
             dest = junit_out / xml_file.name
             if sanitize_paths:
                 xml_txt = xml_file.read_text(encoding="utf-8", errors="replace")
-                dest.write_text(
-                    _sanitize_text(xml_txt, state_dir=state_res, workspace_dir=workspace_dir),
-                    encoding="utf-8",
+                xml_txt = _sanitize_text(
+                    redact_text(xml_txt), state_dir=state_res, workspace_dir=workspace_dir
                 )
+                dest.write_text(xml_txt, encoding="utf-8")
             else:
                 shutil.copy2(xml_file, dest)
 

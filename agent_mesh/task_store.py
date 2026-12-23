@@ -674,6 +674,7 @@ class TaskBook:
             ):
                 if "raw_outcome" not in task:
                     task["raw_outcome"] = task.get("outcome")
+                task["outcome"] = "failed"
                 task["status"] = {"state": "failed", "message": "evidence_incomplete"}
                 if not task.get("error_cause"):
                     task["error_cause"] = "evidence_incomplete"
