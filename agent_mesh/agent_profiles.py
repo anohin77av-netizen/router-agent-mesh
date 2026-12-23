@@ -530,7 +530,7 @@ def build_writable_worker_profile(
     elif norm_id == "codex":
         codex_bin = shutil.which("codex") or "codex"
         executable = codex_bin
-        argv = [codex_bin, "exec", "-s", "workspace-write", "--json", "--skip-git-repo-check", *add_dir_args]
+        argv = [codex_bin, "exec", "-s", "workspace-write", "--no-subagents", "--json", "--skip-git-repo-check", *add_dir_args]
     elif norm_id == "grok":
         grok_bin = shutil.which("grok") or "grok"
         executable = grok_bin
