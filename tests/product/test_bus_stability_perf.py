@@ -299,12 +299,47 @@ def test_stab_delta_03_shutdown_during_start_never_yields_and_closes_client(tmp_
 
 
 
+def _make_long_fixture(path: Path) -> None:
+    """Only skip if the OS itself rejects the test directory before the CLI runs."""
+    try:
+        path.mkdir(parents=True)
+    except OSError as exc:
+        code = getattr(exc, "winerror", None)
+        # WinError 3 also means "missing path". Never swallow it for a short path
+        # or when even the parent directory is missing.
+        units = len(str(path.absolute()).encode("utf-16-le", "surrogatepass")) // 2
+        if code in (3, 206) and units >= 248 and path.parent.is_dir():
+            pytest.skip(f"LONG_PATH_FIXTURE_UNAVAILABLE (WinError {code}). Recheck with LongPathsEnabled=1")
+        raise
+
+
+@pytest.mark.parametrize("code", [3, 206])
+def test_long_fixture_windows_limits(tmp_path, monkeypatch, code):
+    exc = FileNotFoundError("fixture rejected")
+    exc.winerror = code
+    def fail(*args, **kwargs):
+        raise exc
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "mkdir", fail)
+        with pytest.raises(pytest.skip.Exception, match="LONG_PATH_FIXTURE_UNAVAILABLE"):
+            _make_long_fixture(tmp_path / ("W" * 248))
+        with pytest.raises(FileNotFoundError):
+            _make_long_fixture(tmp_path / "short")
+        with pytest.raises(FileNotFoundError):
+            _make_long_fixture(tmp_path / "missing" / ("W" * 248))
+        exc.winerror = 5
+        with pytest.raises(FileNotFoundError):
+            _make_long_fixture(tmp_path / ("W" * 248))
+
+
 @pytest.mark.windows_only
 def test_stab_exec_05_long_state_path_runs_via_public_cli(tmp_path: Path):
     # Long attempt/state paths (> MAX_PATH) must work; only the process *cwd* (workspace) is limited.
     ws = tmp_path / "ws"
     ws.mkdir()
     st = tmp_path / ("L" * 90) / ("M" * 90) / ("state_" + "S" * 60)
+    _make_long_fixture(st)
     assert cli_main(["--workspace", str(ws), "--state-dir", str(st), "init"]) == 0
     proc = subprocess.run(
         [sys.executable, "-m", "agent_mesh.cli", "--workspace", str(ws), "--state-dir", str(st),
@@ -318,7 +353,7 @@ def test_stab_exec_05_long_state_path_runs_via_public_cli(tmp_path: Path):
 @pytest.mark.windows_only
 def test_stab_exec_05_overlong_workspace_is_rejected_with_clear_reason(tmp_path: Path):
     ws = tmp_path / ("W" * 120) / ("V" * 120)
-    ws.mkdir(parents=True)
+    _make_long_fixture(ws)
     st = tmp_path / "state"
     assert cli_main(["--workspace", str(ws), "--state-dir", str(st), "init"]) == 0
     proc = subprocess.run(

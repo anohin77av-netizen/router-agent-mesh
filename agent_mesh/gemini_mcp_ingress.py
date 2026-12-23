@@ -1097,14 +1097,13 @@ class GeminiMcpIngress:
         diff_stat = ""
         try:
             if rel_staged and self._can_read_git_diff(worktree_root):
-                from .gui.git_trust import _GIT_FLAGS, _git_env
+                from .safe_git import git_command, git_env
 
                 proc = subprocess.run(
-                    ["git", *_GIT_FLAGS, "--literal-pathspecs", "-C", str(worktree_root),
-                     "diff", "--stat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
-                     "--", *rel_staged],
+                    git_command(worktree_root, "diff", "--stat", "--", *rel_staged),
+                    stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=5, check=False, env=_git_env(),
+                    timeout=5, check=False, env=git_env(),
                 )
                 if proc.returncode == 0:
                     diff_stat = (proc.stdout or "").strip()

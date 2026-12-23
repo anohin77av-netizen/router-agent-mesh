@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -72,7 +73,7 @@ def _wait(root: Path) -> int:
     if not __package__:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from agent_mesh.guardian import worker_env
-    env = worker_env(dict(os.environ))
+    env = {} if cfg.get("clean_env") is True else worker_env(dict(os.environ))
     for key in cfg.get("drop_env") or []:
         env.pop(str(key), None)
     for key, value in (cfg.get("env") or {}).items():
@@ -192,9 +193,16 @@ def main() -> int:
         "started_at": time.time(),
     }
     name = "bootstrap.json" if cfg.get("guardian_script") else "meta.json"
-    temporary = root / f"{name}.{os.getpid()}_{time.monotonic_ns()}.tmp"
-    temporary.write_text(json.dumps(meta), encoding="utf-8")
-    os.replace(temporary, root / name)
+    # Also runs as a standalone copy without package imports.
+    fd, filename = tempfile.mkstemp(dir=root, prefix="", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(meta, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(filename, root / name)
+    finally:
+        Path(filename).unlink(missing_ok=True)
     _emit(nonce, 0, b"", b"")
     return 0
 

@@ -12,6 +12,8 @@ Invariants:
 
 from __future__ import annotations
 
+from agent_mesh.safe_git import git_command, git_env
+
 from contextlib import closing
 import hashlib
 import json
@@ -1354,24 +1356,24 @@ class MeshGuiObserverReader:
                 continue
             try:
                 st = subprocess.run(
-                    ["git", *_GIT_FLAGS, "-C", str(entry), "status", "--short", "--ignore-submodules=all"],
+                    git_command(entry, "status", "--short", registry=trusted),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=3,
                     check=False,
-                    env=_git_env(),
+                    env=git_env(), stdin=subprocess.DEVNULL,
                 )
                 df = subprocess.run(
-                    ["git", *_GIT_FLAGS, "-C", str(entry), "diff", "--stat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"],
+                    git_command(entry, "diff", "--stat", registry=trusted),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=3,
                     check=False,
-                    env=_git_env(),
+                    env=git_env(), stdin=subprocess.DEVNULL,
                 )
                 if st.returncode or df.returncode:
                     raise RuntimeError("git read failed")

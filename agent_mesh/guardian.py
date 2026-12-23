@@ -12,9 +12,8 @@ import importlib
 import json
 import os
 import re
-import secrets
 import sys
-import threading
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -65,10 +64,11 @@ def containment_mode() -> str:
 
 
 def atomic_json(path: Path, value: dict[str, Any]) -> None:
-    token = secrets.token_hex(4)
-    temporary = path.with_name(f"{path.name}.{os.getpid()}_{threading.get_ident()}_{time.monotonic_ns()}_{token}.tmp")
+    # Keep the temporary name short even for deeply nested Windows attempt paths.
+    fd, filename = tempfile.mkstemp(dir=path.parent, prefix="", suffix=".tmp")
+    temporary = Path(filename)
     try:
-        with temporary.open("w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(value, stream, ensure_ascii=False, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())

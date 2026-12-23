@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from agent_mesh.safe_git import git_command, git_env, linked_gitdir, _is_link_or_reparse
+
 from pathlib import Path
 import re
 import secrets
@@ -67,11 +69,15 @@ class GitWorktreeManager:
         self.repo_root = Path(repo_root).resolve()
         self.supervisor = supervisor
         self.worktrees_dir = self.repo_root / worktrees_dir
+        if self.worktrees_dir.parent != self.repo_root or _is_link_or_reparse(self.worktrees_dir):
+            raise ValueError("Invalid worktree directory")
         self.worktrees_root = self.worktrees_dir
         self.worktrees_dir.mkdir(parents=True, exist_ok=True)
 
     def _ensure_git_exclude(self) -> None:
         git_dir = self.repo_root / ".git"
+        if any(_is_link_or_reparse(item) for item in (git_dir, git_dir / "info", git_dir / "info" / "exclude")):
+            raise ValueError("Unsafe exclude path")
         if git_dir.is_dir():
             exclude_file = git_dir / "info" / "exclude"
             exclude_file.parent.mkdir(parents=True, exist_ok=True)
@@ -88,14 +94,15 @@ class GitWorktreeManager:
 
         self._ensure_git_exclude()
         wt_path = (self.worktrees_dir / f"wt_{agent_id}_{task_id}").resolve()
-        if self.worktrees_dir not in wt_path.parents:
+        if wt_path.parent != self.worktrees_dir or wt_path.name != f"wt_{agent_id}_{task_id}":
             raise ValueError("Resolved worktree path escapes .worktrees directory")
         if wt_path.exists():
             raise FileExistsError(f"Worktree path already exists: {wt_path}")
 
         branch = f"wt/{agent_id}/{task_id}"
         subprocess.run(
-            ["git", "worktree", "add", "-B", branch, str(wt_path), base_ref],
+            git_command(self.repo_root, "worktree", "add", "-B", branch, str(wt_path), base_ref),
+            env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
             cwd=str(self.repo_root),
             check=True,
             stdout=subprocess.PIPE,
@@ -117,18 +124,22 @@ class GitWorktreeManager:
         task_id: str | None = None,
         base_ref: str = "HEAD",
     ) -> IsolatedWorktree:
+        validate_safe_git_ref(base_ref)
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         raw_id = task_id or f"T_{ts}_{secrets.token_hex(3)}"
         clean_id = SAFE_TASK_RE.sub("_", raw_id)[:64]
         clean_agent = SAFE_TASK_RE.sub("_", agent)[:24]
         folder_name = f"{clean_id}_{clean_agent}"
         wt_path = (self.worktrees_dir / folder_name).resolve()
+        if wt_path.parent != self.worktrees_dir or wt_path.name != folder_name or wt_path.exists():
+            raise ValueError("Invalid or occupied worktree path")
         branch_name = f"WT/{folder_name}"
 
         self._ensure_git_exclude()
         if self.supervisor is not None and hasattr(self.supervisor, "execute"):
             res = self.supervisor.execute(
-                ["git", "worktree", "add", "-b", branch_name, str(wt_path), base_ref],
+                git_command(self.repo_root, "worktree", "add", "-b", branch_name, str(wt_path), base_ref),
+                extra_env=git_env(), clean_env=True,
                 cwd=self.repo_root,
                 deadline_s=30.0,
             )
@@ -138,7 +149,8 @@ class GitWorktreeManager:
                 )
         else:
             subprocess.run(
-                ["git", "worktree", "add", "-b", branch_name, str(wt_path), base_ref],
+                git_command(self.repo_root, "worktree", "add", "-b", branch_name, str(wt_path), base_ref),
+                env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
                 cwd=str(self.repo_root),
                 check=True,
                 stdout=subprocess.PIPE,
@@ -154,9 +166,13 @@ class GitWorktreeManager:
         )
 
     def capture_patch_and_status(self, worktree_path: Path | str) -> Tuple[str, str]:
-        wt = Path(worktree_path).resolve()
+        wt = Path(worktree_path).absolute()
+        if wt.parent != self.worktrees_dir or _is_link_or_reparse(wt):
+            raise ValueError("Unassigned worktree")
+        registry = self.repo_root / ".git" / "worktrees"
         status_proc = subprocess.run(
-            ["git", "status", "--porcelain=v1"],
+            git_command(wt, "status", "--porcelain=v1", registry=registry),
+            env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
             cwd=str(wt),
             check=True,
             stdout=subprocess.PIPE,
@@ -164,14 +180,16 @@ class GitWorktreeManager:
             text=True,
         )
         subprocess.run(
-            ["git", "add", "-A"],
+            git_command(wt, "add", "-A", registry=registry),
+            env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
             cwd=str(wt),
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         diff_proc = subprocess.run(
-            ["git", "diff", "--cached", "--binary", "HEAD"],
+            git_command(wt, "diff", "--cached", "--binary", "HEAD", registry=registry),
+            env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
             cwd=str(wt),
             check=True,
             stdout=subprocess.PIPE,
@@ -181,7 +199,7 @@ class GitWorktreeManager:
         return diff_proc.stdout, status_proc.stdout
 
     def capture_diff_artifact(self, worktree: IsolatedWorktree) -> dict[str, str]:
-        wt = worktree.path.resolve()
+        wt = worktree.path.absolute()
         diff_stdout, status_stdout = self.capture_patch_and_status(wt)
         return {
             "patch": diff_stdout,
@@ -192,22 +210,24 @@ class GitWorktreeManager:
 
     def cleanup_worktree(self, worktree: Any, delete_branch: bool = True) -> None:
         if isinstance(worktree, IsolatedWorktree):
-            wt = worktree.path.resolve()
+            wt = worktree.path.absolute()
             branch = worktree.branch_name
         elif isinstance(worktree, WorktreeInfo):
-            wt = Path(worktree.worktree_path).resolve()
+            wt = Path(worktree.worktree_path).absolute()
             branch = worktree.branch
         elif isinstance(worktree, (str, Path)):
-            wt = Path(worktree).resolve()
+            wt = Path(worktree).absolute()
             branch = None
         else:
             return
 
-        if self.worktrees_dir not in wt.parents:
+        if wt.parent != self.worktrees_dir or _is_link_or_reparse(wt):
             raise PermissionError(f"Refusing to remove directory outside {self.worktrees_dir}: {wt}")
 
+        linked_gitdir(wt, self.repo_root / ".git" / "worktrees")
         subprocess.run(
-            ["git", "worktree", "remove", "--force", str(wt)],
+            git_command(self.repo_root, "worktree", "remove", "--force", str(wt)),
+            env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
             cwd=str(self.repo_root),
             check=False,
             stdout=subprocess.DEVNULL,
@@ -217,7 +237,8 @@ class GitWorktreeManager:
             shutil.rmtree(wt, ignore_errors=True)
         if delete_branch and branch:
             subprocess.run(
-                ["git", "branch", "-D", branch],
+                git_command(self.repo_root, "branch", "-D", branch),
+                env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
                 cwd=str(self.repo_root),
                 check=False,
                 stdout=subprocess.DEVNULL,

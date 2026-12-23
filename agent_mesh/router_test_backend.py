@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from agent_mesh.safe_git import git_command, git_env
+
 import asyncio
 import hashlib
 import json
@@ -94,7 +96,8 @@ async def dispatch_router_test(tool, arguments, *, request_id, token_provider, e
 
 def _observe_workspace(workspace: Path) -> str:
     head = subprocess.run(
-        ["git", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"],
+        git_command(workspace, "rev-parse", "--verify", "HEAD"),
+        env=git_env(), stdin=subprocess.DEVNULL,
         cwd=workspace, capture_output=True, check=True, timeout=5,
     ).stdout.strip()
     return hashlib.sha256(head + b"\0" + repository_tree_digest(workspace).encode("ascii")).hexdigest()

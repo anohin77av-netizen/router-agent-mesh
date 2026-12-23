@@ -294,3 +294,45 @@ def test_close_diagnostics_exclude_argv(monkeypatch, caplog):
     assert "private-argument" not in caplog.text
     assert "private-argument" not in str(job.close_errors)
     assert "TimeoutExpired" in job.close_errors[0]
+
+
+def test_atomic_json_short_temp_and_preserved_receipt(tmp_path, monkeypatch):
+    target = tmp_path / "result.json"
+    real_replace = guardian.os.replace
+    names = []
+
+    def replace(src, dst):
+        names.append(Path(src))
+        assert Path(src).parent == target.parent
+        assert len(Path(src).name) <= 12
+        if len(names) == 1:
+            raise PermissionError("transient file lock")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(guardian.os, "replace", replace)
+    guardian.atomic_json(target, {"ok": True})
+    assert len(names) == 2 and names[0] == names[1]
+    with pytest.raises(ValueError):
+        guardian.atomic_json(target, {"invalid": float("nan")})
+    assert guardian.read_json(target) == {"ok": True}
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_detach_short_temp_metadata(tmp_path, monkeypatch, managed):
+    cfg = {"nonce": "fixture", "argv": ["fixture"], "guardian_script": managed}
+    (tmp_path / "spawn_argv.json").write_text(json.dumps(cfg))
+    monkeypatch.setattr(sys, "argv", ["spawn.py", str(tmp_path)])
+    monkeypatch.setattr(qwen_detach_spawn, "_launch_guardian_or_waiter", lambda *_: SimpleNamespace(pid=42))
+    monkeypatch.setattr(qwen_detach_spawn, "_create_time", lambda _: 123)
+    real_replace = qwen_detach_spawn.os.replace
+
+    def replace(src, dst):
+        assert Path(src).parent == tmp_path.resolve()
+        assert len(Path(src).name) <= 12
+        real_replace(src, dst)
+
+    monkeypatch.setattr(qwen_detach_spawn.os, "replace", replace)
+    assert qwen_detach_spawn.main() == 0
+    receipt = guardian.read_json(tmp_path / ("bootstrap.json" if managed else "meta.json"))
+    assert receipt["pid"] == 42 and not list(tmp_path.glob("*.tmp"))

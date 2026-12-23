@@ -196,6 +196,7 @@ def test_rejection_exceeding_2000_chars_drops_findings_from_end_and_stays_valid_
 
     parsed = json.loads(lines[1])
     assert parsed["findings_total"] == 5
+    assert parsed["findings_truncated"] is True
     assert 0 < len(parsed["findings"]) < 5
     kept_names = [f["symbol_name"] for f in parsed["findings"]]
     assert kept_names == [findings[i]["symbol_name"] for i in range(len(kept_names))]
@@ -623,3 +624,30 @@ def test_rejection_redacts_secret_like_values_in_message_and_drops_evidence(monk
     assert "<redacted>" in parsed["findings"][0]["details"]
     assert len(parsed["findings"][1]["details"]) <= 200
     assert parsed["findings"][1]["details"].endswith("...")
+
+
+def test_rejection_retains_worker_total_after_sampling(monkeypatch):
+    for limit in (0, 1, 5, 50, 80):
+        worker = {
+            "total_anomalies": 80,
+            "findings_truncated": limit < 80,
+            "findings": [{"anomaly_type": "MISSING"}] * limit,
+        }
+        task = {"status": {"state": "rejected"}, "error_code": "REJECT", "tool_result": worker}
+        before = copy.deepcopy(task)
+        result = _call_rejected(monkeypatch, task)
+        payload = json.loads(result["content"][0]["text"].split("\n")[1])
+        assert payload["findings_total"] == 80
+        assert payload["findings_truncated"] is True
+        assert len(payload["findings"]) == min(5, limit)
+        assert result["structuredContent"]["data"] == before
+
+
+def test_rejection_invalid_total_uses_visible_findings(monkeypatch):
+    for total in (False, -1, 0, "80", 1.5, 2**64):
+        worker = {"total_anomalies": total, "findings": [{"anomaly_type": "MISSING"}]}
+        task = {"status": {"state": "rejected"}, "error_code": "REJECT", "tool_result": worker}
+        result = _call_rejected(monkeypatch, task)
+        payload = json.loads(result["content"][0]["text"].split("\n")[1])
+        assert payload["findings_total"] == 1
+        assert "findings_truncated" not in payload

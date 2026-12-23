@@ -60,6 +60,17 @@ def test_virtual_startup(tmp_path, monkeypatch, version):
             result = json.loads(con.getresponse().read())
             names = [t["name"] for t in result["result"]["tools"]]
             assert sorted(names) == ["mesh_capability_schema", "mesh_catalog_index", "mesh_invoke"]
+            monkeypatch.setattr("agent_mesh.gateway.capability_health._read",
+                                lambda: {"code.ai_sdk.search": "INDEX_CHECK_REQUIRED"})
+            con.request(
+                "POST", "/mcp",
+                json.dumps(dict(jsonrpc="2.0", id=2, method="tools/call",
+                                params={"name": "mesh_catalog_index", "arguments": {
+                                    "query": "code.ai_sdk.search", "include_health": True}})),
+                {"Content-Type": "application/json", "Authorization": "Bearer test-op"},
+            )
+            metadata = json.loads(con.getresponse().read())
+            assert "INDEX_CHECK_REQUIRED" in json.dumps(metadata), metadata
         finally:
             con.close()
     finally:

@@ -490,8 +490,11 @@ def _format_rejection_details_json(failure_data: Mapping[str, Any]) -> str:
     else:
         mapping_findings = []
     findings_total = len(mapping_findings)
+    reported = tool_res.get("total_anomalies")
+    if type(reported) is int and findings_total < reported <= 2**63 - 1:
+        findings_total = reported
 
-    if not (mapping_findings or safe_counts or safe_severity_counts):
+    if not (findings_total or safe_counts or safe_severity_counts):
         return ""
 
     receipt_obj = tool_res.get("receipt")
@@ -514,6 +517,8 @@ def _format_rejection_details_json(failure_data: Mapping[str, Any]) -> str:
         _format_rejection_finding(item) for item in mapping_findings[:_MAX_REJECTION_FINDINGS]
     ]
     payload["findings_total"] = findings_total
+    if tool_res.get("findings_truncated") is True or findings_total > len(payload["findings"]):
+        payload["findings_truncated"] = True
 
     def _dump(obj: Mapping[str, Any]) -> str:
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -521,6 +526,7 @@ def _format_rejection_details_json(failure_data: Mapping[str, Any]) -> str:
     encoded = _dump(payload)
     while len(encoded) > _MAX_REJECTION_JSON_CHARS and payload["findings"]:
         payload["findings"].pop()
+        payload["findings_truncated"] = True
         encoded = _dump(payload)
 
     if len(encoded) > _MAX_REJECTION_JSON_CHARS:

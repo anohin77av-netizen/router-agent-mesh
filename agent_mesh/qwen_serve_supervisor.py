@@ -713,6 +713,7 @@ class QwenServeSupervisor:
         on_started: Callable[[int, float], None] | None = None,
         extra_env: dict[str, str] | None = None,
         drop_env: list[str] | None = None,
+        clean_env: bool = False,
     ) -> QwenTransportResult:
         """Run *argv* in *cwd*.
 
@@ -733,7 +734,7 @@ class QwenServeSupervisor:
             shell_rpc_safe_s=self._shell_rpc_safe_s,
         )
         cwd_key = str(Path(cwd).resolve())
-        if not clocks.detach and all(
+        if not clean_env and not clocks.detach and all(
             option is None for option in (drop_env, extra_env, cancel_event, on_started)
         ):
             wrapped_len = len(wrap_demux_command(argv, nonce="0" * 32, timeout_s=clocks.shell_rpc_s))
@@ -755,7 +756,7 @@ class QwenServeSupervisor:
                     cancel_event=cancel_event,
                     on_started=on_started,
                     extra_env=extra_env,
-                    drop_env=drop_env,
+                    drop_env=drop_env, clean_env=clean_env,
                     slot_ticket=slot_ticket,
                     inflight_ticket=inflight_ticket,
                 )
@@ -774,10 +775,11 @@ class QwenServeSupervisor:
         on_started: Callable[[int, float], None] | None,
         extra_env: dict[str, str] | None,
         drop_env: list[str] | None,
+        clean_env: bool = False,
         slot_ticket: _ReleaseOnceTicket | None = None,
         inflight_ticket: _CallbackTicket | None = None,
     ) -> QwenTransportResult:
-        detach = clocks.detach or any(
+        detach = clean_env or clocks.detach or any(
             option is not None for option in (drop_env, extra_env, cancel_event, on_started)
         )
         self.last_run_report = {
@@ -796,7 +798,7 @@ class QwenServeSupervisor:
                 cancel_event=cancel_event,
                 on_started=on_started,
                 extra_env=extra_env,
-                drop_env=drop_env,
+                drop_env=drop_env, clean_env=clean_env,
                 slot_ticket=slot_ticket,
                 inflight_ticket=inflight_ticket,
             )
@@ -860,6 +862,7 @@ class QwenServeSupervisor:
         on_started: Callable[[int, float], None] | None,
         extra_env: dict[str, str] | None,
         drop_env: list[str] | None,
+        clean_env: bool = False,
         slot_ticket: _ReleaseOnceTicket | None = None,
         inflight_ticket: _CallbackTicket | None = None,
     ) -> QwenTransportResult:
@@ -879,6 +882,7 @@ class QwenServeSupervisor:
                 "cwd": cwd_key,
                 "nonce": nonce,
                 "drop_env": list(drop_env or _DROP_ENV),
+                "clean_env": clean_env,
                 "env": dict(extra_env or {}),
                 "execution_budget_s": clocks.execution_budget_s,
             }

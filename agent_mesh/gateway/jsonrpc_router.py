@@ -858,6 +858,9 @@ class JsonRpcRouterMixin:
         meta = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
         allowed_modules = params.get("allowed_modules", meta.get("allowed_modules"))
         try:
+            include_health = params.get("include_health", False)
+            if not isinstance(include_health, bool):
+                return _rpc_error(req_id, -32602, "include_health must be a boolean")
             result = self.contract_hook.catalog_index(
                 allowed_modules=allowed_modules,
                 principal_role=role,
@@ -870,6 +873,10 @@ class JsonRpcRouterMixin:
                 effect=params.get("effect"),
                 include_schemas=params.get("include_schemas", False),
             )
+            if include_health:
+                from .capability_health import annotate
+
+                annotate(result)
         except Exception as exc:
             rpc_err = _rpc_error_from_exception(req_id, exc)
             if rpc_err is not None:

@@ -42,7 +42,7 @@ def _can_change(path: Path) -> bool:
 def inspect(workspace: Path, state: Path, roots: Path) -> dict[str, str]:
     git = workspace / ".git"
     targets = {"workspace": workspace, "workspace_parent": workspace.parent, "git": git, "git_config": git / "config",
-               "worktrees": git / "worktrees", "roots": roots, "roots_parent": roots.parent,
+               "worktrees": git / "worktrees", "roots_parent": roots.parent, "roots": roots,
                "state": state, "state_parent": state.parent, "tokens": state / "gateway_tokens.json"}
     results: dict[str, str] = {}
     try:
@@ -51,16 +51,18 @@ def inspect(workspace: Path, state: Path, roots: Path) -> dict[str, str]:
                 targets[f"database_{i}"] = child
     except OSError:
         results["database_inventory"] = "unknown"
+    parents = {"worktrees": "git", "roots": "roots_parent", "tokens": "state"}
     for label, path in targets.items():
         try:
-            if path.is_symlink() or path.resolve(strict=True) != path.absolute():
+            if path.is_symlink() or getattr(path, "is_junction", lambda: False)() or path.resolve(strict=True) != path.absolute():
                 results[label] = "unknown"
-            elif label == "git" and not path.is_dir():
+            elif label in {"git", "roots_parent", "state"} and not path.is_dir():
                 results[label] = "unknown"
             else:
                 results[label] = "writable" if _can_change(path) else "denied"
         except FileNotFoundError:
-            results[label] = "absent" if label == "worktrees" and results.get("git") == "denied" else "unknown"
+            parent = "state" if label.startswith("database_") else parents.get(label)
+            results[label] = "absent" if parent and results.get(parent) == "denied" else "unknown"
         except (RuntimeError, ValueError, OSError):
             results[label] = "unknown"
     return results

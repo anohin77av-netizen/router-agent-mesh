@@ -102,7 +102,8 @@ class ExecutionManager:
                 on_started: Callable[..., None] | None = None,
                 extra_env: Mapping[str, str] | None = None, drop_env: Sequence[str] | None = None,
                 attempt: dict[str, Any] | None = None, stdin_bytes: bytes | None = None,
-                sandbox_policy: WindowsSandboxPolicy | None = None, isolated: bool = False) -> QwenTransportResult:
+                sandbox_policy: WindowsSandboxPolicy | None = None, isolated: bool = False,
+                clean_env: bool = False) -> QwenTransportResult:
         from .launch_policy import check_launch, isolate
         check_launch(isolated=isolated)
         if os.name == "posix":
@@ -163,7 +164,7 @@ class ExecutionManager:
                "execution_budget_s": float(deadline_s), "drop_env": list(drop_env or []),
                "env": dict(extra_env or {}), "guardian_script": str(Path(__file__).with_name("guardian.py")),
                **({"stdin_file": stdin_file} if stdin_file is not None else {})}
-        if isolated:
+        if isolated or clean_env:
             cfg["clean_env"] = True
         if spec is not None:
             from dataclasses import asdict

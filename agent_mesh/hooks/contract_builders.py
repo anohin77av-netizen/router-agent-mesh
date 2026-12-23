@@ -163,6 +163,7 @@ def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
                                   "description": "Shortlist for one task. Omit for all allowed capabilities."},
                     "query": {"type": "string", "maxLength": 128},
                     "effect": {"type": "string", "enum": valid_effects},
+                    "include_health": {"type": "boolean", "description": "Optional Shared MCP hints only."},
                     "include_schemas": {
                         "type": "boolean",
                         "default": False,

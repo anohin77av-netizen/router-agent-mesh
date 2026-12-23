@@ -1,0 +1,242 @@
+"""Defensive checks with benign fixtures. Never install or execute repository commands."""
+from __future__ import annotations
+
+import ast
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from agent_mesh import worker_access
+from agent_mesh.adapters.worktree_verifier import _git as verifier_git
+from agent_mesh.gdrive_inbox_exchange import _git_info
+from agent_mesh.hooks import readonly_manifest as manifest
+from agent_mesh.hooks.contract_models import ContractHookRejection
+from agent_mesh.hooks.dispatch_lifecycle import _diff_worktree_snapshots
+from agent_mesh.safe_git import git_command, linked_gitdir
+from agent_mesh.worktree_isolation import GitWorktreeManager
+from tests.product.test_readonly_post_run_guard import _init_repo, _make_hook, _ro_payload, _run
+
+
+@pytest.mark.parametrize("source,role,modular", [
+    ("metadata", "operator", True), ("arguments", "operator", True),
+    ("outside", "operator", True), ("outside", "operator", False),
+    ("metadata", "worker", True), ("payload", "operator", False),
+    ("conflict", "operator", True),
+])
+def test_unassigned_path_never_launches_git(tmp_path, source, role, modular):
+    repo = _init_repo(tmp_path, dirty=False)
+    hook, _ = _make_hook(tmp_path, repo)
+    hook.modular_adapters_enabled = modular
+    path = (tmp_path if source == "outside" else repo) / "other"
+    path.mkdir()
+    payload, metadata = _ro_payload(), {}
+    if source in {"arguments", "conflict"}:
+        payload["arguments"]["workspace"] = str(path)
+        if source == "conflict":
+            metadata["worktree_path"] = str(repo)
+    elif source == "payload":
+        payload["worktree_path"] = str(path)
+    else:
+        metadata["worktree_path"] = str(path)
+    with patch("subprocess.run") as spy, pytest.raises(ContractHookRejection) as exc:
+        hook.before_dispatch(task_id="guard-case", payload=payload, metadata=metadata,
+                             request_sha256="e"*64, canonical_payload_bytes=64, role=role,
+                             scopes=(), caller="op-1", hop_depth=0, modular_call=modular)
+    assert exc.value.code == "WORKTREE_SCOPE_FORBIDDEN"
+    spy.assert_not_called()
+
+
+@pytest.mark.parametrize("name", [".env", "build/file", ".git/hooks/example", ".git/config", "empty"])
+def test_hidden_delta_fails_without_git(tmp_path, name):
+    repo = _init_repo(tmp_path, dirty=False)
+    hook, _ = _make_hook(tmp_path, repo)
+    (repo / ".gitignore").write_text(".env\nbuild/\n")
+    target = repo / name
+    target.parent.mkdir(exist_ok=True)
+    if name not in {".git/config", "empty"}:
+        target.write_bytes(b"old")
+
+    def change():
+        if name == "empty":
+            target.mkdir()
+            return
+        before = target.stat()
+        target.write_bytes(b"new" if name != ".git/config" else target.read_bytes() + b"\n")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    with patch("subprocess.run") as spy:
+        _, result = _run(hook, repo, payload=_ro_payload(), modular=True, rogue=change)
+    spy.assert_not_called()
+    assert result.acceptance_state == "REJECTED_VERIFICATION"
+    assert name in result.shadow_diff["anomaly_filter"]["changed_files"]
+
+
+def test_limits_never_fall_back(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, dirty=False)
+    hook, _ = _make_hook(tmp_path, repo)
+    # Model a single coarse clock tick without changing clocks used by the gateway.
+    monkeypatch.setattr(manifest, "time", SimpleNamespace(monotonic=lambda: 17.0))
+    with patch("subprocess.run") as spy:
+        with monkeypatch.context() as m:
+            m.setattr(manifest, "MAX_ENTRIES", 1)
+            with pytest.raises(ContractHookRejection) as exc:
+                _run(hook, repo, payload=_ro_payload(), modular=True)
+            assert exc.value.code == "WORKTREE_SNAPSHOT_UNAVAILABLE"
+        _, result = _run(hook, repo, payload=_ro_payload(), modular=True,
+                         rogue=lambda: monkeypatch.setattr(manifest, "MAX_SECONDS", 0))
+    spy.assert_not_called()
+    assert result.acceptance_state == "REJECTED_VERIFICATION"
+    assert "<snapshot-unavailable>" in result.shadow_diff["anomaly_filter"]["changed_files"]
+
+
+def test_external_link_not_followed(tmp_path):
+    repo = _init_repo(tmp_path, dirty=False)
+    external = tmp_path / "outside"
+    external.mkdir()
+    try:
+        (repo / "link").symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    before = manifest.snapshot(str(repo))
+    (external / "file").touch()
+    assert before and before == manifest.snapshot(str(repo))
+
+
+@pytest.mark.parametrize("header", ['[filter "fixture"]', '[include]', '[includeIf "gitdir:./"]'])
+def test_reject_unsafe_config_before_launch(tmp_path, header):
+    repo = _init_repo(tmp_path, dirty=False)
+    with (repo / ".git/config").open("a") as out:
+        out.write("\n" + header + "\n")
+    with patch("subprocess.run") as spy:
+        with pytest.raises(ValueError):
+            verifier_git(repo, "status")
+        with pytest.raises(ValueError):
+            _git_info(repo)
+    spy.assert_not_called()
+
+
+def test_linked_lifecycle_and_environment(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, dirty=False)
+    manager = GitWorktreeManager(repo)
+    monkeypatch.setenv("GUARD_TEST_SECRET", "fixture")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+    hook, flt = _make_hook(tmp_path, repo)
+    with patch("subprocess.run", wraps=subprocess.run) as spy:
+        wt = manager.create_task_worktree(agent="qa", task_id="one")
+        private = linked_gitdir(wt.path)
+        assert private.parent == repo / ".git/worktrees"
+        before = manifest.snapshot(str(wt.path))
+        (private / "note").touch()
+        (repo / ".git/hooks/example").touch()
+        after = manifest.snapshot(str(wt.path))
+        assert before and after
+        assert set(_diff_worktree_snapshots(before, after)) == {".git/worktree/note", ".git/hooks/example"}
+        _, res = _run(hook, wt.path, payload=_ro_payload(), modular=True)
+        assert res.acceptance_state == "ACCEPTED"
+        (wt.path / "mod.py").write_text("x = 5\n")
+        assert _git_info(wt.path)["git_status"]
+        assert verifier_git(wt.path, "rev-parse", "HEAD")
+        pairs, diff, errors = flt._discover_git_changes(wt.path, tmp_path / "refs")
+        assert pairs and diff and not errors
+        assert "x = 5" in manager.capture_diff_artifact(wt)["patch"]
+        manager.cleanup_worktree(wt)
+        assert not wt.path.exists()
+    for call in spy.call_args_list:
+        cmd, env = call.args[0], call.kwargs["env"]
+        assert "GUARD_TEST_SECRET" not in env and "GIT_CONFIG_COUNT" not in env
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert {"core.fsmonitor=false", f"core.hooksPath={os.devnull}", "protocol.allow=never"} <= set(cmd)
+        assert any(a.startswith("--git-dir=") for a in cmd)
+        assert any(a.startswith("--work-tree=") for a in cmd)
+        if "diff" in cmd or "show" in cmd:
+            assert {"--no-ext-diff", "--no-textconv", "--ignore-submodules=all"} <= set(cmd)
+
+
+def test_fake_registration_refused(tmp_path):
+    repo = _init_repo(tmp_path, dirty=False)
+    folder = repo / ".worktrees" / "unregistered"
+    (folder / ".git").mkdir(parents=True)
+    (folder / ".git/config").touch()
+    with pytest.raises(ValueError):
+        git_command(folder, "status")
+
+
+@pytest.mark.parametrize("writable,expected", [(True, "unknown"), (False, "absent")])
+def test_missing_files_require_protected_parent(tmp_path, monkeypatch, writable, expected):
+    repo = _init_repo(tmp_path, dirty=False)
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(worker_access, "_can_change", lambda path: writable)
+    result = worker_access.inspect(repo, state, state / "allowed_roots.json")
+    assert result["roots"] == result["tokens"] == result["worktrees"] == expected
+
+
+def test_git_invocation_inventory():
+    root = Path(__file__).resolve().parents[2] / "agent_mesh"
+    found = []
+    for path in root.rglob("*.py"):
+        if path == root / "safe_git.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+                first = node.elts[0]
+                if isinstance(first, ast.Constant) and first.value in ("git", "git.exe"):
+                    found.append((str(path.relative_to(root)), node.lineno))
+    assert not found
+
+
+def test_supervised_git_starts_with_clean_environment(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import Mock
+    from agent_mesh.qwen_detach_spawn import _wait
+
+    repo = _init_repo(tmp_path, dirty=False)
+    monkeypatch.setenv("GUARD_TEST_SECRET", "fixture")
+    supervisor = Mock()
+    supervisor.execute.return_value = SimpleNamespace(exit_code=0)
+    GitWorktreeManager(repo, supervisor).create_task_worktree(agent="qa", task_id="test")
+    args = supervisor.execute.call_args
+    kwargs = args.kwargs
+    assert kwargs["clean_env"] and "GUARD_TEST_SECRET" not in kwargs["extra_env"]
+    cfg = {"argv": args.args[0], "env": kwargs["extra_env"], "clean_env": True}
+    (tmp_path / "spawn_argv.json").write_text(json.dumps(cfg))
+    with patch("subprocess.Popen") as popen:
+        popen.return_value.wait.return_value = 0
+        assert _wait(tmp_path) == 0
+        assert popen.call_args.kwargs["env"] == cfg["env"]
+
+
+def test_disappearing_db_requires_denied_parent(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, dirty=False)
+    state = tmp_path / "store"
+    state.mkdir()
+    original = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda p: iter([state / "old.db-wal"]) if p == state else original(p))
+    monkeypatch.setattr(worker_access, "_can_change", lambda p: False)
+    assert worker_access.inspect(repo, state, state / "roots")["database_0"] == "absent"
+    monkeypatch.setattr(worker_access, "_can_change", lambda p: p == state)
+    assert worker_access.inspect(repo, state, state / "roots")["database_0"] == "unknown"
+
+@pytest.mark.parametrize("budget", [0.0, -1.0, float("nan"), float("inf")])
+def test_invalid_snapshot_budget_does_no_io(tmp_path, monkeypatch, budget):
+    monkeypatch.setattr(manifest, "MAX_SECONDS", budget)
+    with patch.object(manifest, "Path", side_effect=AssertionError("unexpected filesystem access")):
+        assert manifest.snapshot(str(tmp_path)) is None
+
+
+@pytest.mark.parametrize("ticks,expected", [
+    ([10, 11], False),  # first directory
+    ([10, 10, 11], False),  # after traversal
+    ([10, 10, 10, 11], False),  # immediately before return
+    ([10, 10, 10, 10.99], True),
+])
+def test_snapshot_deadline_is_exclusive(tmp_path, monkeypatch, ticks, expected):
+    clock = iter(ticks)
+    monkeypatch.setattr(manifest, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(manifest, "MAX_SECONDS", 1.0)
+    assert (manifest.snapshot(str(tmp_path)) is not None) is expected

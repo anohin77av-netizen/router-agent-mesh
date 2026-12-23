@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 import logging
 import math
 import re
 import secrets
 import sqlite3
-import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -32,6 +30,9 @@ from agent_mesh.hooks.contract_models import (
     _PolicyRuntimeSnapshot as _PolicyRuntimeSnapshot,
     _TERMINAL_ATTEMPT_STATES as _TERMINAL_ATTEMPT_STATES,
 )
+from .readonly_manifest import Snapshot as _WorktreeSnapshot, snapshot as _snapshot_worktree_state
+from ..safe_git import linked_gitdir
+from ..gui.git_trust import _is_unsafe_git_pointer
 from ..stage_kit_board import StageKitPolicy
 from ..hooks.contract_discovery import (
     stage_allows,
@@ -57,10 +58,6 @@ from ..contracts.execution_contracts import (
 from ..storage.ledger_init import LedgerBoundaryError, LedgerIdempotencyConflictError, LedgerTransitionError
 
 logger = logging.getLogger("agent_mesh.gateway_contract_hook")
-
-_SNAPSHOT_HASH_MAX_BYTES = 2_097_152
-_WorktreeSnapshot = tuple[str, str, tuple[tuple[str, str], ...], str]
-
 
 _HEAD_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
@@ -104,58 +101,10 @@ def _parse_porcelain_v2_z(stdout: str) -> tuple[str | None, list[tuple[str, str]
     return head_oid, entries
 
 
-def _snapshot_worktree_state(worktree_path: str) -> _WorktreeSnapshot | None:
-    """Fail-closed snapshot of a git worktree: HEAD + porcelain=v2 status + content digests."""
-    try:
-        wt = Path(worktree_path).expanduser().resolve()
-        proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain=v2", "--branch", "-z", "-uall"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5.0,
-            check=False,
-        )
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    head_oid, entries = _parse_porcelain_v2_z(proc.stdout)
-    if head_oid is None:
-        return None
-    file_digests: dict[str, str] = {}
-    for status, rel in entries:
-        if status == "<-":
-            continue
-        if status.startswith(("1:", "2:", "u:")) and "D" in status.split(":", 2)[1]:
-            continue
-        try:
-            target = (wt / rel).resolve()
-            if not target.is_relative_to(wt):
-                continue
-            if not target.is_file():
-                file_digests[rel] = "missing"
-                continue
-            st = target.stat()
-            if st.st_size <= _SNAPSHOT_HASH_MAX_BYTES:
-                file_digests[rel] = "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
-            else:
-                file_digests[rel] = f"stat:{st.st_mtime_ns}:{st.st_size}"
-        except (OSError, RuntimeError, ValueError):
-            file_digests[rel] = "stat_err"
-    return (str(wt), proc.stdout, tuple(sorted(file_digests.items())), head_oid)
-
-
 def _diff_worktree_snapshots(before: _WorktreeSnapshot, after: _WorktreeSnapshot) -> tuple[str, ...]:
     """Relative paths added/deleted/status-changed/content-modified between two snapshots."""
-    st_before = {p: s for s, p in _parse_porcelain_v2_z(before[1])[1]}
-    st_after = {p: s for s, p in _parse_porcelain_v2_z(after[1])[1]}
-    dg_before = dict(before[2])
-    dg_after = dict(after[2])
-    changed = {p for p in st_before.keys() | st_after.keys() if st_before.get(p) != st_after.get(p)}
-    changed |= {p for p in dg_before.keys() | dg_after.keys() if dg_before.get(p) != dg_after.get(p)}
+    left, right = dict(before[2]), dict(after[2])
+    changed = {path for path in left.keys() | right.keys() if left.get(path) != right.get(path)}
     if before[3] != after[3]:
         changed.add("<HEAD>")
     if not changed and before[1] != after[1]:
@@ -414,27 +363,18 @@ class DispatchLifecycleMixin:
         source_surface = str(metadata.get("source_surface") or "a2a_gateway")[:64]
         if len(source_surface) < 2:
             source_surface = "a2a_gateway"
-        worktree_path_raw = metadata.get("worktree_path") or payload.get("worktree_path")
-        if (
-            (modular_call or (cap is not None and snap.modular_adapters_enabled and cap.exposure == "eager"))
-            and worktree_path_raw is None
-            and cap is not None
-            and cap.effect != EffectClass.WRITE_TWO_STEP
-            and eff_hop_depth == 0
-            and eff_role == "operator"
+        arguments = payload.get("arguments")
+        supplied = [metadata.get("worktree_path"), payload.get("worktree_path")]
+        if cap is not None:
+            supplied.extend([payload.get("workspace"), arguments.get("workspace") if isinstance(arguments, dict) else None])
+        paths = [value for value in supplied if value is not None and value != ""]
+        if any(not isinstance(value, str) or not value.strip() or _is_unsafe_git_pointer(value) for value in paths):
+            raise ContractHookRejection(-32002, "WORKTREE_SCOPE_FORBIDDEN", "Invalid worktree path")
+        worktree_path = paths[0] if paths else None
+        if worktree_path and not any(supplied[:2]) and (
+            eff_role != "operator" or eff_hop_depth != 0 or effect == EffectClass.WRITE_TWO_STEP
         ):
-            arg_ws = (
-                payload.get("arguments", {}).get("workspace")
-                if isinstance(payload.get("arguments"), dict)
-                else payload.get("workspace")
-            )
-            if isinstance(arg_ws, str) and arg_ws.strip():
-                worktree_path_raw = arg_ws.strip()
-        worktree_path = (
-            str(worktree_path_raw)
-            if isinstance(worktree_path_raw, str) and worktree_path_raw
-            else None
-        )
+            raise ContractHookRejection(-32002, "WORKTREE_REQUIRED", "Assigned worktree required")
         enforce_worktree_surface = modular_call or (
             cap is not None and snap.modular_adapters_enabled and cap.exposure == "eager"
         )
@@ -449,7 +389,7 @@ class DispatchLifecycleMixin:
                 "WORKTREE_REQUIRED",
                 "Capability requires an assigned worktree (pass metadata.worktree_path, or arguments.workspace for operator read/verify tools)",
             )
-        if enforce_worktree_surface and worktree_path is not None:
+        if worktree_path is not None:
             from agent_mesh.allowed_roots import resolve_extra_allowed_roots
 
             primary_root = self.ledger.repo_root.resolve()
@@ -459,21 +399,18 @@ class DispatchLifecycleMixin:
             )
             try:
                 requested_worktree = Path(worktree_path).resolve(strict=True)
+                if any(Path(value).resolve(strict=True) != requested_worktree for value in paths):
+                    raise ValueError("Conflicting worktree paths")
                 inside = False
                 if requested_worktree.is_dir():
-                    if requested_worktree.is_relative_to(primary_root):
-                        inside = True
-                    else:
-                        for extra_root in extra_roots:
-                            if not requested_worktree.is_relative_to(extra_root):
-                                continue
-                            if not is_write_two_step:
-                                inside = True
-                                break
-                            rel_parts = requested_worktree.relative_to(extra_root).parts
-                            if ".worktrees" in rel_parts and rel_parts.index(".worktrees") + 1 < len(rel_parts):
-                                inside = True
-                                break
+                    for root in (primary_root, *extra_roots):
+                        if requested_worktree == root and (root == primary_root or not is_write_two_step):
+                            inside = True
+                            break
+                        if requested_worktree.parent == root / ".worktrees":
+                            linked_gitdir(requested_worktree, root / ".git" / "worktrees")
+                            inside = True
+                            break
             except (OSError, RuntimeError, ValueError):
                 inside = False
             if not inside:
@@ -496,6 +433,8 @@ class DispatchLifecycleMixin:
             and worktree_path is not None
         ):
             pre_worktree_snapshot = _snapshot_worktree_state(worktree_path)
+            if pre_worktree_snapshot is None:
+                raise ContractHookRejection(-32002, "WORKTREE_SNAPSHOT_UNAVAILABLE", "Cannot establish read-only baseline")
 
         assigned_checks: tuple[tuple[str, str | None], ...] = ()
         if cap is not None and cap.effect == EffectClass.WRITE_TWO_STEP and canonical_id == "code.write.commit":
@@ -1166,6 +1105,9 @@ class DispatchLifecycleMixin:
         )
 
         msg = f"Worktree changed during READ_ONLY call {ctx.canonical_id} (author unknown): {', '.join(mutated)}"
+        incomplete = mutated in {("<snapshot-unavailable>",), ("<unverified-worktree>",)}
+        if incomplete:
+            msg = f"Cannot verify worktree for {ctx.canonical_id} ({mutated[0]})"
         checks: list[Any] = [
             GateCheckDetail(
                 gate="readonly_worktree_guard",
@@ -1175,7 +1117,7 @@ class DispatchLifecycleMixin:
                 verdict="FAIL",
                 policy_denied=True,
                 reasons=(msg,),
-                complete=True,
+                complete=not incomplete,
             )
         ]
         reasons: list[str] = [msg]
@@ -1292,6 +1234,10 @@ class DispatchLifecycleMixin:
         # Verifiers MUST run strictly
         # OUTSIDE self._lock and OUTSIDE ExecutionLedgerStore SQLite transactions.
         wt_decision = None
+        try:
+            path_changed = bool(ctx.worktree_path and Path(ctx.worktree_path).resolve(strict=True) != Path(ctx.worktree_path))
+        except (OSError, RuntimeError, ValueError):
+            path_changed = True
         if (
             self.worktree_verifier is not None and error is None
             and not cancel_requested and not timed_out and not kompas_busy and raw_exit_code == 0
@@ -1304,7 +1250,10 @@ class DispatchLifecycleMixin:
                 "attempt_id": ctx.attempt_id,
                 "root_conversation_id": ctx.root_conversation_id,
             }
-            if ctx.assigned_checks:
+            if path_changed:
+                from ..adapters.worktree_verifier import _WorktreeObservation
+                wt_decision = _WorktreeObservation().decide("INCOMPLETE", "WORKTREE_MISMATCH")
+            elif ctx.assigned_checks:
                 wt_decision = self.worktree_verifier.verify_plan(
                     ctx.worktree_path, ctx.assigned_checks, metadata=verification_meta,
                 )
@@ -1359,7 +1308,13 @@ class DispatchLifecycleMixin:
             )
             full_evaluate = True
             pre_snap = ctx.pre_worktree_snapshot
-            if default_filter and eff_wt and is_catalog_ro and pre_snap is not None:
+            if eff_wt and (path_changed or (default_filter and (not ctx.worktree_path or (is_catalog_ro and pre_snap is None)))):
+                full_evaluate = False
+                egress_report = self._readonly_mutation_report(
+                    ctx=ctx, eff_wt="<unverified>", mutated=("<unverified-worktree>",),
+                    raw_trace=raw_trace, trace_agent=trace_agent, is_ro=is_ro, inline_cap=inline_cap,
+                )
+            elif default_filter and eff_wt and is_catalog_ro and pre_snap is not None:
                 try:
                     same_wt = Path(str(eff_wt)).expanduser().resolve() == Path(pre_snap[0])
                 except (OSError, RuntimeError, ValueError):
@@ -1377,12 +1332,12 @@ class DispatchLifecycleMixin:
                             receipt_hint=ctx.attempt_id,
                             max_inline_bytes=inline_cap,
                         )
-                elif post_snap is not None:
+                else:
                     full_evaluate = False
                     egress_report = self._readonly_mutation_report(
                         ctx=ctx,
                         eff_wt=str(eff_wt),
-                        mutated=_diff_worktree_snapshots(pre_snap, post_snap),
+                        mutated=_diff_worktree_snapshots(pre_snap, post_snap) if post_snap else ("<snapshot-unavailable>",),
                         raw_trace=raw_trace,
                         trace_agent=trace_agent,
                         is_ro=is_ro,

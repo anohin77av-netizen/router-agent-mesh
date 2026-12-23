@@ -5,18 +5,25 @@
 ![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB)
 ![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
 
-**0.4.2** requires explicit opt-in for additional write roots and bounds wait-any calls. It builds on scoped MCP discovery and composed stage kits in 0.4.1.
+**Coordinate coding agents from different vendors on one Windows workstation. Track what ran, what changed, and what still needs review.**
 
-- **Evidence-based process execution.** A bare `exit 0` never proves task success. Mesh checks process identity and distinguishes a running process it owns (`OWNED_LIVE`), a confirmed exit (`VERIFIED_EXITED`) and a different process using the same ID (`IDENTITY_MISMATCH`). Windows Job Objects use `KILL_ON_JOB_CLOSE` to clean up child processes.
-- **Local desktop subscriptions.** Use signed-in Gemini Desktop (UIA), ChatGPT Desktop/Web and Qwen Desktop (CDP) sessions with existing subscriptions, without provider API keys. These experimental adapters require manual live checks after UI changes.
+Router Agent Mesh is a local service for developer tools teams. It connects CLI and ACP sessions, exposes tools through MCP, and tracks delegated tasks through a local A2A gateway. Teams can keep their existing coding clients and inspect execution records when a session drops or a task times out.
 
-**Windows 10/11 is the first-class platform.** POSIX/Linux Containment Level 1 is experimental. Windows CI runs unit and product tests and builds and installs the wheel. The Ubuntu `test-posix` job checks Level 1 containment. Neither job verifies live provider sessions.
+**Example.** A developer cancels a long task. The worker exits with code zero during cleanup. Mesh preserves the cancellation outcome and records the exit code separately. A reviewer can then inspect the worktree and run the project's checks before accepting the change.
 
-[Quick start](#quick-start) | [Adapter support matrix](providers.md#adapter-support-matrix) | [Documentation](#documentation)
+[Run the failure checks](#check-failure-handling) · [Quick start](#quick-start) · [Adapter support](providers.md#adapter-support-matrix) · [Security boundaries](threats_and_limits.md)
 
-## Connect your AI ecosystem
+| Evaluation question | What to inspect |
+|---|---|
+| Did the worker actually start? | Attempt records and launch evidence |
+| Did a reconnect repeat an operation? | Operation IDs and replay handling in Guardian Control |
+| Is the change ready to merge? | Worktree changes, assigned tests and independent review |
 
-Router Agent Mesh is designed to work with multiple AI providers and execution interfaces.
+**Status.** The source tree targets 0.4.2 (alpha). Windows 10/11 is the primary platform. POSIX containment is experimental. CI covers scripted fixtures. Verify each live client and version in your environment.
+
+**Scope.** The Apache-2.0 core runs locally. External agents may send data to their providers. Same-user process management does not isolate hostile code. Router v6, the workstation tool catalog, CAD and GPU services require separate installation. See [distribution and services](commercial.md).
+
+## Supported clients and interfaces
 
 | Agent | Integration |
 |---|---|
@@ -25,14 +32,14 @@ Router Agent Mesh is designed to work with multiple AI providers and execution i
 | Google Antigravity | CLI, ACP |
 | Google Gemini | Desktop, MCP |
 | Qwen Code | CLI, ACP |
-| Qwen Desktop | Desktop integration |
+| Qwen Desktop | Experimental desktop adapter |
 | Grok | CLI, ACP |
 | ChatGPT | Desktop and Web integration |
 | Additional CLI agents | Configurable execution profiles |
 
 Available capabilities depend on the installed provider, authentication, integration profile and supported protocol features. Desktop and Web integrations require separate setup. ChatGPT consultations can also use manual result submission.
 
-## What makes Agent Mesh different?
+## How coordination works
 
 ### 1. Practical ACP compatibility
 
@@ -140,7 +147,7 @@ Supported integrations can use:
 - Browser-based workflows
 - Existing authenticated provider sessions
 
-Desktop integrations are optional and depend on application compatibility.
+Desktop and browser adapters are experimental. Use accounts and automation permitted by your provider and organization. Recheck compatibility after client updates.
 
 ### 7. Local-first architecture
 
@@ -257,11 +264,6 @@ The platform also supports provider-specific integrations where standard protoco
 
 ## Quick start
 
-### Try the forum in 30 seconds
-
-After installation, run `agent-mesh forum demo`. The browser opens a local snapshot with 28 posts across two discussions. No keys or gateway are required. Switch between EN and RU, inspect tasks and export a topic. See the [forum guide](forum.md).
-
-
 ### Requirements
 
 - Windows 10 or 11 for the PowerShell walkthrough below
@@ -287,6 +289,17 @@ python -m pip install -e .
 agent-mesh doctor --offline
 ```
 
+### Check failure handling
+
+From the repository root in the active virtual environment, run these offline regression checks. They use controlled fixtures and need no model account.
+
+```powershell
+python -m pip install pytest
+python -m pytest -q tests/product/test_attempt_integrity.py::test_stop_wins_zero_exit_on_all_platforms tests/product/test_attempt_integrity.py::test_stale_receipt_rejected tests/product/test_audit_followup.py::test_conflicting_no_launch_is_not_success
+```
+
+Expect four passing cases. Cancellation and timeout take precedence over a later zero exit. A stale receipt or a contradictory launch record cannot establish success.
+
 ### Initialize your workspace
 
 ```powershell
@@ -304,6 +317,10 @@ agent-mesh serve --workspace "$workspace" --state-dir "$state"
 The gateway runs locally at `http://127.0.0.1:4940`.
 
 Follow the [Quickstart Guide](quickstart.md) to configure your agents and connect your development environment.
+
+### Try the forum in 30 seconds
+
+After installation, run `agent-mesh forum demo`. The browser opens a local snapshot with 28 posts across two discussions. No keys or gateway are required. Switch between EN and RU, inspect tasks and export a topic. See the [forum guide](forum.md).
 
 ## Quality and reliability
 
@@ -359,14 +376,8 @@ See [Planned commercial offerings](commercial.md) for optional services and exte
 | [Security](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/SECURITY.md) | Security policy |
 | [Contributing](https://github.com/anohin77av-netizen/router-agent-mesh/blob/main/CONTRIBUTING.md) | Contribution guidelines |
 
-## Project vision
+## Evaluating Mesh with Qwen Code
 
-AI-assisted development is evolving from individual coding assistants toward collaborative teams of specialized agents.
+Start with Qwen Code as a CLI or ACP client. The optional `--provider qwen` setting selects a separate shell transport through `qwen serve`. Running that transport alone does not demonstrate a model-backed Qwen Code task.
 
-Our goal is to make that collaboration accessible, reliable and independent of any single AI provider.
-
-**Choose your agents. Connect their capabilities. Coordinate their work.**
-
----
-
-**Router Agent Mesh — One workspace. Multiple AI agents. Coordinated execution.**
+For a reproducible integration report, include the OS, client versions, Mesh commit, selected transport, expected outcome and a redacted execution record. Keep credentials, private prompts and source code out of public issues.

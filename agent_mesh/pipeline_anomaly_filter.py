@@ -27,6 +27,8 @@ Implements:
 
 from __future__ import annotations
 
+from agent_mesh.safe_git import git_command, git_env
+
 import hashlib
 import json
 import logging
@@ -111,6 +113,7 @@ def _default_command_runner(
     argv: Sequence[str],
     cwd: Path | None,
     timeout_s: float,
+    *, git: bool = False,
 ) -> GateSubprocessResult:
     """Run a gate CLI strictly with stdin=DEVNULL and sanitized environment."""
     clean_env = {
@@ -121,7 +124,7 @@ def _default_command_runner(
         completed = subprocess.run(
             list(argv),
             cwd=str(cwd) if cwd is not None else None,
-            env=clean_env,
+            env=git_env() if git else clean_env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -429,20 +432,24 @@ class PostRunEgressFilter:
             - unified diff text
             - list of discovery errors (non-empty -> INCOMPLETE)
         """
-        status_res = self._run_cmd(
-            ["git", "-C", str(worktree), "status", "--porcelain", "-z"],
-            worktree,
-            min(10.0, self.gate_budget_s),
-        )
+        def run(*args: str) -> GateSubprocessResult:
+            try:
+                argv = git_command(worktree, args[0], *args[1:])
+            except (OSError, RuntimeError, ValueError):
+                return GateSubprocessResult(4, "", "Git trust check failed", False)
+            budget = min(10.0, self.gate_budget_s)
+            if self._run_cmd is _default_command_runner:
+                return _default_command_runner(argv, worktree, budget, git=True)
+            return self._run_cmd(argv, worktree, budget)
+
+        status_res = run("status", "--porcelain", "-z", "-uall")
         if status_res.exit_code != 0:
             return [], "", [f"git status failed (exit={status_res.exit_code}): {status_res.stderr}"]
 
-        diff_res = self._run_cmd(
-            ["git", "-C", str(worktree), "diff", "--no-color"],
-            worktree,
-            min(10.0, self.gate_budget_s),
-        )
-        diff_text = diff_res.stdout if diff_res.exit_code == 0 else ""
+        diff_res = run("diff", "--no-color")
+        if diff_res.exit_code != 0:
+            return [], "", ["git diff failed"]
+        diff_text = diff_res.stdout
 
         entries = [item for item in status_res.stdout.split("\x00") if item]
         pairs: list[tuple[str, Path, Path]] = []
@@ -465,21 +472,20 @@ class PostRunEgressFilter:
             if not target_path.is_relative_to(worktree.resolve()) or not target_path.is_file():
                 continue
 
+            if Path(rel).is_absolute() or ".." in Path(rel).parts or Path(rel).drive:
+                errors.append("Invalid git path")
+                continue
             ref_path = staging_dir / "ref" / rel
             ref_path.parent.mkdir(parents=True, exist_ok=True)
             if "?" in xy or "A" in xy:
                 ref_path.write_text("", encoding="utf-8")
             else:
-                show_res = self._run_cmd(
-                    ["git", "-C", str(worktree), "show", f"HEAD:{rel}"],
-                    worktree,
-                    min(10.0, self.gate_budget_s),
-                )
+                show_res = run("show", f"HEAD:{rel}")
                 if show_res.exit_code == 0:
                     ref_path.write_text(show_res.stdout, encoding="utf-8")
                 else:
-                    # Unborn HEAD fallback -> empty baseline
-                    ref_path.write_text("", encoding="utf-8")
+                    errors.append("git show failed")
+                    continue
 
             pairs.append((rel, ref_path, target_path))
 

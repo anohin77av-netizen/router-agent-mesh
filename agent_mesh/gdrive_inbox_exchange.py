@@ -12,6 +12,8 @@ Invariants:
 
 from __future__ import annotations
 
+from agent_mesh.safe_git import git_command, git_env
+
 import difflib
 import hashlib
 import json
@@ -126,7 +128,8 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
 def _git_info(worktree: Path) -> dict[str, str]:
     def _run(*args: str) -> str:
         res = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(worktree), *args],
+            git_command(worktree, args[0], *args[1:]),
+            env=git_env(), stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -271,6 +274,8 @@ class GoogleDriveInboxExchange:
             if actual_sha != expected_sha:
                 raise SourceMutatedError(f"File mutated during pack: {posix_rel}")
 
+        if wt != self.repo_root and wt.parent != self.repo_root / ".worktrees":
+            raise BoundaryViolationError("Unregistered Git workspace")
         git_meta = _git_info(wt)
         canonical_snap = "".join(
             f"{p}\0{pre_hashes[p]}\n" for p in sorted(pre_hashes)
@@ -401,6 +406,8 @@ class GoogleDriveInboxExchange:
             if _sha256_bytes(live_file.read_bytes()) != expected_sha:
                 stale.append(posix_rel)
 
+        if wt != self.repo_root and wt.parent != self.repo_root / ".worktrees":
+            raise BoundaryViolationError("Unregistered Git workspace")
         live_git = _git_info(wt)
         git_head_matched = (not manifest["git_head"]) or (live_git["git_head"] == manifest["git_head"])
 

@@ -113,7 +113,7 @@ def test_gui_git_ignores_submodules(tmp_path, linked_workspace, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", spy)
     MeshGuiObserverReader(state_dir=tmp_path / "state", workspace=root).read_worktree_diffs()
-    git_calls = [c for c in seen if c and c[0] == "git" and ("status" in c or "diff" in c)]
+    git_calls = [c for c in seen if c and os.path.basename(c[0]).lower() in {"git", "git.exe"} and ("status" in c or "diff" in c)]
     assert len(git_calls) == 2 and all("--ignore-submodules=all" in c for c in git_calls)
 
 

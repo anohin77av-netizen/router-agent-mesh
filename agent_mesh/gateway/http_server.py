@@ -741,6 +741,7 @@ def create_a2a_http_server(
         else:
             overall_state = "READY"
 
+        snapshot["build_id"] = "R3.0"
         snapshot["state"] = overall_state
         backends = dict(snapshot.get("backends")) if isinstance(snapshot.get("backends"), Mapping) else {}
         backends["shared_mcp"] = shared_mcp_info

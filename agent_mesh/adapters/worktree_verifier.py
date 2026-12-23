@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from agent_mesh.safe_git import git_command, git_env
+
 import hashlib
 import os
 import re
@@ -92,10 +94,9 @@ class _WorktreeObservation:
 
 
 def _git(root: Path, *args: str) -> bytes:
-    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
     result = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
-        cwd=root, env=env, check=True, capture_output=True, stdin=subprocess.DEVNULL,
+        git_command(root, args[0], *args[1:]),
+        cwd=root, env=git_env(), check=True, capture_output=True, stdin=subprocess.DEVNULL,
         timeout=_GIT_TIMEOUT_S,
     )
     return result.stdout
@@ -135,13 +136,15 @@ def _observe_worktree(root: Path, baseline: str = "HEAD") -> _WorktreeObservatio
     base = head if baseline == "HEAD" else _git(
         root, "rev-parse", "--verify", "--end-of-options", f"{baseline}^{{commit}}",
     ).strip()
+    # No nested Git invocations. Do not silently attest unobserved gitlinks.
+    if any(record.startswith(b"160000 ") for record in _git(root, "ls-files", "--stage", "-z").split(b"\0")):
+        raise ValueError("Submodules require separate verification")
     # NUL-delimited output preserves raw filenames and --no-renames makes both paths explicit.
     status = _git(
-        root, "status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "--ignore-submodules=none", "-z",
+        root, "status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z",
     )
     index = _git(
-        root, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
-        "--no-textconv", "-z", base.decode("ascii"), "--",
+        root, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", base.decode("ascii"), "--",
     )
     entries = {entry for entry in status.split(b"\0") if entry}
     # Git status omits assumed-unchanged and skip-worktree entries. Observe their bytes explicitly.

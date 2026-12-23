@@ -67,14 +67,10 @@ def test_parse_porcelain_v2_z_covers_all_entry_kinds():
     assert unborn_entries == []
 
 
-def test_snapshot_uses_single_git_process(tmp_path):
+def test_snapshot_uses_no_git_process(tmp_path):
     repo = _init_repo(tmp_path, dirty=False)
-    with patch("agent_mesh.hooks.dispatch_lifecycle.subprocess.run", wraps=subprocess.run) as spy:
+    with patch("subprocess.run", wraps=subprocess.run) as spy:
         snap = _snapshot_worktree_state(str(repo))
     assert snap is not None
-    assert spy.call_count == 1
-    cmd = spy.call_args.args[0]
-    assert "--no-optional-locks" in cmd
-    assert "--porcelain=v2" in cmd
-    assert "--branch" in cmd
-    assert re.fullmatch(r"[0-9a-f]{40}", snap[3])
+    spy.assert_not_called()
+    assert re.fullmatch(r"[0-9a-f]{64}", snap[3])

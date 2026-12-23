@@ -318,7 +318,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     git_bin = shutil.which("git")
     if git_bin:
         try:
-            proc = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=5)
+            from .safe_git import git_binary, git_env
+            proc = subprocess.run([git_binary(), "--version"], env=git_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
             git_ver = proc.stdout.strip() if proc.returncode == 0 else "unknown version"
             if json_output:
                 git_ver = "version command completed" if proc.returncode == 0 else "unknown version"
