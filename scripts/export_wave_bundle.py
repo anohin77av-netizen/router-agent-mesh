@@ -34,7 +34,7 @@ if str(_REPO_ROOT) not in sys.path:
 from agent_mesh.redaction import redact_secrets, redact_text, scan_secrets  # noqa: E402
 
 _WIN_USER_HOME_RE = re.compile(
-    r"(?i)(?:file:///)?[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[^/\\\"'\s,;]+"
+    r"(?i)(?:file:///)?[A-Za-z]:(?:\\+|/)Users(?:\\+|/)[^/\\\"'\s,;]+"
 )
 
 
@@ -74,9 +74,11 @@ def _sanitize_text(text: str, *, state_dir: Path, workspace_dir: Path | None) ->
         raw = str(base)
         fwd = raw.replace("\\", "/")
         esc = raw.replace("\\", "\\\\")
+        esc2 = esc.replace("\\", "\\\\")
         uri = base.as_uri()
         replacements.extend((
             (uri, label),
+            (esc2, label),
             (esc, label),
             (fwd, label),
             (raw, label),

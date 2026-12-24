@@ -100,3 +100,31 @@ def test_short_answers_are_accepted(answer):
 
 def test_write_promise_is_still_a_noop():
     assert gate("I'll start updating the module now.", write=True) == "write_noop_incomplete"
+
+
+def test_sanitize_text_redacts_nested_quadruple_escaped_paths(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("export_wave_bundle", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    state_dir = tmp_path / "state_root"
+    workspace_dir = tmp_path / "ws_root"
+    samples = [
+        r"C:\Users\Alice\proj\file.py",
+        r"C:\\Users\\Alice\\proj\\file.py",
+        r"C:\\\\Users\\\\Alice\\\\proj\\\\file.py",
+        f"{state_dir}\\tasks.sqlite3",
+        str(state_dir).replace("\\", "\\\\") + r"\\tasks.sqlite3",
+        str(state_dir).replace("\\", "\\\\\\\\") + r"\\\\tasks.sqlite3",
+        str(workspace_dir).replace("\\", "\\\\\\\\") + r"\\\\app.py",
+    ]
+    cleaned = mod._sanitize_text(
+        "\n".join(samples), state_dir=state_dir, workspace_dir=workspace_dir
+    )
+    assert "alice" not in cleaned.lower()
+    assert "<USER_HOME>" in cleaned
+    assert "<STATE_DIR>" in cleaned
+    assert "<WORKSPACE>" in cleaned
