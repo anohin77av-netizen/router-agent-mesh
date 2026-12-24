@@ -182,7 +182,7 @@ _EXPLICIT_NOOP_RE = re.compile(
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
 _INTENT_SENTENCE_RE = re.compile(
-    r"^[\s>*#\-–—]*(?:(?:ok(?:ay)?|sure|now|first|next|then|хорошо|теперь|сначала|затем|далее|сейчас),?\s+)*"
+    r"^[\s>*#\-–—]*(?:(?:ok(?:ay)?|sure|now|first|next|then|хорошо|теперь|сначала|затем|далее|сейчас)[,!]?\s+)*"
     r"(?:i(?:['’]ll|\s+will|\s*['’]m\s+going\s+to|\s+am\s+going\s+to)\b|let\s+me\b"
     r"|(?:я\s+)?(?:проверю|изучу|посмотрю|проанализирую|проведу|прочитаю|открою)\b|начинаю\b|приступаю\b)",
     re.IGNORECASE,
