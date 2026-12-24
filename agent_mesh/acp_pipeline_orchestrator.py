@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import re
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -88,6 +89,21 @@ def _heartbeat_kwargs(execute: Any, task_id: str) -> dict[str, Any]:
     from . import acp_activity
 
     return {"on_heartbeat": lambda beat: acp_activity.update(task_id, beat)}
+
+
+def _process_started_kwargs(
+    execute: Any,
+    on_process_started: Callable[[int, int], None] | None,
+) -> dict[str, Any]:
+    """Pass a process-identity sink only to executors that accept one."""
+    if on_process_started is None:
+        return {}
+    try:
+        if "on_process_started" not in inspect.signature(execute).parameters:
+            return {}
+    except (TypeError, ValueError):
+        return {}
+    return {"on_process_started": on_process_started}
 
 
 class WarmAcpDispatcher:
@@ -176,24 +192,42 @@ class WarmAcpDispatcher:
             worker_owner_id=request.get("worker_owner_id"),
             allow_fs_read=eff_allow_fs_read,
             fork_message_id=request.get("fork_message_id"),
+            cancel_event=request.get("cancel_event"),
+            on_process_started=request.get("on_process_started"),
         )
         data = env.get("data") or {}
         out_path = _task_dir(self.state_dir, tid) / "raw_output.md"
         text = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else env.get("summary", "")
+        env_status = env.get("status", "ok")
+        stop_reason = env.get("stop_reason") or data.get("stop_reason")
+        raw_stop_confirmed = env.get("stop_confirmed")
+        if not isinstance(raw_stop_confirmed, bool):
+            raw_stop_confirmed = data.get("stop_confirmed")
+        is_canceled = stop_reason in {"canceled", "cancelled"} or env_status in {"canceled", "cancelled"}
+        exec_block: dict[str, Any] = {
+            "complete_tree": False,
+            "cleanup_state": "session_open",
+            "outcome": "canceled" if is_canceled else ("completed" if env_status == "ok" else "failed"),
+        }
+        if is_canceled:
+            if stop_reason in {"canceled", "cancelled"}:
+                exec_block["reason"] = stop_reason
+            if raw_stop_confirmed is True and stop_reason in {"canceled", "cancelled"}:
+                exec_block["stop_confirmed"] = True
         result_dict: dict[str, Any] = {
-            "status": env.get("status", "ok"),
+            "status": env_status,
             "output": text,
             "files_modified": list(env.get("files_modified") or []),
             "session_id": data.get("session_id"),
             "profile_id": data.get("profile"),
             "artifact_uri": data.get("artifact_uri"),
             "artifact_sha256": data.get("artifact_sha256"),
-            "execution": {
-                "complete_tree": False,
-                "cleanup_state": "session_open",
-                "outcome": "completed" if env.get("status", "ok") == "ok" else "failed",
-            },
+            "execution": exec_block,
         }
+        if isinstance(stop_reason, str) and stop_reason:
+            result_dict["stop_reason"] = stop_reason
+        if raw_stop_confirmed is True and stop_reason in {"canceled", "cancelled"}:
+            result_dict["stop_confirmed"] = True
         if data.get("restore_method") is not None:
             result_dict["restore_method"] = data["restore_method"]
         if data.get("last_message_id") is not None:
@@ -214,6 +248,8 @@ class WarmAcpDispatcher:
         worker_owner_id: str | None = None,
         allow_fs_read: bool = True,
         fork_message_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+        on_process_started: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         if is_leaf_context():
             raise PermissionError("MK4 leaf cannot dispatch another agent")
@@ -308,9 +344,14 @@ class WarmAcpDispatcher:
                 allowed_mcp_tools=clean_allowed_mcp_tools,
                 allow_fs_read=eff_allow_fs_read,
                 fork_message_id=fork_message_id if attempt == 0 else None,
+                cancel_event=cancel_event,
             )
             try:
-                result = execute(request, **_heartbeat_kwargs(execute, task_id))
+                result = execute(
+                    request,
+                    **_heartbeat_kwargs(execute, task_id),
+                    **_process_started_kwargs(execute, on_process_started),
+                )
             except AcpStallError as exc:
                 if not exc.stop_confirmed or attempt >= min(retry_budget, len(profiles) - 1):
                     raise
@@ -318,6 +359,32 @@ class WarmAcpDispatcher:
             finally:
                 if self.pool_publisher is not None:
                     self.pool_publisher.publish_once()
+            if (
+                result.stop_reason in {"canceled", "cancelled"}
+                and cancel_event is not None
+                and cancel_event.is_set()
+            ):
+                confirmed = bool(result.stop_confirmed)
+                return {
+                    "status": "canceled",
+                    "summary": "ACP turn canceled",
+                    "files_modified": [],
+                    "action_items": [],
+                    "stop_reason": result.stop_reason,
+                    "stop_confirmed": confirmed,
+                    "data": {
+                        "session_id": result.session_id,
+                        "profile": candidate,
+                        "stop_reason": result.stop_reason,
+                        "stop_confirmed": confirmed,
+                        "metrics": {
+                            "attempts": attempt + 1,
+                            "elapsed_s": result.elapsed_s,
+                            "updates": result.updates_count,
+                            "bytes": 0,
+                        },
+                    },
+                }
             if not result.ok or not result.session_id:
                 parts = [f"elapsed={result.elapsed_s:.1f}s/{deadline_s:.0f}s", f"updates={result.updates_count}"]
                 if result.stop_reason == "timeout" or result.elapsed_s >= float(deadline_s):

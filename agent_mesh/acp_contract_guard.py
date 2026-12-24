@@ -853,6 +853,43 @@ def _extract_reply_text(
     return _extract_update_texts(updates)[0].strip()
 
 
+def _is_valid_pos_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _publish_client_process(
+    client: Any,
+    on_process_started: Callable[[int, int], None] | None,
+) -> bool:
+    """Publish live child (pid, create_time) from an ACP client when available."""
+    if on_process_started is None or client is None:
+        return False
+    pid: Any = None
+    create_time: Any = None
+    server = getattr(client, "server", None)
+    if server is not None:
+        pid = getattr(server, "child_pid", None)
+        create_time = getattr(server, "child_create_time", None)
+    if not (_is_valid_pos_int(pid) and _is_valid_pos_int(create_time)):
+        guardian = getattr(client, "guardian_client", None)
+        inspect_fn = getattr(guardian, "inspect", None)
+        if callable(inspect_fn):
+            try:
+                info = inspect_fn()
+            except Exception:
+                info = None
+            if isinstance(info, dict):
+                pid = info.get("child_pid")
+                create_time = info.get("child_create_time")
+    if not (_is_valid_pos_int(pid) and _is_valid_pos_int(create_time)):
+        return False
+    try:
+        on_process_started(int(pid), int(create_time))
+    except Exception:
+        return False
+    return True
+
+
 def _normalize_slash_commands(commands: Iterable[str] | None) -> frozenset[str]:
     if not commands:
         return frozenset()
@@ -1125,6 +1162,7 @@ class AcpContractGuard:
         *,
         on_update: Callable[[dict[str, Any]], None] | None = None,
         on_heartbeat: Callable[[dict[str, Any]], None] | None = None,
+        on_process_started: Callable[[int, int], None] | None = None,
     ) -> AcpTurnResult:
         """Execute one serialized read-only ACP turn over AcpSessionPool with fail-closed guards."""
         return self._execute_turn_impl(
@@ -1132,6 +1170,7 @@ class AcpContractGuard:
             allow_worktree_write=False,
             on_update=on_update,
             on_heartbeat=on_heartbeat,
+            on_process_started=on_process_started,
         )
 
     def execute_write_turn(
@@ -1140,6 +1179,7 @@ class AcpContractGuard:
         *,
         on_update: Callable[[dict[str, Any]], None] | None = None,
         on_heartbeat: Callable[[dict[str, Any]], None] | None = None,
+        on_process_started: Callable[[int, int], None] | None = None,
     ) -> AcpTurnResult:
         """Execute one serialized writable ACP turn strictly inside an isolated .worktrees/<task>."""
         if req.read_only is not False:
@@ -1163,6 +1203,7 @@ class AcpContractGuard:
             allow_worktree_write=True,
             on_update=on_update,
             on_heartbeat=on_heartbeat,
+            on_process_started=on_process_started,
         )
 
     def _execute_turn_impl(
@@ -1172,6 +1213,7 @@ class AcpContractGuard:
         allow_worktree_write: bool = False,
         on_update: Callable[[dict[str, Any]], None] | None = None,
         on_heartbeat: Callable[[dict[str, Any]], None] | None = None,
+        on_process_started: Callable[[int, int], None] | None = None,
     ) -> AcpTurnResult:
         """Execute one serialized ACP turn over AcpSessionPool with fail-closed guards."""
         started_at = time.monotonic()
@@ -1307,6 +1349,8 @@ class AcpContractGuard:
         turn_receipt: dict[str, Any] = {}
         active_sid: str | None = None
         restore_method: str | None = None
+        pre_cancelled = False
+        active_turn_cleared = False
 
         # AcpSessionPool.acquire() serializes turns via turn_lock; no anomaly gate runs inside.
         if self.pool.client_factory is None:
@@ -1314,8 +1358,11 @@ class AcpContractGuard:
         try:
             with self.pool.acquire(req.pool_key, timeout_s=remaining_budget()) as client:
                 remaining_budget()
+                proc_published = _publish_client_process(client, on_process_started)
                 if not getattr(client, "_initialized", False):
                     client.initialize(timeout_s=rpc_timeout())
+                    if not proc_published:
+                        proc_published = _publish_client_process(client, on_process_started)
 
                 mcp_kwargs: dict[str, Any] = (
                     {"mcp_servers": [dict(s) for s in req.mcp_servers]}
@@ -1542,29 +1589,33 @@ class AcpContractGuard:
                         else 0
                     )
                     try:
-                        rem_budget = remaining_budget()
-                        prolong_kwargs: dict[str, Any] = {}
-                        if rem_budget >= 10.0 and isinstance(client, AcpClient):
-                            prolong_kwargs = {
-                                "prolong_step_s": min(180.0, max(30.0, rem_budget * 0.5)),
-                                "max_budget_s": min(3600.0, max(req.deadline_s * 2.5, req.deadline_s + 600.0)),
-                            }
-                        turn_receipt = client.prompt(
-                            req.prompt,
-                            session_id=active_sid,
-                            turn_budget_s=rem_budget,
-                            on_update=_capture_update,
-                            cancel_event=cancel_event,
-                            **receipt_options,
-                            **prolong_kwargs,
-                        )
-                        if self.state_dir is not None:
-                            audit_errors_after = int(getattr(client, "_audit_write_errors", 0))
-                            if audit_errors_after > audit_errors_before:
-                                raise RuntimeError(
-                                    "ACP child tool audit log write failed during turn "
-                                    f"({audit_errors_after - audit_errors_before} error(s))"
-                                )
+                        if cancel_event is not None and cancel_event.is_set():
+                            pre_cancelled = True
+                            turn_receipt = {}
+                        else:
+                            rem_budget = remaining_budget()
+                            prolong_kwargs: dict[str, Any] = {}
+                            if rem_budget >= 10.0 and isinstance(client, AcpClient):
+                                prolong_kwargs = {
+                                    "prolong_step_s": min(180.0, max(30.0, rem_budget * 0.5)),
+                                    "max_budget_s": min(3600.0, max(req.deadline_s * 2.5, req.deadline_s + 600.0)),
+                                }
+                            turn_receipt = client.prompt(
+                                req.prompt,
+                                session_id=active_sid,
+                                turn_budget_s=rem_budget,
+                                on_update=_capture_update,
+                                cancel_event=cancel_event,
+                                **receipt_options,
+                                **prolong_kwargs,
+                            )
+                            if self.state_dir is not None:
+                                audit_errors_after = int(getattr(client, "_audit_write_errors", 0))
+                                if audit_errors_after > audit_errors_before:
+                                    raise RuntimeError(
+                                        "ACP child tool audit log write failed during turn "
+                                        f"({audit_errors_after - audit_errors_before} error(s))"
+                                    )
                     except Exception:
                         if breach:
                             raise UnconfirmedTurnError() from None
@@ -1621,15 +1672,22 @@ class AcpContractGuard:
                             client_tools.permission_policy.pop("use_structured_evaluator", None)
                 raw_res = turn_receipt.get("result")
                 prompt_res = raw_res if isinstance(raw_res, dict) else {}
-                stop_reason = str(
-                    prompt_res.get("stopReason")
-                    or turn_receipt.get("stop_reason")
-                    or turn_receipt.get("stopReason")
-                    or "unknown"
-                ).lower()
+                if pre_cancelled:
+                    stop_reason = "cancelled"
+                else:
+                    stop_reason = str(
+                        prompt_res.get("stopReason")
+                        or turn_receipt.get("stop_reason")
+                        or turn_receipt.get("stopReason")
+                        or "unknown"
+                    ).lower()
+                active_turn_cleared = (
+                    hasattr(client, "active_turn_id")
+                    and getattr(client, "active_turn_id") is None
+                )
                 stall_unconfirmed = breach and (
                     stop_reason not in {"end_turn", "canceled", "cancelled"}
-                    or isinstance(getattr(client, "active_turn_id", None), str)
+                    or not active_turn_cleared
                 )
                 if stall_unconfirmed or stop_reason == "cancel_unconfirmed" or (
                     "result" in turn_receipt and raw_res is None
@@ -1773,9 +1831,9 @@ class AcpContractGuard:
                 stop_confirmed = True
         elif stop_reason in {"canceled", "cancelled"}:
             ok = False
-            cleanup_state = "PENDING"
+            cleanup_state = "NOT_APPLICABLE" if pre_cancelled else "PENDING"
             complete_tree = False
-            stop_confirmed = False
+            stop_confirmed = pre_cancelled or active_turn_cleared
         else:
             ok = False
             cleanup_state = "UNKNOWN"
@@ -1866,7 +1924,7 @@ class AcpContractGuard:
                 thought_text=thought_text,
                 egress_filter_report=egress_report,
             )
-            if receipt_options:
+            if receipt_options and turn_receipt:
                 client.save_turn_receipt(turn_receipt)
             if post_run_filter is not None and on_update is not None:
                 for update in updates_seen:

@@ -386,6 +386,28 @@ class AcpDispatchMixin:
             raise ValueError("unresolved context URI")
         norm = self._normalize_acp_session_payload(payload)
         task_id = str(payload.get("_task_id") or f"acp-{secrets.token_hex(8)}")
+        cancel_events = getattr(self, "_cancel_events", None)
+        cancel_ev = cancel_events.get(task_id) if isinstance(cancel_events, dict) else None
+
+        def _on_process_started(pid: int, create_time: int) -> None:
+            if (
+                isinstance(pid, bool)
+                or isinstance(create_time, bool)
+                or int(pid) <= 0
+                or int(create_time) <= 0
+            ):
+                raise ValueError("invalid process identity")
+            # Let transient note_process errors propagate so _publish_client_process returns False and retries.
+            self._book.note_process(task_id, int(pid), int(create_time))
+            try:
+                self.task_service.record_event(
+                    task_id,
+                    "acp_process_published",
+                    {"pid": int(pid), "create_time": int(create_time)},
+                )
+            except Exception:
+                pass
+
         request: dict[str, Any] = {
             "task_id": task_id,
             "profile_id": norm["profile_id"],
@@ -404,9 +426,12 @@ class AcpDispatchMixin:
             "session_affinity_key": norm.get("session_affinity_key"),
             "context_pack_uri": norm.get("context_pack_uri"),
             "watchdog": norm.get("watchdog"),
+            "on_process_started": _on_process_started,
             # MK4: the ACP agent is a leaf and must not open another CLI hop.
             "mk4_leaf": True,
         }
+        if cancel_ev is not None:
+            request["cancel_event"] = cancel_ev
         worker_owner_id: str | None = None
         want_board = bool(norm.get("board_mcp"))
         want_read = bool(norm.get("read_tools_mcp"))
@@ -518,12 +543,24 @@ class AcpDispatchMixin:
         else:
             complete_tree = False
             cleanup_state = "unverified"
+        raw_stop_reason = raw.get("stop_reason")
+        if not isinstance(raw_stop_reason, str) or not raw_stop_reason:
+            raw_stop_reason = raw_exec.get("reason")
         raw_files = raw.get("files_modified")
         files_modified = (
             [str(f) for f in raw_files if isinstance(f, str) and f.strip()][:64]
             if isinstance(raw_files, (list, tuple))
             else []
         )
+        exec_block: dict[str, Any] = {
+            "complete_tree": complete_tree,
+            "cleanup_state": cleanup_state,
+            "outcome": outcome,
+        }
+        if stop_confirmed is True and raw_stop_reason in {"canceled", "cancelled"}:
+            exec_block["stop_confirmed"] = True
+            exec_block["reason"] = raw_stop_reason
+            exec_block["outcome"] = "canceled"
         res_payload: dict[str, Any] = {
             "status": status,
             "summary": _trim_utf8(text, _ACP_SUMMARY_MAX_BYTES),
@@ -535,8 +572,10 @@ class AcpDispatchMixin:
             "artifact_uri": out_path.as_uri(),
             "artifact_sha256": digest,
             "elapsed_s": round(elapsed, 4),
-            "execution": {"complete_tree": complete_tree, "cleanup_state": cleanup_state, "outcome": outcome},
+            "execution": exec_block,
         }
+        if isinstance(raw_stop_reason, str) and raw_stop_reason:
+            res_payload["stop_reason"] = raw_stop_reason
         if review:
             from agent_mesh.review_outcome import parse_feedback
             # Parse the full redacted response before the inline summary loses its tail.
@@ -559,13 +598,32 @@ class AcpDispatchMixin:
     ) -> dict[str, Any]:
         with stop_lock:
             cur = self.task_service.get_task(task_id) or {}
+            if (
+                cur.get("cancel_requested")
+                and cur.get("stop_confirmed") is True
+                and cur.get("outcome") == "canceled"
+            ):
+                return cur
+            raw_exec = result_data.get("execution") if isinstance(result_data.get("execution"), dict) else {}
+            coop_canceled = (
+                raw_exec.get("stop_confirmed") is True
+                and (
+                    result_data.get("stop_reason") in {"canceled", "cancelled"}
+                    or raw_exec.get("reason") in {"canceled", "cancelled"}
+                )
+            )
             if cur.get("cancel_requested"):
-                state = "canceled" if cur.get("stop_confirmed") else "cancel_unconfirmed"
-                execution = result_data.get("execution")
-                if isinstance(execution, dict):
-                    result_data["execution"] = {**execution, "outcome": "canceled"}
+                state = "canceled" if (cur.get("stop_confirmed") or coop_canceled) else "cancel_unconfirmed"
+                if isinstance(result_data.get("execution"), dict):
+                    result_data["execution"] = {**result_data["execution"], "outcome": "canceled"}
+                require_cleanup_proof = not coop_canceled
+            elif coop_canceled:
+                state = "canceled"
+                result_data["execution"] = {**raw_exec, "outcome": "canceled"}
+                require_cleanup_proof = False
             else:
                 state = "completed" if result_data.get("exitCode") == 0 else "failed"
+                require_cleanup_proof = False
             try:
                 from agent_mesh.board_projector import project_board_event
 
@@ -590,7 +648,7 @@ class AcpDispatchMixin:
                 cli_exit=_as_int(result_data.get("exitCode")),
                 envelope_valid=True,
                 error_cause=None,
-                require_cleanup_proof=bool(cur.get("cancel_requested")),
+                require_cleanup_proof=require_cleanup_proof,
             )
 
     def execute_pipeline_run_skill(self, payload: dict[str, Any]) -> dict[str, Any]:

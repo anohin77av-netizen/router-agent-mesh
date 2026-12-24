@@ -1401,7 +1401,15 @@ class AcpClient:
                 current = self.guardian_client.inspect()
                 next_inspect_at = time.monotonic() + 0.1
                 if current.get("active_processes") == 0 or current.get("session_state") in {"closed", "quarantined"}:
-                    stop_reason = "error"
+                    stop_reason = (
+                        "cancelled"
+                        if (
+                            cancel_requested
+                            and current.get("active_processes") == 0
+                            and current.get("session_state") != "quarantined"
+                        )
+                        else "error"
+                    )
                     final_result = {"error": "ACP provider stopped before returning a prompt result"}
                     break
             iters += 1

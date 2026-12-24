@@ -597,24 +597,33 @@ class TaskBook:
                     and execution.get("complete_tree") is True
                 )
                 raw_cleanup = execution.get("cleanup_state")
+                actual_outcome = execution.get("outcome")
+                coop_canceled = (
+                    not require_cleanup_proof
+                    and actual_outcome == "canceled"
+                    and execution.get("stop_confirmed") is True
+                    and execution.get("reason") in {"canceled", "cancelled"}
+                )
                 if verified:
                     recorded_cleanup = "verified"
                 elif (
                     not require_cleanup_proof
-                    and not task["cancel_requested"]
+                    and (not task["cancel_requested"] or coop_canceled)
                     and isinstance(raw_cleanup, str)
                     and raw_cleanup != "verified"
                 ):
                     recorded_cleanup = raw_cleanup
                 else:
                     recorded_cleanup = "unknown"
-                task.update(stop_confirmed=verified, cleanup_state=recorded_cleanup)
-                actual_outcome = execution.get("outcome")
+                task.update(stop_confirmed=verified or coop_canceled, cleanup_state=recorded_cleanup)
                 if verified and actual_outcome in {"completed", "failed", "canceled", "timed_out"}:
                     task["outcome"] = actual_outcome
                     task["status"] = {
                         "state": "failed" if actual_outcome == "timed_out" else actual_outcome
                     }
+                elif coop_canceled:
+                    task["outcome"] = "canceled"
+                    task["status"] = {"state": "canceled"}
                 elif (
                     not require_cleanup_proof
                     and not task["cancel_requested"]

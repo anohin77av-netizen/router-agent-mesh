@@ -1109,22 +1109,52 @@ class JsonRpcRouterMixin:
         caller: str | None = None,
         authority_epoch: int | None = None,
     ) -> dict[str, Any]:
-        lock = self._stop_locks.get(task_id)
-        with lock if lock is not None else nullcontext():
-            event = self._cancel_events.get(task_id)
-            if event is not None:
-                event.set()
-            verification_attempt = self._verification_attempts.get(task_id)
-            evidence = None
-            task = self.task_service.get_task(task_id) or {}
-            for artifact in task.get("artifacts", []):
-                for part in artifact.get("parts", []):
-                    data = part.get("data")
-                    if isinstance(data, dict) and "verification_result" in data:
-                        evidence = data.get("execution") or {}
-            if evidence is None and verification_attempt is not None and task.get("outcome") is None:
-                evidence = self._stop_verification(verification_attempt, task)
-            res = self.task_service.cancel_task(task_id, caller=caller, evidence=evidence)
+        pre_task = self.task_service.get_task(task_id) or {}
+        if caller is not None and pre_task.get("owner_key") and pre_task["owner_key"] != caller:
+            raise PermissionError(f"caller {caller} does not own task {task_id}")
+        event = self._cancel_events.get(task_id)
+        if event is not None:
+            event.set()
+        verification_attempt = self._verification_attempts.get(task_id)
+        res: dict[str, Any] | None = None
+        if event is not None and pre_task.get("outcome") is None and verification_attempt is None:
+            grace_s = max(0.0, float(getattr(self, "_acp_cancel_grace_s", 1.5)))
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                cur = self.task_service.get_task(task_id) or {}
+                if (
+                    cur.get("outcome") == "canceled"
+                    and cur.get("stop_confirmed") is True
+                    and (caller is None or not cur.get("owner_key") or cur.get("owner_key") == caller)
+                ):
+                    res = cur
+                    break
+                if cur.get("outcome") is not None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.05, remaining))
+        if res is None:
+            lock = self._stop_locks.get(task_id)
+            with lock if lock is not None else nullcontext():
+                verification_attempt = self._verification_attempts.get(task_id)
+                evidence = None
+                task = self.task_service.get_task(task_id) or {}
+                if (
+                    task.get("outcome") == "canceled"
+                    and task.get("stop_confirmed") is True
+                    and (caller is None or not task.get("owner_key") or task.get("owner_key") == caller)
+                ):
+                    res = task
+                else:
+                    for artifact in task.get("artifacts", []):
+                        for part in artifact.get("parts", []):
+                            data = part.get("data")
+                            if isinstance(data, dict) and "verification_result" in data:
+                                evidence = data.get("execution") or {}
+                    if evidence is None and verification_attempt is not None and task.get("outcome") is None:
+                        evidence = self._stop_verification(verification_attempt, task)
+                    res = self.task_service.cancel_task(task_id, caller=caller, evidence=evidence)
         if self.contract_hook is not None:
             try:
                 self.contract_hook.on_cancel_observed(
