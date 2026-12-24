@@ -12,6 +12,7 @@ from agent_mesh.acp_a2a_bridge import AcpToA2ABridge
 from agent_mesh.bus_config import ScopedTokenRegistry
 from agent_mesh.codex_message_board_mcp import CodexMessageBoard
 from agent_mesh.router_bus_mcp import RecursionDepthError, RouterBusMcpServer
+import agent_mesh.acp_a2a_bridge as acp_module
 import agent_mesh.router_bus_mcp as mcp_module
 
 
@@ -68,7 +69,7 @@ def test_explicit_zero_depth_cannot_clear_inherited_hop(monkeypatch, tmp_path):
 def test_worker_get_forwards_inherited_signed_hop(monkeypatch, tmp_path):
     requests = []
     monkeypatch.setenv("ROUTER_BUS_HOP", "test-signed-hop")
-    monkeypatch.setattr(mcp_module.urllib.request, "urlopen", lambda request, **_kw: requests.append(request) or Reply())
+    monkeypatch.setattr(mcp_module, "open_loopback_safe", lambda request, **_kw: requests.append(request) or Reply())
     client = bus(tmp_path, bearer_token="test-only-worker")
     client.call_tool("get_task", {"task_id": "task-1"})
     assert requests[0].get_header("X-router-bus-hop") == "test-signed-hop"
@@ -126,6 +127,7 @@ def test_acp_bad_frame_does_not_crash_next_frame(line):
 def test_acp_leaf_refuses_execution_before_http(monkeypatch):
     calls = []
     monkeypatch.setenv("ROUTER_BUS_HOP", "test-signed-hop")
+    monkeypatch.setattr(acp_module, "open_loopback_safe", lambda request, **_kw: calls.append(request) or Reply())
     monkeypatch.setattr(mcp_module.urllib.request, "urlopen", lambda request, **_kw: calls.append(request) or Reply())
     bridge = AcpToA2ABridge(authorization="Bearer test-only-worker")
     response = bridge.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
