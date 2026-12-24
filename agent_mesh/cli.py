@@ -1103,6 +1103,8 @@ def _chatgpt_http_call(
     import urllib.error
     import urllib.request
 
+    from agent_mesh.http_loopback import open_loopback_safe
+
     paths = _runtime_paths(args)
     cfg = RuntimeConfig(
         workspace=paths.workspace,
@@ -1118,7 +1120,7 @@ def _chatgpt_http_call(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with open_loopback_safe(req, timeout=15) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             return int(resp.status), body
     except urllib.error.HTTPError as exc:

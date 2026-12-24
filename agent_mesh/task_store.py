@@ -657,7 +657,9 @@ class TaskBook:
                 task["wp1_contract"] = dict(wp1_contract)
             status = task.get("status")
             cur_state = status.get("state") if isinstance(status, dict) else None
-            if acceptance_state == "REJECTED_VERIFICATION" or (
+            if cur_state in ("canceled", "cancelled", "cancel_unconfirmed"):
+                pass  # what happened to the run is not rewritten by a later verdict
+            elif acceptance_state == "REJECTED_VERIFICATION" or (
                 task_state == "FAILED" and cur_state == "completed"
             ):
                 if "raw_outcome" not in task:

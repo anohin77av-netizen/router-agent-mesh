@@ -26,6 +26,9 @@ _HEAD_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
+_DEPENDENCY_DIRS = frozenset({"node_modules", ".venv", "venv", "__pypackages__"})
+MAX_DEPENDENCY_HASH_BYTES = 64 * 1024 * 1024
+
 def _read_checked(path: Path, info: os.stat_result) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NONBLOCK", 0)
@@ -88,6 +91,7 @@ def snapshot(worktree_path: str) -> Snapshot | None:
     end = time.monotonic() + budget
     rows: dict[str, str] = {}
     remaining = MAX_HASH_BYTES
+    dependency_remaining = MAX_DEPENDENCY_HASH_BYTES
     try:
         root = Path(worktree_path).absolute()
         if root.resolve(strict=True) != root or not root.is_dir():
@@ -143,13 +147,23 @@ def snapshot(worktree_path: str) -> Snapshot | None:
                 critical = (path.name.startswith(".env") or rel == ".git" or
                             (rel.startswith(".git/") and not rel.startswith((".git/objects/", ".git/logs/"))))
                 if stat.S_ISREG(mode) and (critical or (not rel.startswith(".git/") and info.st_size <= _MAX_WORKTREE_FILE_BYTES)):
-                    if info.st_size > min(remaining, _MAX_CRITICAL_FILE_BYTES):
-                        return None
-                    remaining -= info.st_size
-                    data = _read_checked(path, info)
-                    token += ":" + hashlib.sha256(data).hexdigest()
-                    if rel in {".git/HEAD", ".git/worktree/HEAD"} and data.startswith(b"ref: "):
-                        head_ref = ".git/" + os.fsdecode(data[5:].strip())
+                    dependency = not critical and not _DEPENDENCY_DIRS.isdisjoint(rel.split("/")[:-1])
+                    data = None
+                    if dependency:
+                        # Installed packages have their own budget; beyond it only metadata is compared,
+                        # so a large environment does not make every read-only task fail.
+                        if info.st_size <= min(dependency_remaining, _MAX_CRITICAL_FILE_BYTES):
+                            dependency_remaining -= info.st_size
+                            data = _read_checked(path, info)
+                    else:
+                        if info.st_size > min(remaining, _MAX_CRITICAL_FILE_BYTES):
+                            return None
+                        remaining -= info.st_size
+                        data = _read_checked(path, info)
+                    if data is not None:
+                        token += ":" + hashlib.sha256(data).hexdigest()
+                        if rel in {".git/HEAD", ".git/worktree/HEAD"} and data.startswith(b"ref: "):
+                            head_ref = ".git/" + os.fsdecode(data[5:].strip())
             rows[rel] = token
         if time.monotonic() >= end:
             return None

@@ -17,6 +17,7 @@ from .codex_message_board_mcp import CodexMessageBoard
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION, negotiate_mcp_protocol_version
 from . import mcp_view
 from .events import redact_secrets
+from .http_loopback import open_loopback_safe
 from .mcp_stdio_base import extract_bearer as _extract_bearer
 from .runtime_config import is_leaf_context, RuntimeConfig, add_runtime_arguments, config_from_namespace
 
@@ -1136,7 +1137,7 @@ class RouterBusMcpServer:
             method="POST",
         )
         # Client wait covers the child execution budget. It is not the shell RPC.
-        with urllib.request.urlopen(req, timeout=630) as resp:
+        with open_loopback_safe(req, timeout=630) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def call_tool(

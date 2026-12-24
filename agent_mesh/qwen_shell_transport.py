@@ -33,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .http_loopback import open_loopback_safe
 from .transport_result import QwenTransportResult
 
 if TYPE_CHECKING:
@@ -309,7 +310,7 @@ class _EphemeralTransport:
         for key, value in request_headers.items():
             req.add_header(key, value)
         try:
-            with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
+            with open_loopback_safe(req, timeout=self.request_timeout_s) as resp:
                 raw = resp.read()
                 return resp.status, json.loads(raw.decode("utf-8") if raw else "null")
         except urllib.error.HTTPError as err:
@@ -362,7 +363,7 @@ class _EphemeralTransport:
                     health_request.add_header(
                         "Authorization", f"Bearer {self._token}"
                     )
-                    with urllib.request.urlopen(health_request, timeout=2.0):
+                    with open_loopback_safe(health_request, timeout=2.0):
                         healthy = True
                         break
                 except Exception:

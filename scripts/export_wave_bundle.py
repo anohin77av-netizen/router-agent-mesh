@@ -33,7 +33,6 @@ if str(_REPO_ROOT) not in sys.path:
 
 from agent_mesh.redaction import redact_secrets, redact_text, scan_secrets  # noqa: E402
 
-_TEXT_SUFFIXES = frozenset({".json", ".jsonl", ".xml", ".md", ".txt", ".log", ".csv"})
 _WIN_USER_HOME_RE = re.compile(
     r"(?i)(?:file:///)?[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[^/\\\"'\s,;]+"
 )
@@ -206,17 +205,16 @@ def _export_forum_delta(state_dir: Path, *, forum_topic: str | None) -> dict[str
     return {"topic_filter": forum_topic, "posts": posts, "tasks": tasks}
 
 
-def _scan_dir(out_dir: Path) -> dict[str, Any]:
+class BundleRefused(Exception):
+    """The export was not started: continuing could publish files it did not create."""
+
+
+def _scan_files(out_dir: Path, names: list[str]) -> dict[str, Any]:
     findings: list[str] = []
     scanned_files: list[str] = []
-    for path in sorted(out_dir.rglob("*")):
-        if not path.is_file() or path.name == "secret_scan.json":
-            continue
-        rel = path.relative_to(out_dir).as_posix()
-        if path.suffix.lower() not in _TEXT_SUFFIXES:
-            continue
+    for rel in sorted(names):
         scanned_files.append(rel)
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = (out_dir / rel).read_text(encoding="utf-8", errors="replace")
         findings.extend(scan_secrets(rel, text))
     return {
         "status": "PASS" if not findings else "FAIL",
@@ -270,6 +268,15 @@ def export_wave_bundle(
     """Export wave bundle files into out_dir. Returns (exit_code, manifest)."""
     state_res = state_dir.expanduser().resolve()
     out_res = out_dir.expanduser().resolve()
+    # Only files written by this run may end up in the bundle, so the directory must start empty.
+    if out_res.exists() and (not out_res.is_dir() or any(out_res.iterdir())):
+        raise BundleRefused(f"output directory is not empty: {out_res}")
+    zp = zip_path.expanduser().resolve() if zip_path is not None else None
+    if zp is not None and zp.exists():
+        # A zip from an earlier run must not survive a failed one and be sent by mistake.
+        if not zp.is_file() or not zipfile.is_zipfile(zp):
+            raise BundleRefused(f"--zip points to something that is not a zip archive: {zp}")
+        zp.unlink()
     out_res.mkdir(parents=True, exist_ok=True)
 
     worker_jsonl, worker_rows = _export_worker_runs(
@@ -304,6 +311,7 @@ def export_wave_bundle(
     if forum_delta["posts"] or forum_delta["tasks"] or forum_topic is not None:
         written_text["forum_delta.json"] = json.dumps(forum_delta, ensure_ascii=False, indent=2) + "\n"
 
+    produced: list[str] = list(written_text)
     for rel_name, content in written_text.items():
         if sanitize_paths:
             content = _sanitize_text(content, state_dir=state_res, workspace_dir=workspace_dir)
@@ -316,6 +324,7 @@ def export_wave_bundle(
             if not xml_file.is_file():
                 continue
             dest = junit_out / xml_file.name
+            produced.append("junit/" + xml_file.name)
             if sanitize_paths:
                 xml_txt = xml_file.read_text(encoding="utf-8", errors="replace")
                 xml_txt = _sanitize_text(
@@ -326,9 +335,7 @@ def export_wave_bundle(
                 shutil.copy2(xml_file, dest)
 
     files_meta: list[dict[str, Any]] = []
-    for path in sorted(out_res.rglob("*")):
-        if not path.is_file() or path.name in {"manifest.json", "secret_scan.json"}:
-            continue
+    for path in sorted(out_res / name for name in produced):
         blob = path.read_bytes()
         files_meta.append(
             {
@@ -357,19 +364,24 @@ def export_wave_bundle(
         manifest_text = _sanitize_text(manifest_text, state_dir=state_res, workspace_dir=workspace_dir)
     (out_res / "manifest.json").write_text(manifest_text, encoding="utf-8")
 
-    scan_result = _scan_dir(out_res)
+    produced.append("manifest.json")
+    scan_result = _scan_files(out_res, produced)
     (out_res / "secret_scan.json").write_text(
         json.dumps(scan_result, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
-    if zip_path is not None and scan_result["status"] == "PASS":
-        zp = zip_path.expanduser().resolve()
+    if scan_result["status"] != "PASS":
+        # Fail closed: leave only the report of what was found, never the data that contains it.
+        for name in produced:
+            (out_res / name).unlink(missing_ok=True)
+        if (out_res / "junit").is_dir() and not any((out_res / "junit").iterdir()):
+            (out_res / "junit").rmdir()
+    elif zp is not None:
         zp.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for path in sorted(out_res.rglob("*")):
-                if path.is_file():
-                    zf.write(path, arcname=path.relative_to(out_res).as_posix())
+            for name in sorted([*produced, "secret_scan.json"]):
+                zf.write(out_res / name, arcname=name)
 
     return (0 if scan_result["status"] == "PASS" else 2), manifest
 
@@ -388,19 +400,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sanitize-paths", action="store_true")
     parser.add_argument("--zip", dest="zip_path", type=Path, default=None)
     args = parser.parse_args(argv)
-    exit_code, manifest = export_wave_bundle(
-        state_dir=args.state_dir,
-        out_dir=args.out_dir,
-        wave_id=args.wave_id,
-        since_run_line=args.since_run_line,
-        since_ts=args.since_ts,
-        board_since_seq=args.board_since_seq,
-        forum_topic=args.forum_topic,
-        junit_dir=args.junit_dir,
-        sanitize_paths=args.sanitize_paths,
-        zip_path=args.zip_path,
-        workspace_dir=args.workspace_dir,
-    )
+    try:
+        exit_code, manifest = export_wave_bundle(
+            state_dir=args.state_dir,
+            out_dir=args.out_dir,
+            wave_id=args.wave_id,
+            since_run_line=args.since_run_line,
+            since_ts=args.since_ts,
+            board_since_seq=args.board_since_seq,
+            forum_topic=args.forum_topic,
+            junit_dir=args.junit_dir,
+            sanitize_paths=args.sanitize_paths,
+            zip_path=args.zip_path,
+            workspace_dir=args.workspace_dir,
+        )
+    except BundleRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 3
     print(json.dumps({"exit_code": exit_code, "wave_id": manifest["wave_id"], "stats": manifest["stats"]}, ensure_ascii=False))
     return exit_code
 

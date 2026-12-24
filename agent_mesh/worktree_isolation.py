@@ -3,6 +3,7 @@ from __future__ import annotations
 from agent_mesh.safe_git import git_command, git_env, linked_gitdir, _is_link_or_reparse
 
 from pathlib import Path
+import logging
 import re
 import secrets
 import shutil
@@ -54,6 +55,16 @@ class IsolatedWorktree:
     branch_name: str
     path: Path
     base_ref: str
+
+
+_SECRET_TEMPLATES = (".example", ".sample", ".template", ".dist")
+
+
+def is_secret_file_name(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    if name.endswith(_SECRET_TEMPLATES):
+        return False
+    return name == ".env" or name.startswith(".env.") or name.endswith((".pem", ".key", ".pfx", ".p12"))
 
 
 class GitWorktreeManager:
@@ -187,6 +198,7 @@ class GitWorktreeManager:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        self._unstage_new_secrets(wt, registry)
         diff_proc = subprocess.run(
             git_command(wt, "diff", "--cached", "--binary", "HEAD", registry=registry),
             env=git_env(), stdin=subprocess.DEVNULL, timeout=30,
@@ -197,6 +209,24 @@ class GitWorktreeManager:
             text=True,
         )
         return diff_proc.stdout, status_proc.stdout
+
+    def _unstage_new_secrets(self, wt: Path, registry: Path) -> None:
+        """Keep newly created key and environment files out of the patch, even if nothing ignores them."""
+        added = subprocess.run(
+            git_command(wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD",
+                        registry=registry),
+            env=git_env(), stdin=subprocess.DEVNULL, timeout=30, cwd=str(wt), check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ).stdout.split("\0")
+        secrets_found = [name for name in added if name and is_secret_file_name(name)]
+        if not secrets_found:
+            return
+        logging.getLogger(__name__).warning("left out of the patch: %s", ", ".join(secrets_found))
+        subprocess.run(
+            git_command(wt, "reset", "-q", "HEAD", "--", *secrets_found, registry=registry),
+            env=git_env(), stdin=subprocess.DEVNULL, timeout=30, cwd=str(wt), check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
 
     def capture_diff_artifact(self, worktree: IsolatedWorktree) -> dict[str, str]:
         wt = worktree.path.absolute()

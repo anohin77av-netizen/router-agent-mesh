@@ -158,18 +158,6 @@ _READING_EXTEND_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PREAMBLE_INTENT_RE = re.compile(
-    r"^\s*(?:"
-    r"i(?:'ll|\s+will|\s*'m\s+going\s+to|\s+am\s+going\s+to)\b"
-    r"|let\s+me\b"
-    r"|now\s+i(?:'ll|\s+will)\b"
-    r"|first,?\s+i(?:'ll|\s+will)\b"
-    r"|сейчас\s+(?:я\s+)?(?:проверю|изучу|посмотрю|проанализирую|проведу)\b"
-    r"|начинаю\b"
-    r"|приступаю\b"
-    r")",
-    re.IGNORECASE,
-)
 _SUBSTANTIVE_RESULT_RE = re.compile(
     r"(?:"
     r"```"
@@ -192,6 +180,39 @@ _EXPLICIT_NOOP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
+_INTENT_SENTENCE_RE = re.compile(
+    r"^[\s>*#\-–—]*(?:(?:ok(?:ay)?|sure|now|first|next|then|хорошо|теперь|сначала|затем|далее|сейчас),?\s+)*"
+    r"(?:i(?:['’]ll|\s+will|\s*['’]m\s+going\s+to|\s+am\s+going\s+to)\b|let\s+me\b"
+    r"|(?:я\s+)?(?:проверю|изучу|посмотрю|проанализирую|проведу|прочитаю|открою)\b|начинаю\b|приступаю\b)",
+    re.IGNORECASE,
+)
+# A statement about what was found, as opposed to what is going to be looked at.
+_OUTCOME_RE = re.compile(
+    r"\bno\s+(?:\w+\s+){0,2}(?:bugs?|issues?|problems?|vulnerabilit(?:y|ies)|errors?|defects?|changes?)\b"
+    r"|\b(?:is|are)\s+(?:correct|safe|fine|broken|vulnerable|wrong)\b"
+    r"|не\s+(?:найден|обнаружен)|(?:обнаружен|найден)(?:а|о|ы)?\b|изменени[яй]\s+не\s+требуется",
+    re.IGNORECASE,
+)
+# Structured evidence counts wherever it appears.
+_STRUCTURED_RESULT_RE = re.compile(r"```|\{[^{}\n]*:[^{}\n]*\}|\b(?:VERDICT|FINDINGS?)\s*[:=]\s*\S")
+
+
+def _has_result(text: str) -> bool:
+    """Evidence of an outcome. Words such as PASS, P1 or 'line 10' inside a promise are not one."""
+    if _STRUCTURED_RESULT_RE.search(text):
+        return True
+    for sentence in _SENTENCE_SPLIT_RE.split(text):
+        if not _INTENT_SENTENCE_RE.match(sentence):
+            if _SUBSTANTIVE_RESULT_RE.search(sentence) or _OUTCOME_RE.search(sentence):
+                return True
+            continue
+        # A promise counts only when it states the outcome after a colon or dash.
+        parts = re.split(r":\s|\s[—–]\s", sentence, maxsplit=1)
+        if len(parts) == 2 and _OUTCOME_RE.search(parts[1]):
+            return True
+    return False
+
 
 def _check_substantive_acp_output(
     *,
@@ -208,8 +229,8 @@ def _check_substantive_acp_output(
     if not stripped:
         return None if has_successful_write_cb else "empty_response"
 
-    has_substance = bool(_SUBSTANTIVE_RESULT_RE.search(stripped))
-    is_preamble = bool(_PREAMBLE_INTENT_RE.match(stripped)) and not has_substance
+    has_substance = _has_result(stripped)
+    is_preamble = bool(_INTENT_SENTENCE_RE.match(stripped)) and not has_substance
 
     if (
         (denied_tool_count > 0 or tool_err_count > 0)

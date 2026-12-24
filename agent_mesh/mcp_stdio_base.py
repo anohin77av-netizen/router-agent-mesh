@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .http_loopback import open_loopback_safe
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION
 
 try:
@@ -81,7 +82,7 @@ class KeepAliveHttpPoster:
         if parsed.scheme != "http" or not parsed.hostname:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+                with open_loopback_safe(req, timeout=float(timeout_s)) as resp:
                     return int(resp.status), resp.read()
             except urllib.error.HTTPError as exc:
                 return int(exc.code), exc.read()

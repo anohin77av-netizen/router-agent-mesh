@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import asyncio
+from agent_mesh.gateway.acceptance_gate import gate_of, gated
 from functools import partial
 import hashlib
 import importlib
@@ -810,6 +811,7 @@ class AcpDispatchMixin:
             "execution": {"complete_tree": False, "cleanup_state": "session_open", "outcome": "completed" if ok else "failed"},
         }
 
+    @gated
     def _run_acp_session_async(
         self,
         task_id: str,
@@ -831,6 +833,8 @@ class AcpDispatchMixin:
                 result_data = self.isolated_worktree_skill({**payload, "_execution_claimed": True})
             else:
                 result_data = self.execute_acp_session_skill(payload)
+            if dispatch_ctx is not None:
+                gate_of(self).hold(task_id)
             record = self._finish_acp_result(task_id, result_data, stop_lock)
         except Exception as exc:  # worker must always settle the task
             exec_error = exc
@@ -888,7 +892,7 @@ class AcpDispatchMixin:
                         task_state=post_res.task_state,
                     )
             except Exception:
-                pass
+                self._reject_unverified(task_id)
 
     def _start_async_acp_session(
         self,
