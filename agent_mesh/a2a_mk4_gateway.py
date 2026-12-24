@@ -11,6 +11,8 @@ Exposes:
 # ruff: noqa: F401, E402
 from __future__ import annotations
 
+from agent_mesh.gateway.acceptance_gate import AcceptanceGate
+
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from contextlib import nullcontext
@@ -189,6 +191,7 @@ class MK4A2AGateway(SkillsExecutionMixin, AcpDispatchMixin, JsonRpcRouterMixin):
         self._cancel_events: dict[str, threading.Event] = {}
         self._stop_locks: dict[str, threading.Lock] = {}
         self._verification_attempts: dict[str, dict[str, Any]] = {}
+        self._acceptance_gate = AcceptanceGate()
 
     def issue_hop(self, depth: int = 1) -> str:
         """Server-signed hop. JSON and environment cannot mint one."""

@@ -349,72 +349,86 @@ def catalog_index(
         q_clean = query.strip().lower()
         query_norm = q_clean if q_clean else None
 
-    items: list[dict[str, Any]] = []
-    matched_records: list[CapabilityRecord] = []
     scoped = _stage_scoped_checker(
         stage_kit_policy, agent_id, task_id, session_id, role=eff_role, hop_depth=eff_hop,
     )
-    for rec in catalog.records:
-        if rec.effect == EffectClass.DISABLED:
-            continue
-        if rec.exposure == "pipeline_only" and not (eff_role == "operator" and eff_hop == 0):
-            continue
-        if rec.exposure == "operator_only" and not can_access_operator_tool(
-            rec,
-            eff_role,
-            eff_hop,
-            modular_adapters_enabled=modular_adapters_enabled,
-        ):
-            continue
-        if eff_modules is not None and rec.module not in eff_modules:
-            continue
-        if filter_module is not None and rec.module != filter_module:
-            continue
-        if filter_effect is not None and rec.effect != filter_effect:
-            continue
-        if eff_role not in rec.principal_scope.allowed_roles:
-            continue
-        if eff_hop > 0 and not rec.principal_scope.leaf_allowed:
-            continue
-        if eff_scopes is not None and not set(rec.principal_scope.required_scopes).issubset(
-            eff_scopes
-        ):
-            continue
-        if task_kind is not None and rec.name_mapping.canonical_id not in TASK_TOOLS[task_kind]:
-            continue
-        if query_norm is not None:
-            haystack = " ".join(
-                part
-                for part in (
-                    rec.name_mapping.canonical_id,
-                    rec.name_mapping.v6_mcp_name or "",
-                    rec.name_mapping.v6_a2a_skill_id or "",
-                    *rec.name_mapping.aliases,
-                    rec.description,
-                )
-                if part
-            ).lower()
-            if query_norm not in haystack:
-                continue
 
-        if stage_kit_policy is not None and agent_id is not None:
-            mapping = rec.name_mapping
-            if not (scoped(mapping.v6_mcp_name or mapping.canonical_id, module=rec.module,
-                           canonical_id=mapping.canonical_id) if scoped else
-                    stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id,
-                                 role=eff_role, hop_depth=eff_hop)):
+    def _match(apply_task_kind: bool) -> tuple[list[dict[str, Any]], list[CapabilityRecord]]:
+        found_items: list[dict[str, Any]] = []
+        found_records: list[CapabilityRecord] = []
+        for rec in catalog.records:
+            if rec.effect == EffectClass.DISABLED:
                 continue
-        matched_records.append(rec)
-        items.append(
-            {
-                "canonical_id": rec.name_mapping.canonical_id,
-                "name": rec.name_mapping.v6_mcp_name or rec.name_mapping.canonical_id,
-                "module": rec.module,
-                "exposure": rec.exposure,
-                "effect": rec.effect.value,
-                "summary": _compact_summary(rec.description),
-            }
-        )
+            if rec.exposure == "pipeline_only" and not (eff_role == "operator" and eff_hop == 0):
+                continue
+            if rec.exposure == "operator_only" and not can_access_operator_tool(
+                rec,
+                eff_role,
+                eff_hop,
+                modular_adapters_enabled=modular_adapters_enabled,
+            ):
+                continue
+            if eff_modules is not None and rec.module not in eff_modules:
+                continue
+            if filter_module is not None and rec.module != filter_module:
+                continue
+            if filter_effect is not None and rec.effect != filter_effect:
+                continue
+            if eff_role not in rec.principal_scope.allowed_roles:
+                continue
+            if eff_hop > 0 and not rec.principal_scope.leaf_allowed:
+                continue
+            if eff_scopes is not None and not set(rec.principal_scope.required_scopes).issubset(
+                eff_scopes
+            ):
+                continue
+            if (
+                apply_task_kind
+                and task_kind is not None
+                and rec.name_mapping.canonical_id not in TASK_TOOLS[task_kind]
+            ):
+                continue
+            if query_norm is not None:
+                haystack = " ".join(
+                    part
+                    for part in (
+                        rec.name_mapping.canonical_id,
+                        rec.name_mapping.v6_mcp_name or "",
+                        rec.name_mapping.v6_a2a_skill_id or "",
+                        *rec.name_mapping.aliases,
+                        rec.description,
+                    )
+                    if part
+                ).lower()
+                if query_norm not in haystack:
+                    continue
+
+            if stage_kit_policy is not None and agent_id is not None:
+                mapping = rec.name_mapping
+                if not (scoped(mapping.v6_mcp_name or mapping.canonical_id, module=rec.module,
+                               canonical_id=mapping.canonical_id) if scoped else
+                        stage_allows(stage_kit_policy, rec, agent_id, task_id, session_id,
+                                     role=eff_role, hop_depth=eff_hop)):
+                    continue
+            found_records.append(rec)
+            found_items.append(
+                {
+                    "canonical_id": rec.name_mapping.canonical_id,
+                    "name": rec.name_mapping.v6_mcp_name or rec.name_mapping.canonical_id,
+                    "module": rec.module,
+                    "exposure": rec.exposure,
+                    "effect": rec.effect.value,
+                    "summary": _compact_summary(rec.description),
+                }
+            )
+        return found_items, found_records
+
+    items, matched_records = _match(apply_task_kind=True)
+    widened_search = False
+    if task_kind is not None and query_norm is not None and not items:
+        items, matched_records = _match(apply_task_kind=False)
+        if items:
+            widened_search = True
 
     response: dict[str, Any] = {
         "catalog_version": catalog.catalog_version,
@@ -422,6 +436,9 @@ def catalog_index(
         "count": len(items),
         "items": items,
     }
+    if widened_search:
+        response["widened_search"] = True
+        response["widened_from_task_kind"] = task_kind
     if include_schemas:
         limit = max(1, int(max_inline_schemas))
         if len(items) <= limit:

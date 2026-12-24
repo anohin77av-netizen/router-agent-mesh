@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 
 from contextlib import nullcontext
 import hashlib
@@ -14,6 +16,7 @@ import threading
 import time
 from typing import Any
 
+from agent_mesh.gateway.acceptance_gate import gate_of, gated
 from agent_mesh.bus_clocks import MAX_EXECUTION_BUDGET_S, validate_budget
 from agent_mesh.bus_config import _has_scope
 from agent_mesh.events import redact_secrets
@@ -142,6 +145,17 @@ class JsonRpcRouterMixin:
             return params["data"]
         raise QwenTransportError("No valid A2A message part found")
 
+    def _reject_unverified(self, task_id: str) -> None:
+        """Verification or storing its verdict failed: the task must not stay 'completed'."""
+        log = logging.getLogger(__name__)
+        log.error("acceptance could not be recorded for %s", task_id, exc_info=True)
+        try:
+            self.task_service.record_acceptance(task_id, "EVIDENCE_INCOMPLETE", task_state="QUARANTINED")
+        except Exception:
+            gate_of(self).keep(task_id)
+            log.error("task %s is held: rejection could not be stored", task_id, exc_info=True)
+
+    @gated
     def handle_jsonrpc(
         self,
         rpc: dict[str, Any],
@@ -212,6 +226,7 @@ class JsonRpcRouterMixin:
                 return _rpc_error(req_id, -32001, f"Task not found: {task_id}")
             from agent_mesh import acp_activity
 
+            task = gate_of(self).mask(task, task_id)
             activity = acp_activity.get(task_id)
             if activity is not None:
                 task = {**task, "activity": activity}
@@ -477,6 +492,8 @@ class JsonRpcRouterMixin:
                         correlation_id=effective_tc_id or effective_root_convo or None,
                         **before_kwargs,
                     )
+                    if dispatch_ctx is not None:
+                        gate_of(self).hold(task_id)
                 except Exception as exc:
                     rpc_err = _rpc_error_from_exception(req_id, exc, include_reason=modular_call)
                     if rpc_err is not None:
@@ -727,24 +744,28 @@ class JsonRpcRouterMixin:
                 run.finish(self.state_dir, task_id, payload, context_level, record, result_data, exec_error,
                            modular=modular_call)
             if self.contract_hook is not None and dispatch_ctx is not None:
-                post_res = self.contract_hook.after_dispatch(
-                    dispatch_ctx,
-                    gateway_record=record,
-                    result_data=result_data,
-                    error=exec_error,
-                )
-                if post_res is not None and isinstance(record, dict):
-                    wp1_dict = post_res.to_dict()
-                    updated = self.task_service.record_acceptance(
-                        task_id,
-                        post_res.acceptance_state,
-                        wp1_contract=wp1_dict,
-                        task_state=post_res.task_state,
+                try:
+                    post_res = self.contract_hook.after_dispatch(
+                        dispatch_ctx,
+                        gateway_record=record,
+                        result_data=result_data,
+                        error=exec_error,
                     )
-                    if isinstance(updated, dict):
-                        record = {**updated, "wp1_contract": wp1_dict}
-                    else:
-                        record = {**record, "acceptance": post_res.acceptance_state, "wp1_contract": wp1_dict}
+                    if post_res is not None and isinstance(record, dict):
+                        wp1_dict = post_res.to_dict()
+                        updated = self.task_service.record_acceptance(
+                            task_id,
+                            post_res.acceptance_state,
+                            wp1_contract=wp1_dict,
+                            task_state=post_res.task_state,
+                        )
+                        if isinstance(updated, dict):
+                            record = {**updated, "wp1_contract": wp1_dict}
+                        else:
+                            record = {**record, "acceptance": post_res.acceptance_state, "wp1_contract": wp1_dict}
+                except Exception:
+                    self._reject_unverified(task_id)
+                    raise
             if modular_call and exec_error is not None:
                 rpc_err = _rpc_error_from_exception(req_id, exec_error)
                 if rpc_err is not None:

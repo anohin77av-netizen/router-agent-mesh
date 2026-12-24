@@ -27,6 +27,7 @@ from scripts.build_mesh_release import (  # noqa: E402
     is_path_allowlisted,
     verify_wheel_contents,
 )
+import agent_mesh  # noqa: E402
 import agent_mesh.cli as cli  # noqa: E402
 
 
@@ -35,11 +36,11 @@ def test_pkg01_wheel_build(tmp_path: Path):
     wheel_path, sdist_path = build_wheel_and_sdist(PROJECT_ROOT, tmp_path, no_isolation=True)
 
     assert wheel_path.exists(), f"Wheel file was not created: {wheel_path}"
-    assert wheel_path.name == "router_agent_mesh-0.4.2-py3-none-any.whl"
+    assert wheel_path.name == f"router_agent_mesh-{agent_mesh.__version__}-py3-none-any.whl"
     assert wheel_path.stat().st_size > 1024, "Wheel size is suspiciously small"
 
     assert sdist_path.exists(), f"Sdist was not created: {sdist_path}"
-    assert sdist_path.name.startswith("router_agent_mesh-0.4.2")
+    assert sdist_path.name.startswith(f"router_agent_mesh-{agent_mesh.__version__}")
 
 
 def test_pkg02_wheel_archive_inspection(tmp_path: Path):
@@ -54,7 +55,9 @@ def test_pkg02_wheel_archive_inspection(tmp_path: Path):
     # Asserts that all files are inside agent_mesh or dist-info
     for name in names:
         norm = name.replace("\\", "/")
-        assert norm.startswith("agent_mesh/") or norm.startswith("router_agent_mesh-0.4.2.dist-info/"), (
+        assert norm.startswith("agent_mesh/") or norm.startswith(
+            f"router_agent_mesh-{agent_mesh.__version__}.dist-info/"
+        ), (
             f"Disallowed entry in wheel: {name}"
         )
 
@@ -127,7 +130,7 @@ def test_pkg03_cli_help_and_entrypoints(tmp_path: Path, monkeypatch, capsys):
 
 def test_pkg05_source_archive_manifest_validation(tmp_path: Path):
     """PKG05: source archive manifest validation."""
-    archive_path = tmp_path / "router-agent-mesh-0.4.2-source.zip"
+    archive_path = tmp_path / f"router-agent-mesh-{agent_mesh.__version__}-source.zip"
     create_source_archive(PROJECT_ROOT, archive_path)
 
     assert archive_path.exists()

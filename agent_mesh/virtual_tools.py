@@ -49,7 +49,9 @@ def project(reply: dict[str, Any], pins: set[str]) -> dict[str, Any]:
                 kind["enum"].append("coordination")
             tool["description"] = (
                 "Discover by task_kind or query. Use coordination for native board/forum/task "
-                "reads. include_schemas=true for up to 3 matches. Omit filters for WP3."
+                "reads. When task_kind+query yields 0 matches, search widens across allowed "
+                "capabilities with widened_search=true. "
+                "include_schemas=true for up to 3 matches. Omit filters for WP3."
             )
         out.append(tool)
     return {**reply, "result": {**result, "tools": out, "count": len(out)}}

@@ -152,6 +152,8 @@ def _build_meta_tools(*, include_invoke: bool = False) -> list[dict[str, Any]]:
             "effect": EffectClass.READ_ONLY.value,
             "description": (
                 "Compact 1-line index of allowed capabilities (filter by module, query, effect). "
+                "When task_kind+query yields 0 matches, search widens across allowed capabilities "
+                "with widened_search=true. "
                 "Set include_schemas=true to inline input schemas when <= 3 items match."
             ),
             "inputSchema": {

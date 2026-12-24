@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 from .gui.git_trust import (
@@ -27,6 +29,47 @@ def git_binary() -> str:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
     raise FileNotFoundError("Git unavailable on trusted PATH")
+
+
+_USER_SETTINGS = (("core.excludesFile", "path"), ("core.autocrlf", None), ("core.eol", None))
+
+
+@lru_cache(maxsize=8)
+def _user_flags(home: str, profile: str, xdg: str) -> tuple[str, ...]:
+    """The few operator settings that only describe files. Reading them runs nothing.
+
+    Without them git ignores the operator's global ignore rules (which often cover secrets) and
+    rewrites line endings. Everything else in the global and system configuration stays unused."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    flags: list[str] = []
+    for key, kind in _USER_SETTINGS:
+        value = ""
+        for scope in ("--global", "--system"):
+            args = [git_binary(), "config", scope, "--includes"]
+            args += [f"--type={kind}"] if kind else []
+            try:
+                proc = subprocess.run(
+                    [*args, "--get", key], capture_output=True, text=True, timeout=5, check=False,
+                    env=env, cwd=os.path.abspath(os.sep), stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            value = proc.stdout.strip() if proc.returncode == 0 else ""
+            if value:
+                break
+        if not value and key == "core.excludesFile":
+            base = xdg or (os.path.join(home, ".config") if home else "")
+            default = os.path.join(base, "git", "ignore") if base else ""
+            value = default if default and os.path.isfile(default) else ""
+        if value:
+            flags += ["-c", f"{key}={value}"]
+    return tuple(flags)
+
+
+def user_flags() -> tuple[str, ...]:
+    home = os.environ.get("HOME", "")
+    profile = os.environ.get("USERPROFILE", "")
+    return _user_flags(home or profile, profile, os.environ.get("XDG_CONFIG_HOME", ""))
 
 
 def linked_gitdir(entry: Path, trusted: Path | None = None) -> Path:
@@ -71,5 +114,5 @@ def git_command(root: Path, command: str, *args: str, registry: Path | None = No
         flags.extend(["--no-ext-diff", "--no-textconv"])
     if command in {"diff", "status", "show"}:
         flags.append("--ignore-submodules=all")
-    return [git_binary(), *_GIT_FLAGS, "--literal-pathspecs", "-C", str(root),
+    return [git_binary(), *_GIT_FLAGS, *user_flags(), "--literal-pathspecs", "-C", str(root),
             f"--git-dir={gitdir}", f"--work-tree={root}", command, *flags, *args]

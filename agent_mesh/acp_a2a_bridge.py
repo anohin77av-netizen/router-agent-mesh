@@ -14,6 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 import urllib.request
 
+from .http_loopback import open_loopback_safe
 from .runtime_config import is_leaf_context
 
 
@@ -67,7 +68,7 @@ class AcpToA2ABridge:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=client_delivery_wait_s(budget)) as resp:
+        with open_loopback_safe(req, timeout=client_delivery_wait_s(budget)) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def handle_line(self, line: str) -> dict[str, Any] | None:
