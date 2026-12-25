@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 import difflib
 import json
+import re
 import threading
 from typing import Any
 
@@ -35,6 +36,18 @@ _VALIDATOR_CACHE_LOCK = threading.Lock()
 _VALIDATOR_CACHE: OrderedDict[tuple[str, str], Any] = OrderedDict()
 _EXAMPLE_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
 _MAX_EXAMPLE_CHARS: int = 180
+
+
+_MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _mcp_wire_name(rec: CapabilityRecord) -> str:
+    """Return a valid MCP tool wire name matching [A-Za-z0-9_-]+."""
+    nm = rec.name_mapping
+    for candidate in (nm.v6_mcp_name, nm.canonical_id, *nm.aliases):
+        if candidate and _MCP_TOOL_NAME_RE.fullmatch(candidate):
+            return candidate
+    return re.sub(r"[^A-Za-z0-9_-]", "_", nm.canonical_id)
 
 
 def _get_cached_validator(cap: CapabilityRecord) -> Any:
@@ -250,7 +263,7 @@ def get_exposed_tools_for_context(
                 continue
         tools.append(
             {
-                "name": rec.name_mapping.v6_mcp_name or rec.name_mapping.canonical_id,
+                "name": _mcp_wire_name(rec),
                 "canonical_id": rec.name_mapping.canonical_id,
                 "module": rec.module,
                 "exposure": rec.exposure,

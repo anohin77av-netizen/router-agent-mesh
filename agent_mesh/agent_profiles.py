@@ -209,6 +209,47 @@ def resolve_claude_acp_command(claude_bin: str | None = None) -> tuple[str, list
     )
 
 
+def resolve_qwen_cli_command(qwen_bin: str | None = None) -> tuple[str, list[str]]:
+    """Resolve Qwen headless CLI command bypassing Windows npm `.cmd` / `.ps1` shims."""
+    return resolve_npm_acp_command(
+        "qwen", "@qwen-code/qwen-code/cli-entry.js", explicit_bin=qwen_bin
+    )
+
+
+def resolve_cursor_cli_command(cursor_bin: str | None = None) -> tuple[str, list[str]]:
+    """Resolve `cursor-agent` avoiding Windows PowerShell ExecutionPolicy failures on `.ps1` shims."""
+    if cursor_bin:
+        raw = cursor_bin.strip()
+        p = Path(raw)
+        if p.is_file():
+            if p.suffix.lower() == ".ps1":
+                cmd_sib = p.with_suffix(".cmd")
+                if cmd_sib.is_file():
+                    return str(cmd_sib), [str(cmd_sib)]
+                ps = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+                return ps, [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(p)]
+            return str(p), [str(p)]
+    for name in ("cursor-agent.cmd", "cursor-agent.exe", "cursor-agent", "cursor.cmd", "cursor"):
+        found = shutil.which(name)
+        if not found:
+            continue
+        p = Path(found)
+        if p.suffix.lower() == ".ps1":
+            cmd_sib = p.with_suffix(".cmd")
+            if cmd_sib.is_file():
+                return str(cmd_sib), [str(cmd_sib)]
+            ps = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+            return ps, [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(p)]
+        return str(p), [str(p)]
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidate = Path(local_app) / "cursor-agent" / "cursor-agent.cmd"
+        if candidate.is_file():
+            return str(candidate), [str(candidate)]
+    fallback = cursor_bin or "cursor-agent"
+    return fallback, [fallback]
+
+
 def build_native_acp_profile(agent_id: str, *, process_per_session: bool = False) -> AgentProfile:
     """Build a read-only native ACP v1 profile."""
     from .session_modes import PROFILE_SESSION_CAPABILITIES
@@ -387,7 +428,7 @@ def get_default_profiles() -> dict[str, AgentProfile]:
     profiles: dict[str, AgentProfile] = {}
 
     # Cursor
-    cursor_bin = shutil.which("cursor-agent") or shutil.which("cursor") or "cursor-agent"
+    cursor_bin, _cursor_argv = resolve_cursor_cli_command()
     adapter_script = str((Path(__file__).resolve().parent / "acp_headless_adapter.py").resolve())
     profiles["cursor"] = AgentProfile(
         id="cursor",

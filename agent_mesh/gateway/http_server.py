@@ -86,8 +86,8 @@ def build_agent_card(host: str = "127.0.0.1", port: int = 4940) -> dict[str, Any
 class _SharedMcpHealthProbe:
     """Thread-safe, TTL-cached HTTP GET probe for Shared MCP /healthz."""
 
-    def __init__(self, *, timeout_s: float = 0.8, default_ttl_s: float = 1.5) -> None:
-        self._timeout_s = min(1.0, max(0.05, float(timeout_s)))
+    def __init__(self, *, timeout_s: float = 2.0, default_ttl_s: float = 1.5) -> None:
+        self._timeout_s = min(3.0, max(0.05, float(timeout_s)))
         self._default_ttl_s = max(0.0, float(default_ttl_s))
         self._lock = threading.Lock()
         self._generation = 0
@@ -1014,7 +1014,7 @@ def create_a2a_http_server(
 
     class RegistryHttpServer(ThreadingHTTPServer):
         def __init__(self, address, handler):
-            self._handler_slots = threading.BoundedSemaphore(32)
+            self._handler_slots = threading.BoundedSemaphore(128)
             super().__init__(address, handler)
 
         def process_request(self, request, client_address):

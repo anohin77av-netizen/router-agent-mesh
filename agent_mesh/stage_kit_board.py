@@ -398,8 +398,21 @@ class StageKitPolicy:
     ) -> bool:
         exempt = self.exempt_agents or ()
         aid = (agent_id or "").strip()
-        if aid and aid in exempt:
-            return True
+        if aid:
+            if aid in exempt:
+                return True
+            if aid.endswith("_acp") and aid[:-4] in exempt:
+                return True
+            if aid.startswith("acp-"):
+                rest = aid[4:]
+                for candidate in exempt:
+                    if candidate and (
+                        rest == candidate
+                        or rest.startswith(f"{candidate}-")
+                        or rest.startswith(f"{candidate}_acp-")
+                        or rest == f"{candidate}_acp"
+                    ):
+                        return True
         r = (role or "").strip()
         return r in {"operator", "orchestrator"} and int(hop_depth or 0) == 0 and r in exempt
 

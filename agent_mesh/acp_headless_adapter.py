@@ -306,11 +306,13 @@ def run_adapter(
                                 prompt_text,
                             ]
                 if cmd is None:
-                    bin_path = shutil.which("cursor-agent") or shutil.which("cursor") or "cursor-agent"
-                    cmd = [bin_path, "-p", "--mode", "plan", "--output-format", "json", prompt_text]
+                    from agent_mesh.agent_profiles import resolve_cursor_cli_command
+                    _, prefix = resolve_cursor_cli_command()
+                    cmd = [*prefix, "-p", "--mode", "plan", "--output-format", "json", prompt_text]
             elif agent_id == "codex":
-                bin_path = shutil.which("codex") or "codex"
-                cmd = [bin_path, "exec", "-s", "read-only", prompt_text]
+                from agent_mesh.agent_profiles import resolve_codex_cli_command
+                _, prefix = resolve_codex_cli_command()
+                cmd = [*prefix, "exec", "-s", "read-only", prompt_text]
             else:
                 bin_path = shutil.which(agent_id) or agent_id
                 cmd = [bin_path, prompt_text]

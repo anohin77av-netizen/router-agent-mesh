@@ -116,9 +116,41 @@ class SkillsExecutionMixin:
                     template += ["--input-format", "stream-json"]
                 stdin_bytes = _gateway_agy_stream_input(prompt)
 
-        resolved = shutil.which(template[0]) or shutil.which(f"{template[0]}.cmd")
-        if resolved:
-            template[0] = resolved
+        from agent_mesh.agent_profiles import (
+            resolve_agy_executable,
+            resolve_claude_cli_command,
+            resolve_codex_cli_command,
+            resolve_cursor_cli_command,
+            resolve_qwen_cli_command,
+        )
+        head = template[0]
+        if agent == "codex" or head == "codex":
+            _, prefix = resolve_codex_cli_command()
+            template = [*prefix, *template[1:]]
+        elif agent == "claude" or head == "claude":
+            _, prefix = resolve_claude_cli_command()
+            template = [*prefix, *template[1:]]
+        elif agent == "agy" or head == "agy":
+            template = [resolve_agy_executable(), *template[1:]]
+        elif agent == "cursor" or head == "cursor-agent":
+            _, prefix = resolve_cursor_cli_command()
+            template = [*prefix, *template[1:]]
+        elif agent == "qwen" or head == "qwen":
+            _, prefix = resolve_qwen_cli_command()
+            template = [*prefix, *template[1:]]
+        else:
+            resolved = shutil.which(f"{head}.cmd") or shutil.which(head)
+            if resolved:
+                rp = Path(resolved)
+                if rp.suffix.lower() == ".ps1":
+                    cmd_sib = rp.with_suffix(".cmd")
+                    if cmd_sib.is_file():
+                        template = [str(cmd_sib), *template[1:]]
+                    else:
+                        ps = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+                        template = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(rp), *template[1:]]
+                else:
+                    template[0] = resolved
 
         prompt_path: Path | None = None
         try:

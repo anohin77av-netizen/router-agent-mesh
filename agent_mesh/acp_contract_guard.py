@@ -255,7 +255,14 @@ _FALLBACK_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|AIza|sk-)[A-Za-z0-9_\-]{12,}"),
     re.compile(
-        r"(?i)\b(?:api[_-]?key|password|passwd|secret|private[_-]?key)\s*[:=]\s*['\"]?[^\s'\",;}{]{10,}"
+        r"(?i)\b(?:api[_-]?key|password|passwd|secret|private[_-]?key)\s*[:=]\s*"
+        r"(?:"
+        r"['\"][^\s'\",;}{]{10,}['\"]"
+        r"|(?!None\b|True\b|False\b|null\b|true\b|false\b"
+        r"|(?:Optional|Union|Literal|Callable|Sequence|Mapping|Iterable|list|dict|tuple|set|frozenset)\["
+        r"|[A-Za-z_][A-Za-z0-9_.]*\([A-Za-z0-9_., ]*\))"
+        r"[^\s'\",;}{]{10,}"
+        r")"
     ),
     re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----"),
 )
@@ -479,6 +486,304 @@ class PermissionDecision:
     requires_mk3_slot: bool = False
 
 
+_SAFE_TEMP_DIR_RE = re.compile(
+    r"^(?:\.pytest[\w.-]*|out/scratch/[\w./-]+|scratch/[\w./-]+)$",
+    re.IGNORECASE,
+)
+_SHELL_WRAPPER_RE = re.compile(
+    r"""^\s*(?:"[^"]*(?:pwsh|powershell|cmd)(?:\.exe)?"|'[^']*(?:pwsh|powershell|cmd)(?:\.exe)?'|(?:pwsh|powershell|cmd)(?:\.exe)?)\s+(?:(?:-NoProfile|-NonInteractive|-NoLogo|-ExecutionPolicy\s+\S+)\s+)*(?:-Command|-c|/c)\s+(?P<body>.+)\s*$""",
+    re.IGNORECASE | re.DOTALL,
+)
+_SAFE_ENV_PREFIX_RE = re.compile(
+    r"""^\$env:(?:TMP|TEMP|PYTHONPATH|PYTHONUTF8|PYTHONDONTWRITEBYTECODE|PYTHONIOENCODING)(?:\s*=\s*\$env:(?:TMP|TEMP|PYTHONPATH|PYTHONUTF8|PYTHONDONTWRITEBYTECODE|PYTHONIOENCODING))*\s*=\s*.+$""",
+    re.IGNORECASE,
+)
+_SAFE_VAR_ASSIGN_RE = re.compile(
+    r"""^\$[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:@\([^;]*\)|\(Get-Location\)\.Path|'[^']*'|\"[^\"]*\")$""",
+    re.IGNORECASE,
+)
+_SAFE_FOREACH_CLEANUP_RE = re.compile(
+    r"""^foreach\s*\(\s*\$[A-Za-z_]\w*\s+in\s+@\(\s*(?P<items>[^)]+)\s*\)\s*\)\s*\{(?P<body>(?:[^{}]|\{[^{}]*\})+)\}$""",
+    re.IGNORECASE | re.DOTALL,
+)
+_SAFE_GIT_SUBCOMMANDS = frozenset({"status", "diff", "log", "show", "rev-parse", "branch"})
+_SAFE_PS_READ_CMDS = frozenset({
+    "rg", "select-string", "select-object", "get-childitem", "get-content",
+    "test-path", "write-output", "new-item", "measure-object",
+})
+_PYTEST_VALUE_FLAGS = frozenset({"-k", "-m", "-o", "--basetemp", "--maxfail", "--tb"})
+_PYTEST_SIMPLE_FLAGS = frozenset({"-q", "-v", "-vv", "-x", "-s", "-rs", "--co", "--collect-only"})
+
+
+def _unwrap_shell_command(command: str) -> tuple[str, bool]:
+    """Unwrap pwsh/powershell/cmd -Command '...' wrappers, returning (inner, was_wrapped)."""
+    m = _SHELL_WRAPPER_RE.match(command)
+    if not m:
+        return command, False
+    body = m.group("body").strip()
+    if len(body) >= 2 and body[0] == body[-1] == "'":
+        inner = body[1:-1]
+        # Handle both PowerShell '' escaping and POSIX-style '\'' escaping used by codex-acp.
+        inner = inner.replace("'\\''", "'").replace("''", "'")
+        return inner, True
+    if len(body) >= 2 and body[0] == body[-1] == '"':
+        return body[1:-1], True
+    return body, True
+
+
+def _split_ps_statements(script: str) -> list[str]:
+    """Split a PowerShell script on top-level ';' and newlines outside quotes, parens, and braces."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    brace_depth = 0
+    paren_depth = 0
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == in_quote:
+                if in_quote == "'" and i + 1 < n and script[i + 1] == "'":
+                    buf.append(script[i + 1])
+                    i += 1
+                else:
+                    in_quote = None
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == "{":
+                brace_depth += 1
+                buf.append(ch)
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                buf.append(ch)
+            elif ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                buf.append(ch)
+            elif ch in (";", "\n", "\r") and brace_depth == 0 and paren_depth == 0:
+                stmt = "".join(buf).strip()
+                if stmt:
+                    parts.append(stmt)
+                buf.clear()
+            else:
+                buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_ps_pipeline(stmt: str) -> list[str]:
+    """Split a single statement on top-level '|' outside quotes."""
+    stages: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    for ch in stmt:
+        if in_quote:
+            buf.append(ch)
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == "|":
+                seg = "".join(buf).strip()
+                if seg:
+                    stages.append(seg)
+                buf.clear()
+            else:
+                buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        stages.append(tail)
+    return stages
+
+
+def _is_safe_temp_target(raw: str) -> bool:
+    cleaned = raw.strip().strip("'\"").replace("\\", "/")
+    if not cleaned or ".." in cleaned.split("/"):
+        return False
+    return _SAFE_TEMP_DIR_RE.fullmatch(cleaned) is not None
+
+
+def _has_safe_recursive_remove_only(command: str) -> bool:
+    """Return True if every Remove-Item -Recurse in command targets only .pytest* / scratch/*."""
+    inner, wrapped = _unwrap_shell_command(command)
+    if not wrapped and "\n" not in inner and ";" not in inner:
+        # Direct simple `Remove-Item [-LiteralPath|-Path] <target> -Recurse [-Force]`
+        if re.fullmatch(
+            r"""\s*remove-item\s+(?:-(?:literalpath|path)\s+)?(?P<target>'[^']+'|"[^"]+"|\S+)\s+(?:-(?:recurse|force)\s*)+""",
+            inner.strip(),
+            re.IGNORECASE,
+        ):
+            m = re.search(r"""remove-item\s+(?:-(?:literalpath|path)\s+)?(?P<target>'[^']+'|"[^"]+"|\S+)""", inner, re.IGNORECASE)
+            return bool(m and _is_safe_temp_target(m.group("target")))
+        return False
+    stmts = _split_ps_statements(inner)
+    if not stmts:
+        return False
+    saw_remove = False
+    for stmt in stmts:
+        if not re.search(r"(?i)\bremove-item\b", stmt):
+            continue
+        saw_remove = True
+        fc = _SAFE_FOREACH_CLEANUP_RE.fullmatch(stmt.strip())
+        if fc:
+            raw_items = [x.strip() for x in fc.group("items").split(",") if x.strip()]
+            if not raw_items or not all(_is_safe_temp_target(it) for it in raw_items):
+                return False
+            # Ensure the body guards against leaving root / symlinks and contains no other destructive verbs.
+            body = fc.group("body")
+            if re.search(r"(?i)\b(?:invoke-expression|iex|set-content|out-file|clear-content|format-volume)\b", body):
+                return False
+            continue
+        m = re.fullmatch(
+            r"""\s*remove-item\s+(?:-(?:literalpath|path)\s+)?(?P<target>'[^']+'|"[^"]+"|\S+)\s+(?:-(?:recurse|force)\s*)+""",
+            stmt.strip(),
+            re.IGNORECASE,
+        )
+        if not m or not _is_safe_temp_target(m.group("target")):
+            return False
+    return saw_remove
+
+
+def _is_safe_worktree_script(
+    inner: str,
+    effective_base: Path,
+    validate_path_fn: Callable[..., tuple[str, PermissionDecision | None]],
+) -> tuple[bool, bool]:
+    """Check if every statement in a wrapped/multi-line PowerShell script is safe for worktree verification.
+
+    Returns (all_safe, uses_pytest).
+    """
+    stmts = _split_ps_statements(inner)
+    if not stmts:
+        return False, False
+    uses_pytest = False
+    for stmt in stmts:
+        s = stmt.strip()
+        if not s:
+            continue
+        if _SAFE_ENV_PREFIX_RE.fullmatch(s):
+            continue
+        if _SAFE_VAR_ASSIGN_RE.fullmatch(s):
+            continue
+        fc = _SAFE_FOREACH_CLEANUP_RE.fullmatch(s)
+        if fc:
+            raw_items = [x.strip() for x in fc.group("items").split(",") if x.strip()]
+            if raw_items and all(_is_safe_temp_target(it) for it in raw_items):
+                continue
+            return False, False
+        if re.fullmatch(
+            r"""remove-item\s+(?:-(?:literalpath|path)\s+)?(?P<target>'[^']+'|"[^"]+"|\S+)\s+(?:-(?:recurse|force)\s*)+""",
+            s,
+            re.IGNORECASE,
+        ):
+            m = re.search(r"""remove-item\s+(?:-(?:literalpath|path)\s+)?(?P<target>'[^']+'|"[^"]+"|\S+)""", s, re.IGNORECASE)
+            if m and _is_safe_temp_target(m.group("target")):
+                continue
+            return False, False
+        stages = _split_ps_pipeline(s)
+        if not stages:
+            return False, False
+        for stage in stages:
+            toks = re.findall(r"""(?<!\S)(?:"[^"]*"|'[^']*')|\S+""", stage)
+            if not toks:
+                return False, False
+            head = toks[0].strip("'\"").lower()
+            if head in {"python", "python.exe"} and len(toks) >= 3 and toks[1] == "-m":
+                mod = toks[2].lower()
+                if mod == "pytest":
+                    uses_pytest = True
+                    it = iter(toks[3:])
+                    for tok in it:
+                        clean = tok.strip("'\"")
+                        if clean in _PYTEST_SIMPLE_FLAGS or clean.startswith(("--tb=", "--basetemp=", "--maxfail=")):
+                            if clean.startswith("--basetemp="):
+                                _, denied = validate_path_fn(clean.split("=", 1)[1], effective_base)
+                                if denied:
+                                    return False, False
+                            continue
+                        if clean in _PYTEST_VALUE_FLAGS:
+                            val = next(it, "")
+                            if clean == "--basetemp":
+                                _, denied = validate_path_fn(val.strip("'\""), effective_base)
+                                if denied:
+                                    return False, False
+                            elif clean == "-k" and not re.fullmatch(r"""[A-Za-z0-9_ ()'"-]+""", val):
+                                return False, False
+                            continue
+                        if clean.startswith("-"):
+                            return False, False
+                        _, denied = validate_path_fn(clean.split("::")[0], effective_base)
+                        if denied:
+                            return False, False
+                    continue
+                if mod == "ruff" and len(toks) >= 4 and toks[3].lower() in {"check", "format"}:
+                    for tok in toks[4:]:
+                        clean = tok.strip("'\"")
+                        if clean.startswith("-"):
+                            continue
+                        _, denied = validate_path_fn(clean, effective_base)
+                        if denied:
+                            return False, False
+                    continue
+                if mod in {"py_compile", "compileall"}:
+                    for tok in toks[3:]:
+                        clean = tok.strip("'\"")
+                        if clean.startswith("-"):
+                            continue
+                        _, denied = validate_path_fn(clean, effective_base)
+                        if denied:
+                            return False, False
+                    continue
+                return False, False
+            if head == "pytest":
+                uses_pytest = True
+                it = iter(toks[1:])
+                for tok in it:
+                    clean = tok.strip("'\"")
+                    if clean in _PYTEST_SIMPLE_FLAGS or clean.startswith(("--tb=", "--basetemp=", "--maxfail=")):
+                        continue
+                    if clean in _PYTEST_VALUE_FLAGS:
+                        next(it, "")
+                        continue
+                    if clean.startswith("-"):
+                        return False, False
+                    _, denied = validate_path_fn(clean.split("::")[0], effective_base)
+                    if denied:
+                        return False, False
+                continue
+            if head == "ruff" and len(toks) >= 2 and toks[1].lower() in {"check", "format"}:
+                for tok in toks[2:]:
+                    clean = tok.strip("'\"")
+                    if clean.startswith("-"):
+                        continue
+                    _, denied = validate_path_fn(clean, effective_base)
+                    if denied:
+                        return False, False
+                continue
+            if head == "git" and len(toks) >= 2 and toks[1].lower() in _SAFE_GIT_SUBCOMMANDS:
+                if toks[1].lower() == "branch" and any(t in {"-D", "-d", "-f", "--delete", "-m", "-M"} for t in toks[2:]):
+                    return False, False
+                continue
+            if head in _SAFE_PS_READ_CMDS:
+                if head == "new-item":
+                    if not re.search(r"(?i)-itemtype\s+directory\b", stage):
+                        return False, False
+                continue
+            return False, False
+    return True, uses_pytest
+
+
 def evaluate_acp_permission(
     request: dict[str, Any], *, workspace: Path, allowed_change_scope: Sequence[str] = (),
     forbidden_change_scope: Sequence[str] = (".agents/CORE.md",),
@@ -551,9 +856,17 @@ def evaluate_acp_permission(
         if args:
             tokens = [*tokens, *args]
             command = " ".join(tokens)
-        words = re.findall(r"[\w-]+", command.casefold())
-        if BLOCKED_NESTED_CLIS.intersection(words) or re.search(
-            r"(?i)\bgit\s+(?:push\b|reset\s+--hard\b)|\bremove-item\b.*-rec(?:urse)?\b", command
+        inner_cmd, was_wrapped = _unwrap_shell_command(command)
+        words = set(re.findall(r"[\w-]+", command.casefold())) | set(re.findall(r"[\w-]+", inner_cmd.casefold()))
+        if BLOCKED_NESTED_CLIS.intersection(words):
+            return PermissionDecision("reject_once", "Forbidden command")
+        for check_str in (command, inner_cmd):
+            if re.search(r"(?i)\bgit\s+(?:push\b|reset\s+--hard\b)", check_str):
+                return PermissionDecision("reject_once", "Forbidden command")
+            if re.search(r"(?i)(?:^|[\s/'\"])(?:\.env(?:\.[^/\s'\"]*)?|(?:gateway_)?tokens\.json)(?:[:/\s'\"]|$)|(?:%localappdata%|appdata[\\/]+local)[\\/]+router_", check_str):
+                return PermissionDecision("reject_once", "Protected credential path")
+        if re.search(r"(?i)\bremove-item\b.*-rec(?:urse)?\b", inner_cmd) and not (
+            allowed_change_scope and _has_safe_recursive_remove_only(command)
         ):
             return PermissionDecision("reject_once", "Forbidden command")
         resolved_dirs: dict[str, Path] = {}
@@ -573,6 +886,18 @@ def evaluate_acp_permission(
             return PermissionDecision("reject_once", "Invalid is_background flag")
         if "description" in inputs and not isinstance(inputs["description"], str):
             return PermissionDecision("reject_once", "Invalid description metadata")
+
+        if (
+            allowed_change_scope
+            and (was_wrapped or "\n" in command or ";" in command)
+            and kind in (None, "execute", "command", "shell", "terminal/create")
+            and not location_paths
+            and set(inputs) <= {"command", "args", "kind", "method", "operation",
+                                "description", "directory", "cwd", "is_background"}
+        ):
+            safe_script, uses_pytest = _is_safe_worktree_script(inner_cmd, effective_base, validate_path)
+            if safe_script:
+                return PermissionDecision("allow_once", "Safe worktree verification script", uses_pytest)
 
         if tokens[:2] == ["python", "-m"]:
             tokens = tokens[2:]
