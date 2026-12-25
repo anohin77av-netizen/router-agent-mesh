@@ -20,6 +20,15 @@
 - Report POSIX close failures in `close_errors`. A closed handle alone does not confirm an empty process group.
 - Keep managed Qwen bootstrap records separate from Guardian metadata. Reject a missing configured Guardian.
 
+## 0.4.5
+
+- Ignore generated oversized-answer files in `scratch/artifacts` when verifying read-only calls. Every other path stays guarded.
+
+## 0.4.4
+
+- Accept DirectML execution proofs alongside CUDA in the GPU profile contract.
+- Drain a bounded part of the unread request body after early HTTP rejections. Clients on Windows now receive the status instead of a connection reset.
+
 ## 0.4.2
 
 - Require explicit additional write roots, handle BOM-prefixed configuration and reject malformed JSON.

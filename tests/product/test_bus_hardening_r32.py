@@ -441,11 +441,11 @@ def test_catalog_index_tool_descriptions_document_widened_search():
 
 
 # ---------------------------------------------------------------------------
-# R3.2-M4: Version bump parity (0.4.3)
+# R3.2-M4: Version bump parity (0.4.5)
 # ---------------------------------------------------------------------------
 
 
-def test_version_bump_0_4_3():
-    assert agent_mesh.__version__ == "0.4.3"
+def test_version_bump_0_4_5():
+    assert agent_mesh.__version__ == "0.4.5"
     pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == agent_mesh.__version__

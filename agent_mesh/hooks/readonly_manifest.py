@@ -28,6 +28,20 @@ _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 _DEPENDENCY_DIRS = frozenset({"node_modules", ".venv", "venv", "__pypackages__"})
 MAX_DEPENDENCY_HASH_BYTES = 64 * 1024 * 1024
+# The router spills oversized tool answers here itself (TTL 30 min), also during read-only calls.
+_ANSWER_SPILL_RE = re.compile(r"scratch/artifacts/[0-9a-f]{32}(?:\.meta)?\.json")
+
+
+def _is_answer_spill(entry: os.DirEntry[str], rel: str) -> bool:
+    """Match only regular files with a generated name; links and anything else stay guarded."""
+    if _ANSWER_SPILL_RE.fullmatch(rel) is None:
+        return False
+    try:
+        info = Path(entry.path).lstat()
+    except FileNotFoundError:
+        return True  # Expired answer removed by the router between listing and lstat.
+    return stat.S_ISREG(info.st_mode) and not _is_link_or_reparse_stat(info)
+
 
 def _read_checked(path: Path, info: os.stat_result) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
@@ -139,6 +153,8 @@ def snapshot(worktree_path: str) -> Snapshot | None:
                                 and not stat.S_ISLNK(entry_info.st_mode)
                             ):
                                 continue
+                        if _is_answer_spill(entry, child_rel):
+                            continue
                         if len(stack) + len(rows) >= MAX_ENTRIES or time.monotonic() >= end:
                             return None
                         stack.append((Path(entry.path), child_rel))

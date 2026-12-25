@@ -160,6 +160,7 @@ class GpuProfileProof(BaseModel):
     execution_provider_actual: Literal[
         "TensorrtExecutionProvider",
         "CUDAExecutionProvider",
+        "DmlExecutionProvider",
         "CPUExecutionProvider",
     ]
     cuda_kernel_ms: float = Field(..., ge=0.0)
@@ -168,6 +169,7 @@ class GpuProfileProof(BaseModel):
     profiler_source: Literal[
         "nvml_and_ort_profile",
         "torch_profiler",
+        "onnxruntime_dml_profile",
         "nsys_export",
         "cpu_only_none",
     ]
@@ -177,10 +179,11 @@ class GpuProfileProof(BaseModel):
         if self.execution_provider_actual in {
             "TensorrtExecutionProvider",
             "CUDAExecutionProvider",
+            "DmlExecutionProvider",
         }:
             if self.cuda_kernel_ms <= 0.0 or self.profiler_source == "cpu_only_none":
                 raise ValueError(
-                    "EVIDENCE_INCOMPLETE: GPU provider claimed without positive CUDA kernel profile"
+                    "EVIDENCE_INCOMPLETE: GPU provider claimed without positive device kernel profile"
                 )
         return self
 

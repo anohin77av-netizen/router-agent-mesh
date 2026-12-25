@@ -843,12 +843,33 @@ def create_a2a_http_server(
             self.request.settimeout(self.request_timeout_s)
             super().setup()
 
-        def _send_empty_status(self, status: int) -> None:
+        def _send_empty_status(self, status: int, *, drain: bool = True) -> None:
             self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "close")
             self.end_headers()
+            if drain:
+                self._drain_unread_body()
+
+        def _drain_unread_body(self) -> None:
+            # Closing a socket with unread input makes Windows send RST, so the
+            # client loses the status. Discard a bounded part of the body first.
+            try:
+                remaining = min(int(self.headers.get("Content-Length") or 0), 65536)
+                deadline = time.monotonic() + 0.5
+                self.wfile.flush()
+                while remaining > 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    self.connection.settimeout(left)
+                    chunk = self.rfile.read1(remaining)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (OSError, ValueError):
+                pass
 
         def _valid_peer_headers(self) -> bool:
             def loopback(value: str, origin: bool = False) -> bool:
@@ -980,11 +1001,11 @@ def create_a2a_http_server(
                     raise TimeoutError
             except OSError:
                 self.connection.settimeout(self.request_timeout_s)
-                self._send_empty_status(408)
+                self._send_empty_status(408, drain=False)
                 return
             self.connection.settimeout(self.request_timeout_s)
             if len(raw) != length:
-                self._send_empty_status(400)
+                self._send_empty_status(400, drain=False)
                 return
             self._dispatch(bytes(raw))
 
