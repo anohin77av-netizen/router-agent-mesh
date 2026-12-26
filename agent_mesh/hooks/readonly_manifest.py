@@ -34,6 +34,7 @@ _ANSWER_SPILL_RE = re.compile(r"scratch/artifacts/[0-9a-f]{32}(?:\.meta)?\.json"
 
 
 _INDEX_EXTENSIONS = frozenset({b"TREE", b"REUC", b"link", b"UNTR", b"FSMN", b"EOIE", b"IEOT", b"sdir"})
+_SEMANTIC_INDEX_EXTENSIONS = frozenset({b"REUC", b"link", b"sdir"})
 
 
 def _read_varint_v4(data: bytes, pos: int, limit: int) -> tuple[int, int] | None:
@@ -53,8 +54,10 @@ def _read_varint_v4(data: bytes, pos: int, limit: int) -> tuple[int, int] | None
 
 
 def _semantic_git_index_digest(data: bytes) -> str | None:
-    """Hash semantic Git index v2/v3/v4 entries (stage, mode, oid, path), ignoring stat cache.
+    """Hash semantic Git index v2/v3/v4 entries (stage, flags, mode, oid, path), ignoring stat cache.
 
+    Includes assume-valid (0x8000), v3+ extended flags (skip-worktree / intent-to-add),
+    and non-cache semantic extensions (REUC/link/sdir).
     Returns None (fail-closed -> caller falls back to full raw bytes + metadata)
     for unsupported versions, invalid checksums, or malformed structures.
     """
@@ -75,7 +78,7 @@ def _semantic_git_index_digest(data: bytes) -> str | None:
 
     pos = 12
     prev_path = b""
-    entries: list[tuple[int, int, str, bytes]] = []
+    entries: list[tuple[int, int, int, int, str, bytes]] = []
     fixed_base = 40 + oid_len  # 10*4 stat/mode/uid/gid/size + oid
     for _ in range(count):
         entry_start = pos
@@ -85,12 +88,15 @@ def _semantic_git_index_digest(data: bytes) -> str | None:
         oid_pos = pos + 40
         oid_hex = data[oid_pos : oid_pos + oid_len].hex()
         flags = struct.unpack_from(">H", data, oid_pos + oid_len)[0]
+        assume_valid = (flags >> 15) & 0x1
         stage = (flags >> 12) & 0x3
         extended = bool(flags & 0x4000) and version >= 3
+        ext_flags = 0
         pos = oid_pos + oid_len + 2
         if extended:
             if pos + 2 > limit:
                 return None
+            ext_flags = struct.unpack_from(">H", data, pos)[0]
             pos += 2
         if version == 4:
             decoded = _read_varint_v4(data, pos, limit)
@@ -116,23 +122,34 @@ def _semantic_git_index_digest(data: bytes) -> str | None:
             pos = entry_start + padded_len
             if pos > limit:
                 return None
-        entries.append((stage, mode, oid_hex, path_bytes))
+        entries.append((stage, assume_valid, ext_flags, mode, oid_hex, path_bytes))
 
     # Validate any trailing index extension headers strictly (fail-closed on unknown corruption).
+    semantic_exts: list[tuple[bytes, bytes]] = []
     while pos < limit:
         if pos + 8 > limit:
             return None
         ext_sig = data[pos : pos + 4]
         ext_size = struct.unpack_from(">I", data, pos + 4)[0]
-        pos += 8 + ext_size
+        payload_start = pos + 8
+        pos = payload_start + ext_size
         if pos > limit or (ext_sig not in _INDEX_EXTENSIONS and not ext_sig.isupper()):
             return None
+        if ext_sig in _SEMANTIC_INDEX_EXTENSIONS:
+            semantic_exts.append((ext_sig, data[payload_start:pos]))
 
     h = hashlib.sha256()
-    for stage, mode, oid_hex, path_bytes in sorted(entries, key=lambda e: (e[3], e[0], e[1], e[2])):
-        h.update(f"{stage}:{mode}:{oid_hex}:".encode("ascii"))
+    for stage, assume_valid, ext_flags, mode, oid_hex, path_bytes in sorted(
+        entries, key=lambda e: (e[5], e[0], e[1], e[2], e[3], e[4])
+    ):
+        h.update(f"{stage}:{assume_valid}:{ext_flags}:{mode}:{oid_hex}:".encode("ascii"))
         h.update(path_bytes)
         h.update(b"\x00")
+    for ext_sig, ext_payload in sorted(semantic_exts, key=lambda item: item[0]):
+        h.update(b"\x01")
+        h.update(ext_sig)
+        h.update(struct.pack(">I", len(ext_payload)))
+        h.update(ext_payload)
     return h.hexdigest()
 
 

@@ -166,6 +166,17 @@ def test_semantic_git_index_digest_ignores_stat_cache_and_catches_staged_changes
     stat_full = bytes(stat_mod) + hashlib.sha1(stat_mod).digest()
     assert _semantic_git_index_digest(stat_full) == d0
 
+    # Index-only flag mutations (--assume-unchanged / --skip-worktree) -> MUST differ
+    _git(repo, "update-index", "--assume-unchanged", "mod.py")
+    assert _semantic_git_index_digest(idx.read_bytes()) != d0
+    _git(repo, "update-index", "--no-assume-unchanged", "mod.py")
+    assert _semantic_git_index_digest(idx.read_bytes()) == d0
+
+    _git(repo, "update-index", "--skip-worktree", "mod.py")
+    assert _semantic_git_index_digest(idx.read_bytes()) != d0
+    _git(repo, "update-index", "--no-skip-worktree", "mod.py")
+    assert _semantic_git_index_digest(idx.read_bytes()) == d0
+
     # Real staged file addition -> MUST differ and MUST be rejected by read-only guard
     hook, _ = _make_hook(tmp_path, repo)
 
