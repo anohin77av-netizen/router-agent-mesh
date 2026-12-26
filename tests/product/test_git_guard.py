@@ -240,3 +240,72 @@ def test_snapshot_deadline_is_exclusive(tmp_path, monkeypatch, ticks, expected):
     monkeypatch.setattr(manifest, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     monkeypatch.setattr(manifest, "MAX_SECONDS", 1.0)
     assert (manifest.snapshot(str(tmp_path)) is not None) is expected
+
+
+def test_readonly_subdir_inside_extra_allowed_root_accepted(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, dirty=False)
+    extra_root = tmp_path / "projects"
+    subdir = extra_root / "TZ_Doors_677"
+    subdir.mkdir(parents=True)
+    (subdir / "doc.txt").write_text("hello\n", encoding="utf-8")
+    monkeypatch.setenv("ADDITIONAL_PROJECT_ROOTS", str(extra_root))
+    hook, flt = _make_hook(tmp_path, repo)
+    payload = {"skill": "delegate_acp_session", "read_only": True, "worktree_path": str(subdir)}
+    with patch("subprocess.run") as spy, patch.object(flt, "evaluate", wraps=flt.evaluate) as ev:
+        ctx, res = _run(hook, subdir, payload=payload, modular=False)
+    spy.assert_not_called()
+    assert ev.call_count == 0
+    assert ctx.pre_worktree_snapshot is not None
+    assert ctx.pre_worktree_snapshot[1] == "manifest-v1"
+    assert res.task_state == "ACCEPTED"
+    assert res.acceptance_state == "ACCEPTED"
+
+
+def test_readonly_subdir_rejects_write_dotgit_traversal_and_links(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, dirty=False)
+    extra_root = tmp_path / "projects"
+    subdir = extra_root / "TZ_Doors_677"
+    dotgit = subdir / ".git"
+    wt_fake = extra_root / ".worktrees" / "fake"
+    outside = tmp_path / "outside_target"
+    for p in (dotgit, wt_fake, outside):
+        p.mkdir(parents=True)
+    monkeypatch.setenv("ADDITIONAL_PROJECT_ROOTS", str(extra_root))
+    hook, _ = _make_hook(tmp_path, repo)
+
+    def _call(worktree: str, *, read_only: bool = True) -> None:
+        payload = {"skill": "delegate_acp_session", "read_only": read_only, "worktree_path": worktree}
+        with pytest.raises(ContractHookRejection) as exc:
+            hook.before_dispatch(
+                task_id=f"sub-deny-{abs(hash((worktree, read_only))) % 10**8}",
+                payload=payload,
+                metadata={"worktree_path": worktree},
+                request_sha256="e" * 64,
+                canonical_payload_bytes=64,
+                role="operator",
+                scopes=(),
+                caller="op-1",
+                hop_depth=0,
+                modular_call=False,
+            )
+        assert exc.value.code == "WORKTREE_SCOPE_FORBIDDEN"
+
+    _call(str(subdir), read_only=False)
+    _call(str(dotgit), read_only=True)
+    _call(str(wt_fake), read_only=True)
+    _call(str(extra_root / "x" / ".." / "TZ_Doors_677"), read_only=True)
+
+    link_path = extra_root / "junction_to_outside"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(link_path), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+        try:
+            _call(str(link_path), read_only=True)
+        finally:
+            link_path.rmdir()
+    else:
+        link_path.symlink_to(outside, target_is_directory=True)
+        _call(str(link_path), read_only=True)

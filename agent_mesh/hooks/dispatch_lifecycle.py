@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from pydantic import ValidationError
@@ -66,6 +66,24 @@ logger = logging.getLogger("agent_mesh.gateway_contract_hook")
 
 _HEAD_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _BASE_GIT_HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _is_safe_readonly_subdir(target: Path, root: Path, raw_paths: Sequence[str]) -> bool:
+    """Allow a direct, non-link subdirectory of an allowed extra root for READ_ONLY checks."""
+    if target == root or not target.is_relative_to(root):
+        return False
+    rel = target.relative_to(root)
+    if not rel.parts or any(part.lower() in {".git", ".worktrees"} for part in rel.parts):
+        return False
+    if not all(Path(value).absolute() == target for value in raw_paths):
+        return False
+    cur = target
+    while True:
+        if _is_link_or_reparse(cur) or not cur.is_dir():
+            return False
+        if cur == root:
+            return True
+        cur = cur.parent
 
 
 def _resolve_base_git_head(worktree_path: str | None) -> str | None:
@@ -502,6 +520,14 @@ class DispatchLifecycleMixin:
                             break
                         if requested_worktree.parent == root / ".worktrees":
                             linked_gitdir(requested_worktree, root / ".git" / "worktrees")
+                            inside = True
+                            break
+                        if (
+                            root != primary_root
+                            and effect == EffectClass.READ_ONLY
+                            and not is_write_two_step
+                            and _is_safe_readonly_subdir(requested_worktree, root, paths)
+                        ):
                             inside = True
                             break
             except (OSError, RuntimeError, ValueError):
