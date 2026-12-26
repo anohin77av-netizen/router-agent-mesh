@@ -42,7 +42,10 @@ from .acp_client import (
     _extract_update_texts,
     validate_auto_compact_override,
 )
-from .ps_containment import _foreach_body_contained, _ruff_args_readonly, script_stays_contained
+from .ps_containment import (
+    _foreach_body_contained, _ruff_args_readonly, pytest_override_ok, script_stays_contained, script_view,
+)
+from .permission_buffer import scratch_pipeline_stage_ok, smart_script_view
 from .governance_constants import BLOCKED_NESTED_CLIS
 from .session_modes import (
     PROFILE_SESSION_CAPABILITIES,
@@ -667,10 +670,49 @@ def _has_safe_recursive_remove_only(command: str) -> bool:
     return saw_remove
 
 
+def _pytest_args_ok(
+    args: list[str], base: Path, validate: Callable[..., tuple[str, PermissionDecision | None]],
+    *, allow_empty_addopts: bool,
+) -> bool:
+    """One grammar for pytest and python -m pytest. Consume each value exactly once."""
+    it = iter(args)
+    for token in it:
+        clean = token.strip("'\"")
+        if clean in _PYTEST_SIMPLE_FLAGS:
+            continue
+        key, sep, attached = clean.partition("=")
+        if key in _PYTEST_VALUE_FLAGS:
+            if sep and key not in {"--basetemp", "--maxfail", "--tb"}:
+                return False
+            raw = attached if sep else next(it, "")
+            val = raw.strip("'\"")
+            if not val or val.startswith("-"):
+                return False
+            if key == "-o":
+                if not pytest_override_ok(raw, allow_empty_addopts=allow_empty_addopts):
+                    return False
+            elif key == "--basetemp":
+                if not _is_safe_temp_target(val) or validate(val, base)[1]:
+                    return False
+            elif key == "--maxfail":
+                if not re.fullmatch(r"[0-9]{1,9}", val):
+                    return False
+            elif key == "--tb":
+                if val not in {"auto", "long", "short", "line", "native", "no"}:
+                    return False
+            elif not re.fullmatch(r"[A-Za-z0-9_ ()-]+", val):
+                return False
+            continue
+        if clean.startswith("-") or validate(clean.split("::")[0], base)[1]:
+            return False
+    return True
+
+
 def _is_safe_worktree_script(
     inner: str,
     effective_base: Path,
     validate_path_fn: Callable[..., tuple[str, PermissionDecision | None]],
+    *, allow_empty_addopts: bool = False, allow_scratch_write: bool = False,
 ) -> tuple[bool, bool]:
     """Check if every statement in a wrapped/multi-line PowerShell script is safe for worktree verification.
 
@@ -715,35 +757,9 @@ def _is_safe_worktree_script(
                 mod = toks[2].lower()
                 if mod == "pytest":
                     uses_pytest = True
-                    it = iter(toks[3:])
-                    for tok in it:
-                        clean = tok.strip("'\"")
-                        if clean in _PYTEST_SIMPLE_FLAGS or clean.startswith(("--tb=", "--basetemp=", "--maxfail=")):
-                            if clean.startswith("--basetemp="):
-                                bt_val = clean.split("=", 1)[1]
-                                if not _is_safe_temp_target(bt_val):
-                                    return False, False
-                                _, denied = validate_path_fn(bt_val, effective_base)
-                                if denied:
-                                    return False, False
-                            continue
-                        if clean in _PYTEST_VALUE_FLAGS:
-                            val = next(it, "")
-                            if clean == "--basetemp":
-                                bt_val = val.strip("'\"")
-                                if not _is_safe_temp_target(bt_val):
-                                    return False, False
-                                _, denied = validate_path_fn(bt_val, effective_base)
-                                if denied:
-                                    return False, False
-                            elif clean == "-k" and not re.fullmatch(r"""[A-Za-z0-9_ ()'"-]+""", val):
-                                return False, False
-                            continue
-                        if clean.startswith("-"):
-                            return False, False
-                        _, denied = validate_path_fn(clean.split("::")[0], effective_base)
-                        if denied:
-                            return False, False
+                    if not _pytest_args_ok(toks[3:], effective_base, validate_path_fn,
+                                           allow_empty_addopts=allow_empty_addopts):
+                        return False, False
                     continue
                 if mod == "ruff" and len(toks) >= 4 and toks[3].lower() in {"check", "format"}:
                     if not _ruff_args_readonly(toks[3].lower(), toks[4:]):
@@ -768,33 +784,9 @@ def _is_safe_worktree_script(
                 return False, False
             if head == "pytest":
                 uses_pytest = True
-                it = iter(toks[1:])
-                for tok in it:
-                    clean = tok.strip("'\"")
-                    if clean in _PYTEST_SIMPLE_FLAGS or clean.startswith(("--tb=", "--basetemp=", "--maxfail=")):
-                        if clean.startswith("--basetemp="):
-                            bt_val = clean.split("=", 1)[1]
-                            if not _is_safe_temp_target(bt_val):
-                                return False, False
-                            _, denied = validate_path_fn(bt_val, effective_base)
-                            if denied:
-                                return False, False
-                        continue
-                    if clean in _PYTEST_VALUE_FLAGS:
-                        val = next(it, "")
-                        if clean == "--basetemp":
-                            bt_val = val.strip("'\"")
-                            if not _is_safe_temp_target(bt_val):
-                                return False, False
-                            _, denied = validate_path_fn(bt_val, effective_base)
-                            if denied:
-                                return False, False
-                        continue
-                    if clean.startswith("-"):
-                        return False, False
-                    _, denied = validate_path_fn(clean.split("::")[0], effective_base)
-                    if denied:
-                        return False, False
+                if not _pytest_args_ok(toks[1:], effective_base, validate_path_fn,
+                                       allow_empty_addopts=allow_empty_addopts):
+                    return False, False
                 continue
             if head == "ruff" and len(toks) >= 2 and toks[1].lower() in {"check", "format"}:
                 if not _ruff_args_readonly(toks[1].lower(), toks[2:]):
@@ -816,6 +808,17 @@ def _is_safe_worktree_script(
                     if not re.search(r"(?i)-itemtype\s+directory\b", stage):
                         return False, False
                 continue
+            scratch_ok = scratch_pipeline_stage_ok(
+                toks,
+                base=effective_base,
+                validate=validate_path_fn,
+                is_safe_temp_target=_is_safe_temp_target,
+                allow_scratch_write=allow_scratch_write,
+            )
+            if scratch_ok is True:
+                continue
+            if scratch_ok is False:
+                return False, False
             return False, False
     return True, uses_pytest
 
@@ -823,6 +826,7 @@ def _is_safe_worktree_script(
 def evaluate_acp_permission(
     request: dict[str, Any], *, workspace: Path, allowed_change_scope: Sequence[str] = (),
     forbidden_change_scope: Sequence[str] = (".agents/CORE.md",),
+    script_policy: str = "balanced", allow_empty_addopts: bool = False,
 ) -> PermissionDecision:
     """Classify structured tool effects. Only simple, explicit targets can receive a grant."""
     unknown = PermissionDecision("escalate", "Effect requires review")
@@ -931,11 +935,52 @@ def evaluate_acp_permission(
             and set(inputs) <= {"command", "args", "kind", "method", "operation",
                                 "description", "directory", "cwd", "is_background"}
         ):
-            safe_script, uses_pytest = _is_safe_worktree_script(inner_cmd, effective_base, validate_path)
+            # A comment can only be recognized in an explicit PowerShell script,
+            # never in cmd.exe or a command assembled from separate argv fields.
+            _ps_prefix_re = (
+                r"(?is)\s*(?:\"[^\"]*(?:pwsh|powershell)(?:\.exe)?\"|'[^']*(?:pwsh|powershell)(?:\.exe)?'"
+                r"|(?:pwsh|powershell)(?:\.exe)?)\s+"
+                r"(?:(?:-NoProfile|-NoLogo|-NonInteractive|-ExecutionPolicy\s+\S+)\s+)*"
+                r"(?:-Command|-c)\s+"
+            )
+            is_ps_single = (
+                was_wrapped and not args and isinstance(inputs["command"], str)
+                and re.fullmatch(_ps_prefix_re + r"'(?:[^']|'')*'\s*", command) is not None
+            )
+            is_ps_double = (
+                was_wrapped and not args and isinstance(inputs["command"], str)
+                and re.fullmatch(_ps_prefix_re + r"\"[^\"$`]*\"\s*", command) is not None
+            )
+            if script_policy not in ("balanced", "strict", "smart"):
+                return PermissionDecision("escalate", "Unknown script policy")
+            if script_policy == "smart":
+                view, ast_verified = smart_script_view(inner_cmd, powershell=(is_ps_single or is_ps_double))
+            else:
+                view = script_view(
+                    inner_cmd,
+                    balanced=(script_policy == "balanced"),
+                    powershell=("#" in inner_cmd and is_ps_single),
+                )
+                ast_verified = False
+            if view is None:
+                return PermissionDecision("escalate", "Ambiguous shell syntax")
+            if ast_verified:
+                from .acp_client_tools import _permission_metrics
+
+                _metrics = _permission_metrics.get()
+                if _metrics is not None:
+                    _metrics["ast_verified"] = True
+            allow_scratch = script_policy == "smart"
+            safe_script, uses_pytest = _is_safe_worktree_script(
+                view, effective_base, validate_path,
+                allow_empty_addopts=(script_policy in ("balanced", "smart") and allow_empty_addopts is True),
+                allow_scratch_write=allow_scratch,
+            )
             # The allowlist names the commands; the second gate checks they cannot do more than that.
             # cmd.exe expands %VAR% before the command runs, so its scripts with % go to review.
             if safe_script and script_stays_contained(
-                inner_cmd, effective_base, validate_path, _split_ps_statements, _split_ps_pipeline,
+                view, effective_base, validate_path, _split_ps_statements, _split_ps_pipeline,
+                allow_scratch_write=allow_scratch,
             ) and not ("%" in inner_cmd and re.match(r"(?i)^\W*(?:\S*[\\/])?cmd(?:\.exe)?\b", command)):
                 return PermissionDecision("allow_once", "Safe worktree verification script", uses_pytest)
 
@@ -1803,12 +1848,23 @@ class AcpContractGuard:
                     if has_perm_policy_dict
                     else False
                 )
+                prev_script_policy = (
+                    client_tools.permission_policy.get("script_policy")
+                    if has_perm_policy_dict
+                    else None
+                )
+                has_prev_script_policy = (
+                    "script_policy" in client_tools.permission_policy
+                    if has_perm_policy_dict
+                    else False
+                )
                 if has_fs_read_setter:
                     client_tools.set_allow_fs_read(req.allow_fs_read)
                 if has_write_scope_attr and not prev_change_scope:
                     client_tools.allowed_change_scope = ("*",)
                 if has_perm_policy_dict:
                     client_tools.permission_policy["use_structured_evaluator"] = True
+                    client_tools.permission_policy.setdefault("script_policy", "smart")
                 if self.state_dir is not None:
                     audit_path = self.state_dir / "acp_child_tool_audit.jsonl"
                     audit_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2035,6 +2091,10 @@ class AcpContractGuard:
                             client_tools.permission_policy["use_structured_evaluator"] = prev_use_eval
                         else:
                             client_tools.permission_policy.pop("use_structured_evaluator", None)
+                        if has_prev_script_policy:
+                            client_tools.permission_policy["script_policy"] = prev_script_policy
+                        else:
+                            client_tools.permission_policy.pop("script_policy", None)
                 raw_res = turn_receipt.get("result")
                 prompt_res = raw_res if isinstance(raw_res, dict) else {}
                 if pre_cancelled:

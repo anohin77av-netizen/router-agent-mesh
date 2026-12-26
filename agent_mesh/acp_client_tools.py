@@ -14,6 +14,7 @@ Implements client-side callbacks invoked by external ACP agents:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -26,6 +27,15 @@ from typing import Any
 
 
 from agent_mesh.governance_constants import BLOCKED_NESTED_CLIS
+from .permission_buffer import (
+    PermissionEscalationBuffer,
+    classify_reason_code,
+    compute_effect_digest,
+)
+
+
+# Scoped to one callback, never populated from agent-controlled request metadata.
+_permission_metrics: ContextVar[dict[str, Any] | None] = ContextVar("permission_metrics", default=None)
 
 
 def _extract_auto_review(params: dict[str, Any]) -> dict[str, Any] | None:
@@ -94,6 +104,8 @@ class AcpClientTools:
         self.allowed_mcp_tools: frozenset[str] = frozenset()
         self.allowed_mcp_servers: frozenset[str] = frozenset()
         self._tool_call_updates: dict[tuple[str, str | None, str | None, str], dict[str, Any]] = {}
+        self.permission_buffer = PermissionEscalationBuffer()
+        self._write_generation = 0
         self._lock = threading.RLock()
 
     def record_tool_call_update(self, params: dict[str, Any]) -> None:
@@ -493,6 +505,7 @@ class AcpClientTools:
 
             new_hash = hashlib.sha256(str(content).encode("utf-8")).hexdigest()
             self.read_snapshots[safe_path] = new_hash
+            self._write_generation += 1
 
         return {"success": True}
 
@@ -577,33 +590,136 @@ class AcpClientTools:
             auto_approved = set(self.permission_policy.get("auto_approve", []))
             if operation in auto_denied:
                 return finish("deny" if legacy else selected("reject_once"))
-            if operation in auto_approved:
+            structured = self.permission_policy.get("use_structured_evaluator") is True
+            effect = params.get("toolCall", params)
+            raw = effect.get("rawInput", effect)
+            shell = isinstance(raw, dict) and "command" in raw
+            if operation in auto_approved and not (structured and shell):
                 return finish("approve_once" if legacy else selected("allow_once"))
             if self._is_allowed_mcp_tool_call(params):
                 return finish("approve_once" if legacy else selected("allow_once"))
             evaluator = self.permission_evaluator
-            if evaluator is None and self.permission_policy.get("use_structured_evaluator") is True:
+            if evaluator is None and structured:
                 from .acp_contract_guard import evaluate_acp_permission
 
                 def _structured_eval(req: dict[str, Any]) -> Any:
                     return evaluate_acp_permission(
-                        req, workspace=self.workspace, allowed_change_scope=self.allowed_change_scope
+                        req, workspace=self.workspace, allowed_change_scope=self.allowed_change_scope,
+                        script_policy=self.permission_policy.get("script_policy", "balanced"),
+                        allow_empty_addopts=self.permission_policy.get("allow_empty_addopts") is True,
                     )
 
                 evaluator = _structured_eval
+            metrics = _permission_metrics.get()
+            session_key = context[1] or "session_default"
+            effect_digest = compute_effect_digest(params)
+            buffer_enabled = self.permission_policy.get("enable_escalation_buffer", True) is not False
+            policy_mode = str(self.permission_policy.get("script_policy", "balanced"))
+            eval_action: str | None = None
+            eval_reason_code: str | None = None
+            eval_ms: float | None = None
+            cache_hit = False
+            ast_verified = False
+
+            def _record_buf(review_state: str | None, *, review_ms: float | None = None) -> None:
+                self.permission_buffer.record_telemetry(
+                    session_id=context[1],
+                    turn_id=context[2],
+                    evaluation=eval_action,
+                    reason_code=eval_reason_code,
+                    policy_mode=policy_mode,
+                    cache_hit=cache_hit,
+                    ast_verified=ast_verified,
+                    review=review_state,
+                    evaluation_ms=eval_ms,
+                    review_ms=review_ms,
+                )
+
             if evaluator is not None:
-                decision = evaluator(params)
+                started = time.monotonic()
+                decision: Any = None
+                cache_key: tuple[Any, ...] | None = None
+                if self.permission_evaluator is None and structured and buffer_enabled:
+                    with self._lock:
+                        write_gen = self._write_generation
+                    cache_key = (
+                        str(self.workspace),
+                        tuple(self.allowed_change_scope),
+                        policy_mode,
+                        self.permission_policy.get("allow_empty_addopts") is True,
+                        bool(allow_read),
+                        int(write_gen),
+                        effect_digest,
+                    )
+                    cached_entry = self.permission_buffer.get_cached_decision(cache_key)
+                    if cached_entry is not None:
+                        decision, ast_verified = cached_entry
+                        cache_hit = True
+                if decision is None:
+                    prev_ast_flag = metrics.get("ast_verified") if metrics is not None else None
+                    if metrics is not None:
+                        metrics.pop("ast_verified", None)
+                    decision = evaluator(params)
+                    if metrics is not None:
+                        ast_verified = metrics.get("ast_verified") is True
+                        if prev_ast_flag and not ast_verified:
+                            metrics["ast_verified"] = prev_ast_flag
+                    if cache_key is not None and decision is not None:
+                        self.permission_buffer.put_cached_decision(cache_key, (decision, ast_verified))
+                elif metrics is not None and ast_verified:
+                    metrics["ast_verified"] = True
+                eval_ms = round((time.monotonic() - started) * 1000, 3)
                 action = getattr(decision, "action", None)
+                eval_action = action if action in ("allow_once", "reject_once", "escalate") else "unknown"
+                eval_reason_code = classify_reason_code(getattr(decision, "reason", None))
+                if metrics is not None:
+                    metrics["evaluation_ms"] = eval_ms
+                    metrics["evaluation"] = eval_action
+                    metrics["cache_hit"] = cache_hit
+                    metrics["policy_mode"] = policy_mode
+                    metrics["reason_code"] = eval_reason_code
+                    metrics["ast_verified"] = ast_verified
                 if action == "reject_once":
+                    _record_buf(None)
                     return finish("deny" if legacy else selected("reject_once"))
                 if action == "allow_once" and not _auto_review_requires_escalation(auto_review):
+                    _record_buf(None)
                     return finish("approve_once" if legacy else selected("allow_once"))
+
+            if buffer_enabled and self.task_service is not None and self.permission_buffer.check_cooldown(
+                context[0], session_key, effect_digest
+            ):
+                if metrics is not None:
+                    metrics["review"] = "buffered_cooldown"
+                _record_buf("buffered_cooldown")
+                return finish(dict(cancelled))
+
+            if metrics is not None:
+                metrics["review"] = "unavailable" if self.task_service is None else "requested"
             if self.task_service is None:
+                _record_buf("unavailable")
                 return finish("deny" if legacy else selected("reject_once"))
 
-            timeout_s = float(self.permission_policy.get("permission_timeout_s", 120.0))
+            base_timeout_s = float(self.permission_policy.get("permission_timeout_s", 120.0))
+            cooldown_s = float(self.permission_policy.get("escalation_cooldown_s", 300.0))
+            streak_threshold = int(self.permission_policy.get("unattended_streak_threshold", 2))
+            unattended_timeout_s = float(self.permission_policy.get("unattended_permission_timeout_s", 5.0))
+            timeout_s = (
+                self.permission_buffer.effective_timeout(
+                    context[0],
+                    session_key,
+                    base_timeout_s,
+                    streak_threshold=streak_threshold,
+                    unattended_timeout_s=unattended_timeout_s,
+                )
+                if buffer_enabled
+                else base_timeout_s
+            )
+            review_started = time.monotonic()
+            if metrics is not None:
+                metrics["_review_start"] = review_started
             perm = self.task_service.create_permission(
-                owner_key=context[0], session_id=context[1] or "session_default",
+                owner_key=context[0], session_id=session_key,
                 turn_id=context[2] or "turn_default", task_id=context[3], request_id=req_id,
                 operation=operation, options=options, timeout_s=timeout_s,
             )
@@ -611,21 +727,40 @@ class AcpClientTools:
             while time.monotonic() < deadline:
                 with self._lock:
                     if (self.owner_key, self.active_session_id, self.active_turn_id, self.active_task_id) != context:
+                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
                         return finish(dict(cancelled))
                 current_perm = self.task_service.get_permission(perm["permission_id"])
                 if current_perm:
                     status = current_perm.get("status")
                     if status == "resolved":
+                        if buffer_enabled:
+                            self.permission_buffer.record_operator_resolution(
+                                context[0], session_key, effect_digest
+                            )
+                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
                         selected_id = current_perm.get("selected_option_id")
                         if legacy:
                             return finish(selected_id if selected_id in {"approve_once", "deny"} else "deny")
                         if option_kinds.get(selected_id) not in {"allow_once", "reject_once"}:
                             return finish(dict(cancelled))
                         return finish({"outcome": "selected", "optionId": selected_id})
-                    if status in {"expired", "cancelled"}:
+                    if status == "expired":
+                        if buffer_enabled:
+                            self.permission_buffer.record_unanswered_timeout(
+                                context[0], session_key, effect_digest, cooldown_s=cooldown_s
+                            )
+                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
+                        return finish(dict(cancelled))
+                    if status == "cancelled":
+                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
                         return finish(dict(cancelled))
                 time.sleep(0.05)
             self.task_service.check_expired_permissions()
+            if buffer_enabled:
+                self.permission_buffer.record_unanswered_timeout(
+                    context[0], session_key, effect_digest, cooldown_s=cooldown_s
+                )
+            _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
             return finish(dict(cancelled))
         except Exception:
             # A failed request must not become a reusable pending grant.

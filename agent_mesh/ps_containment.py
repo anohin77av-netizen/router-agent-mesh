@@ -95,7 +95,14 @@ def _ruff_args_readonly(subcmd: str, rest: list[str]) -> bool:
     return subcmd == "check"
 
 
-def _stage_ok(stage: str, base: Any, validate: PathCheck, variables: set[str]) -> bool:
+def _stage_ok(
+    stage: str,
+    base: Any,
+    validate: PathCheck,
+    variables: set[str],
+    *,
+    allow_scratch_write: bool = False,
+) -> bool:
     without_literals = _LITERAL_RE.sub(" ", stage)
     # What is left must have no way to run, redirect, group, or interpolate inside double quotes.
     # Single-quoted '...' and $-free "..." literals were already stripped above.
@@ -111,6 +118,17 @@ def _stage_ok(stage: str, base: Any, validate: PathCheck, variables: set[str]) -
     if not tokens:
         return False
     head = _bare(tokens[0]).lower()
+    if head in {"out-string", "out-file", "tee-object"}:
+        from .permission_buffer import scratch_pipeline_stage_ok
+
+        scratch_ok = scratch_pipeline_stage_ok(
+            tokens,
+            base=base,
+            validate=validate,
+            is_safe_temp_target=_is_safe_temp_target,
+            allow_scratch_write=allow_scratch_write,
+        )
+        return scratch_ok is True
     args = tokens[1:]
     words = [_bare(a).lower() for a in args]
     if head == "git":
@@ -230,9 +248,60 @@ def _foreach_body_contained(loop: re.Match[str], split_statements: Callable[[str
     return True
 
 
+# Restrict only the syntax that both existing gates can classify unambiguously.
+# Never rewrite the executed command. Both gates receive the same analysis view.
+_SPECIAL = re.compile(r"[#`\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\u2013-\u2015\u2018-\u201f]")
+_NOTE = re.compile(r"#[ \t]*[\w .,!?():/-]*")
+_DASH = frozenset("–—―")
+
+
+def script_view(script: str, *, balanced: bool, powershell: bool) -> str | None:
+    """Only an inert last-line note can be omitted from the analysis view."""
+    if not _SPECIAL.search(script) and "'" not in script and '"' not in script:
+        return script
+    quote = ""
+    for i, char in enumerate(script):
+        if char in "'\"":
+            # Doubled quotes close and immediately reopen the same literal.
+            if not quote:
+                quote = char
+            elif char == quote:
+                quote = ""
+        elif char == "#":
+            if quote:
+                continue
+            if (balanced and powershell and i and script[i - 1] in " \t"
+                    and _NOTE.fullmatch(script, i)):
+                return script[:i].rstrip(" \t") or None
+            return None
+        elif char in _DASH:
+            # An interior text separator, never the first character of an argument.
+            if not (balanced and quote and i and script[i - 1] == " " and script[i + 1:i + 2] == " "):
+                return None
+        elif (ord(char) < 32 or ord(char) >= 127) and _SPECIAL.fullmatch(char):
+            return None
+    return None if quote else script
+
+
+# Only presentation knobs with known values. No paths, plugin options or free-form ini.
+_DISPLAY_OVERRIDES = frozenset({
+    "console_output_style=classic", "console_output_style=progress", "console_output_style=count",
+    "verbosity_assertions=auto", "verbosity_assertions=0", "verbosity_assertions=1",
+    "verbosity_assertions=2", "verbosity_test_cases=auto", "verbosity_test_cases=0",
+    "verbosity_test_cases=1", "verbosity_test_cases=2",
+})
+
+
+def pytest_override_ok(value: str, *, allow_empty_addopts: bool) -> bool:
+    if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+        value = value[1:-1]
+    return value in _DISPLAY_OVERRIDES or (allow_empty_addopts is True and value == "addopts=")
+
+
 def script_stays_contained(
     script: str, base: Any, validate: PathCheck,
     split_statements: Callable[[str], list[str]], split_pipeline: Callable[[str], list[str]],
+    *, allow_scratch_write: bool = False,
 ) -> bool:
     variables: set[str] = set()
     for statement in split_statements(script.replace(_GUID, "GUID")):
@@ -271,6 +340,9 @@ def script_stays_contained(
             variables.add(assign.group("name").lower())
             continue
         stages = split_pipeline(text)
-        if not stages or not all(_stage_ok(stage, base, validate, variables) for stage in stages):
+        if not stages or not all(
+            _stage_ok(stage, base, validate, variables, allow_scratch_write=allow_scratch_write)
+            for stage in stages
+        ):
             return False
     return True

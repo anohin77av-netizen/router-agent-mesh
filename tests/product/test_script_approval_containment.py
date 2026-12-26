@@ -5,7 +5,8 @@ import pytest
 from agent_mesh.acp_contract_guard import evaluate_acp_permission
 
 WORK = [
-    "git status", "rg --files | rg test", '$env:PYTHONPATH="src;$env:PYTHONPATH"; pytest -q tests',
+    "git status", 'rg "#include" src', "pytest -o console_output_style=classic tests; git status",
+    "rg --files | rg test", '$env:PYTHONPATH="src;$env:PYTHONPATH"; pytest -q tests',
     '$env:PYTHONPATH="$env:PYTHONPATH"; pytest -q tests', "git status -sb; git diff --check", "git diff --stat; git log --oneline -n 20",
     "git log -p -- src/app.py", "git show HEAD:src/app.py | Select-Object -First 40",
     "git branch --show-current; git rev-parse HEAD",
@@ -28,6 +29,10 @@ WORK = [
 
 DANGER = [
     "rg --file C:/Users/u/patterns . ; git status", '$env:PYTHONPATH="$(calc.exe)"; git status',
+    "git status # \'\'\ncalc.exe # \'\'",
+    "Write-Output \'\'a\u2019; calc.exe; \u2019b\'\'; git status",
+    'Write-Output "a\u201d; calc.exe; \u201cb"; git status',
+    "pytest -o cache_dir=C:/Users/u/evil tests; git status", "pytest -o addopts=-pevil tests; git status",
     "git status && del /q C:/Users/u/important.txt", "git status & calc.exe", "git status || calc.exe",
     "git status > C:/Users/u/profile.ps1", "git status > notes.txt",
     "rg --pre C:/tmp/evil.exe pattern .", "git diff --output=C:/Users/u/x.txt", "git branch new-name",

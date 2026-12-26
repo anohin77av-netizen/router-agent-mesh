@@ -51,7 +51,7 @@ from .acp.update_parser import (
     _has_json_object,
     _partition_update_segments as _partition_update_segments,
 )
-from .acp_client_tools import AcpClientTools
+from .acp_client_tools import AcpClientTools, _permission_metrics
 from .agent_profiles import AgentProfile
 from .events import EventProvenance
 from .guardian_control import GuardianControlClient, GuardianControlServer
@@ -125,6 +125,7 @@ class AcpClient:
         eff_change_scope = tuple(allowed_change_scope)
         if self._allow_write:
             eff_permission_policy["use_structured_evaluator"] = True
+            eff_permission_policy.setdefault("script_policy", "smart")
             if not eff_change_scope:
                 eff_change_scope = ("*",)
         self.tools = AcpClientTools(
@@ -427,6 +428,9 @@ class AcpClient:
             "error_message": error_message,
             **({"rel_path": rel_path} if rel_path is not None else {}),
         }
+        # Keep timings local. Do not enlarge the turn response or log command text.
+        metrics = _permission_metrics.get() if entry["method"] == "session/request_permission" else None
+        local = {"permission_timing": metrics} if metrics else {}
         turn_cbs = getattr(self, "_turn_callbacks", None)
         if isinstance(turn_cbs, list):
             turn_cbs.append(entry)
@@ -437,7 +441,7 @@ class AcpClient:
                 log_path = Path(run_dir) / "client_callbacks.jsonl"
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(log_path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(entry, ensure_ascii=True, default=str) + "\n")
+                    fh.write(json.dumps({**entry, **local}, ensure_ascii=True, default=str) + "\n")
                     fh.flush()
             except (OSError, TypeError, ValueError):
                 logger.warning(
@@ -460,6 +464,7 @@ class AcpClient:
                     )
                 )
                 audit_row = {
+                    **local,
                     "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "task_id": audit_ctx.get("task_id"),
                     "correlation_id": audit_ctx.get("correlation_id"),
@@ -483,6 +488,18 @@ class AcpClient:
                 )
 
     def _handle_callback(self, request: dict[str, Any]) -> dict[str, Any]:
+        if request.get("method") == "session/request_permission":
+            metrics: dict[str, Any] = {}
+            token = _permission_metrics.set(metrics)
+            try:
+                resp = self.tools.handle_request(request)
+                start = metrics.pop("_review_start", None)
+                if start is not None:
+                    metrics["review_ms"] = round((time.monotonic() - start) * 1000, 3)
+                self._record_client_callback(request, resp)
+                return resp
+            finally:
+                _permission_metrics.reset(token)
         if self._native_read_only and request.get("method") == "fs/write_text_file":
             resp = {
                 "jsonrpc": "2.0",
