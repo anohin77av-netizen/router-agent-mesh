@@ -322,6 +322,8 @@ def run_adapter(
                 cmd.insert(-1, "--trust")
 
             try:
+                from agent_mesh.agent_profiles import avoid_batch_shim
+                cmd = avoid_batch_shim(cmd)
                 proc = subprocess.run(
                     cmd,
                     stdin=subprocess.DEVNULL,

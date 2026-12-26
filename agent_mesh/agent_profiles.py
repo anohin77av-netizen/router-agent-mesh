@@ -216,6 +216,26 @@ def resolve_qwen_cli_command(qwen_bin: str | None = None) -> tuple[str, list[str
     )
 
 
+_CMD_METACHARS = frozenset('&|<>^%!"\r\n')
+
+
+def avoid_batch_shim(argv: list[str]) -> list[str]:
+    """cmd.exe re-reads the arguments of a .cmd/.bat launcher, so a prompt could become a command.
+
+    Ordinary arguments keep the launcher. Arguments with cmd metacharacters go through the .ps1
+    sibling that npm and cursor-agent install next to it; without one the launch is refused."""
+    if not argv:
+        return argv
+    launcher = Path(argv[0])
+    if launcher.suffix.lower() not in {".cmd", ".bat"} or not any(_CMD_METACHARS & set(a) for a in argv[1:]):
+        return argv
+    script = launcher.with_suffix(".ps1")
+    if not script.is_file():
+        raise ValueError(f"arguments cannot be passed safely to {launcher.name}: no {script.name} next to it")
+    ps = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+    return [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *argv[1:]]
+
+
 def resolve_cursor_cli_command(cursor_bin: str | None = None) -> tuple[str, list[str]]:
     """Resolve `cursor-agent` avoiding Windows PowerShell ExecutionPolicy failures on `.ps1` shims."""
     if cursor_bin:

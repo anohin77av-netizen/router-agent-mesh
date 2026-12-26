@@ -117,6 +117,7 @@ class SkillsExecutionMixin:
                 stdin_bytes = _gateway_agy_stream_input(prompt)
 
         from agent_mesh.agent_profiles import (
+            avoid_batch_shim,
             resolve_agy_executable,
             resolve_claude_cli_command,
             resolve_codex_cli_command,
@@ -170,6 +171,10 @@ class SkillsExecutionMixin:
                     argv = argv[:idx_p] + settings_args + argv[idx_p:]
                 else:
                     argv = argv + settings_args
+            try:
+                argv = avoid_batch_shim(argv)
+            except ValueError as exc:
+                raise QwenTransportError(str(exc)) from exc
             wrapped_len = estimate_wrapped_length(argv)
             if wrapped_len > MAX_COMMAND_LENGTH:
                 raise QwenTransportError(

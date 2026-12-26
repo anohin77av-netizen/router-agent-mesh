@@ -33,9 +33,24 @@ if str(_REPO_ROOT) not in sys.path:
 
 from agent_mesh.redaction import redact_secrets, redact_text, scan_secrets  # noqa: E402
 
-_WIN_USER_HOME_RE = re.compile(
-    r"(?i)(?:file:///)?[A-Za-z]:(?:\\+|/)Users(?:\\+|/)[^/\\\"'\s,;]+"
+# A home directory on Windows, WSL, UNC, Linux or macOS. A name may contain spaces when the path goes on.
+_USER_HOME_RE = re.compile(
+    r"(?i)(?:(?:file:///)?[A-Za-z]:|/mnt/[a-z]|\\{2,}[^\\/\s\"']+\\+[^\\/\s\"']+|(?<![\w.]))"
+    r"(?:\\+|/)(?:Users|home)(?:\\+|/)"
+    r"(?:[^/\\:\"'\r\n,;<>|]+(?=[\\/])|[^/\\\"'\s,;<>|]+)"
 )
+# Account names too common to replace wherever they occur.
+_GENERIC_NAMES = frozenset({"root", "user", "users", "admin", "administrator", "home", "runner", "public", "default"})
+
+
+def _scrub_account_name(text: str) -> str:
+    """The current account name outside a home path: D:\\Work\\name, URL-encoded paths, log lines."""
+    name = Path.home().name
+    if len(name) < 3 or name.lower() in _GENERIC_NAMES:
+        return text
+    escaped = re.escape(name)
+    pattern = rf"(?:(?<![^\W_])|(?<=%5C)|(?<=%2F)){escaped}(?![^\W_])"
+    return re.sub(pattern, "<USER>", text, flags=re.IGNORECASE)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -87,8 +102,8 @@ def _sanitize_text(text: str, *, state_dir: Path, workspace_dir: Path | None) ->
     for needle, label in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
         if needle:
             out = re.sub(re.escape(needle), label, out, flags=re.IGNORECASE)
-    out = _WIN_USER_HOME_RE.sub("<USER_HOME>", out)
-    return out
+    out = _USER_HOME_RE.sub("<USER_HOME>", out)
+    return _scrub_account_name(out)
 
 
 def _read_sqlite_rows(db_path: Path, query: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:

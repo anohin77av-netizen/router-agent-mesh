@@ -42,6 +42,7 @@ from .acp_client import (
     _extract_update_texts,
     validate_auto_compact_override,
 )
+from .ps_containment import _foreach_body_contained, _ruff_args_readonly, script_stays_contained
 from .governance_constants import BLOCKED_NESTED_CLIS
 from .session_modes import (
     PROFILE_SESSION_CAPABILITIES,
@@ -198,6 +199,13 @@ _OUTCOME_RE = re.compile(
 _STRUCTURED_RESULT_RE = re.compile(r"```|\{[^{}\n]*:[^{}\n]*\}|\b(?:VERDICT|FINDINGS?)\s*[:=]\s*\S")
 
 
+_GREETING_RE = re.compile(
+    r"^(?:(?:hello|hi|hey|great question|good question|thanks|thank you|certainly|absolutely|got it"
+    r"|привет|здравствуйте|отличный вопрос|хороший вопрос|конечно|понял|спасибо)\b[^.!?\n]{0,30}[.!?,]\s*)+",
+    re.IGNORECASE,
+)
+
+
 def _has_result(text: str) -> bool:
     """Evidence of an outcome. Words such as PASS, P1 or 'line 10' inside a promise are not one."""
     if _STRUCTURED_RESULT_RE.search(text):
@@ -229,8 +237,9 @@ def _check_substantive_acp_output(
     if not stripped:
         return None if has_successful_write_cb else "empty_response"
 
-    has_substance = _has_result(stripped)
-    is_preamble = bool(_INTENT_SENTENCE_RE.match(stripped)) and not has_substance
+    body = _GREETING_RE.sub("", stripped)  # "Hello! I'll check..." is still only a promise
+    has_substance = _has_result(body)
+    is_preamble = bool(_INTENT_SENTENCE_RE.match(body)) and not has_substance
 
     if (
         (denied_tool_count > 0 or tool_err_count > 0)
@@ -637,12 +646,15 @@ def _has_safe_recursive_remove_only(command: str) -> bool:
         saw_remove = True
         fc = _SAFE_FOREACH_CLEANUP_RE.fullmatch(stmt.strip())
         if fc:
-            raw_items = [x.strip() for x in fc.group("items").split(",") if x.strip()]
-            if not raw_items or not all(_is_safe_temp_target(it) for it in raw_items):
-                return False
-            # Ensure the body guards against leaving root / symlinks and contains no other destructive verbs.
-            body = fc.group("body")
-            if re.search(r"(?i)\b(?:invoke-expression|iex|set-content|out-file|clear-content|format-volume)\b", body):
+            # Reuse the strict loop-var binding check so `$victim='src'; foreach ($d in @('.pytest_x')) { Remove-Item $victim }` is rejected.
+            if not _foreach_body_contained(
+                re.match(
+                    r"^foreach\s*\(\s*\$(?P<var>\w+)\s+in\s+@\((?P<items>[^)]*)\)\s*\)\s*\{(?P<body>.*)\}$",
+                    stmt.strip(),
+                    re.IGNORECASE | re.DOTALL,
+                ) or fc,
+                _split_ps_statements,
+            ):
                 return False
             continue
         m = re.fullmatch(
@@ -708,14 +720,20 @@ def _is_safe_worktree_script(
                         clean = tok.strip("'\"")
                         if clean in _PYTEST_SIMPLE_FLAGS or clean.startswith(("--tb=", "--basetemp=", "--maxfail=")):
                             if clean.startswith("--basetemp="):
-                                _, denied = validate_path_fn(clean.split("=", 1)[1], effective_base)
+                                bt_val = clean.split("=", 1)[1]
+                                if not _is_safe_temp_target(bt_val):
+                                    return False, False
+                                _, denied = validate_path_fn(bt_val, effective_base)
                                 if denied:
                                     return False, False
                             continue
                         if clean in _PYTEST_VALUE_FLAGS:
                             val = next(it, "")
                             if clean == "--basetemp":
-                                _, denied = validate_path_fn(val.strip("'\""), effective_base)
+                                bt_val = val.strip("'\"")
+                                if not _is_safe_temp_target(bt_val):
+                                    return False, False
+                                _, denied = validate_path_fn(bt_val, effective_base)
                                 if denied:
                                     return False, False
                             elif clean == "-k" and not re.fullmatch(r"""[A-Za-z0-9_ ()'"-]+""", val):
@@ -728,6 +746,8 @@ def _is_safe_worktree_script(
                             return False, False
                     continue
                 if mod == "ruff" and len(toks) >= 4 and toks[3].lower() in {"check", "format"}:
+                    if not _ruff_args_readonly(toks[3].lower(), toks[4:]):
+                        return False, False
                     for tok in toks[4:]:
                         clean = tok.strip("'\"")
                         if clean.startswith("-"):
@@ -752,9 +772,23 @@ def _is_safe_worktree_script(
                 for tok in it:
                     clean = tok.strip("'\"")
                     if clean in _PYTEST_SIMPLE_FLAGS or clean.startswith(("--tb=", "--basetemp=", "--maxfail=")):
+                        if clean.startswith("--basetemp="):
+                            bt_val = clean.split("=", 1)[1]
+                            if not _is_safe_temp_target(bt_val):
+                                return False, False
+                            _, denied = validate_path_fn(bt_val, effective_base)
+                            if denied:
+                                return False, False
                         continue
                     if clean in _PYTEST_VALUE_FLAGS:
-                        next(it, "")
+                        val = next(it, "")
+                        if clean == "--basetemp":
+                            bt_val = val.strip("'\"")
+                            if not _is_safe_temp_target(bt_val):
+                                return False, False
+                            _, denied = validate_path_fn(bt_val, effective_base)
+                            if denied:
+                                return False, False
                         continue
                     if clean.startswith("-"):
                         return False, False
@@ -763,6 +797,8 @@ def _is_safe_worktree_script(
                         return False, False
                 continue
             if head == "ruff" and len(toks) >= 2 and toks[1].lower() in {"check", "format"}:
+                if not _ruff_args_readonly(toks[1].lower(), toks[2:]):
+                    return False, False
                 for tok in toks[2:]:
                     clean = tok.strip("'\"")
                     if clean.startswith("-"):
@@ -896,7 +932,11 @@ def evaluate_acp_permission(
                                 "description", "directory", "cwd", "is_background"}
         ):
             safe_script, uses_pytest = _is_safe_worktree_script(inner_cmd, effective_base, validate_path)
-            if safe_script:
+            # The allowlist names the commands; the second gate checks they cannot do more than that.
+            # cmd.exe expands %VAR% before the command runs, so its scripts with % go to review.
+            if safe_script and script_stays_contained(
+                inner_cmd, effective_base, validate_path, _split_ps_statements, _split_ps_pipeline,
+            ) and not ("%" in inner_cmd and re.match(r"(?i)^\W*(?:\S*[\\/])?cmd(?:\.exe)?\b", command)):
                 return PermissionDecision("allow_once", "Safe worktree verification script", uses_pytest)
 
         if tokens[:2] == ["python", "-m"]:

@@ -20,7 +20,12 @@ import tempfile
 from pathlib import Path
 
 CREDENTIALS_TEMPLATE = r"(?m)^\s*DEEPSEEK_API_KEY\s*:\s*(\S+)\s*$"
-DEFAULT_NODE_BIN = Path(os.environ.get("APPDATA", "")) / "npm/node_modules/@deepseek-ai/dsh/lib/bin.js"
+# Without APPDATA a relative path would point into the current project, and its script would get the key.
+_APPDATA = Path(os.environ.get("APPDATA", ""))
+DEFAULT_NODE_BIN = (
+    _APPDATA / "npm/node_modules/@deepseek-ai/dsh/lib/bin.js" if _APPDATA.is_absolute()
+    else Path.home() / ".npm-global/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
+)
 # The VS Code extension keeps its own copy of DSH; use it only when no other CLI is installed.
 _VSCODE_NODE_BIN = Path.home() / ".dsh-vscode/server/node_modules/@deepseek-ai/dsh/lib/bin.js"
 if not DEFAULT_NODE_BIN.is_file() and shutil.which("dsh") is None and _VSCODE_NODE_BIN.is_file():
