@@ -22,6 +22,8 @@
 
 ## 0.4.5
 
+- Add the 3-contour **SmartBuffer** (`agent_mesh/permission_buffer.py`) and `balanced`/`smart` script policies: lazy warm static PowerShell `Parser::ParseInput` equivalence (with cold-start `startup_timeout_s=8.0` for CI), workspace-scratch `Out-File`/`Tee-Object` staging, volatile-ID-stripped `effect_digest` memoization, and unanswered-timeout circuit breaking.
+- Harden PowerShell script containment against comment-quote smuggling and Unicode lookalike spoofing, tighten `.cmd` shim safety, resolve DSH Node paths, sanitize MCP wire names, and scrub nested Windows paths from export bundles.
 - Ignore generated oversized-answer files in `scratch/artifacts` when verifying read-only calls. Every other path stays guarded.
 
 ## 0.4.4

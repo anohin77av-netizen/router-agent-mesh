@@ -19,7 +19,7 @@ Router Agent Mesh is a local service for developer tools teams. It connects CLI 
 | Did a reconnect repeat an operation? | Operation IDs and replay handling in Guardian Control |
 | Is the change ready to merge? | Worktree changes, assigned tests and independent review |
 
-**Status.** The source tree targets 0.4.2 (alpha). Windows 10/11 is the primary platform. POSIX containment is experimental. CI covers scripted fixtures. Verify each live client and version in your environment.
+**Status.** The source tree targets 0.4.5 (alpha). Windows 10/11 is the primary platform. POSIX containment is experimental. CI covers scripted fixtures on Windows and Linux. Verify each live client and version in your environment.
 
 **Scope.** The Apache-2.0 core runs locally. External agents may send data to their providers. Same-user process management does not isolate hostile code. Router v6, the workstation tool catalog, CAD and GPU services require separate installation. See [distribution and services](docs/agent_mesh/commercial.md).
 
@@ -53,7 +53,8 @@ Agent Mesh handles many of these differences through provider-specific adapters,
 - Session loading and resuming
 - Conversation branching and forking
 - Model selection and configuration
-- Permission handling
+- Permission handling (structured `strict`, `balanced`, and `smart` policies with a 3-contour **SmartBuffer**: native static PowerShell `Parser::ParseInput` AST equivalence, workspace scratch output staging, volatile-ID-stripped `effect_digest` memoization, and unanswered-timeout circuit breaking)
+- MCP wire-name sanitization and Windows shell compatibility
 - Streaming responses
 - Execution deadlines
 - Session recovery
@@ -328,9 +329,9 @@ Router Agent Mesh is developed with an emphasis on real-world interoperability a
 
 The project includes:
 
-- Automated Windows CI
+- Automated Windows and Linux (POSIX) CI
 - Python 3.11 and 3.12 validation
-- Product regression tests
+- Product regression tests (including script-containment and SmartBuffer policies)
 - Isolated package installation checks
 - Gateway startup verification
 - Communication and delivery verification
@@ -354,6 +355,8 @@ Key mechanisms include:
 - Secret redaction
 - Execution auditing
 - Process containment on Windows
+- Multi-layer PowerShell script screening (blocks comment-quote smuggling and Unicode lookalike spoofing), `.cmd` shim hardening, and scrubbed export bundles
+- DirectML and CUDA execution-proof acceptance alongside bounded HTTP body drains on early rejections
 
 Agent Mesh is not a security sandbox for untrusted software. External agents operate within their configured permissions and execution environments.
 
