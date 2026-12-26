@@ -12,8 +12,14 @@ from agent_mesh.acp_client_tools import _permission_metrics
 from agent_mesh.acp_contract_guard import evaluate_acp_permission
 from agent_mesh.agent_profiles import get_profile_by_id
 from agent_mesh.permission_buffer import (
+    _find_powershell_binary,
     close_default_ast_buffer,
     compute_effect_digest,
+)
+
+_REQUIRES_PWSH = pytest.mark.skipif(
+    _find_powershell_binary() is None,
+    reason="requires pwsh/powershell",
 )
 
 OPTIONS = [
@@ -22,7 +28,7 @@ OPTIONS = [
 ]
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(scope="module", autouse=True)
 def _cleanup_ast_buffer():
     yield
     close_default_ast_buffer()
@@ -52,6 +58,7 @@ def _decide(root, script: str, *, policy: str = "smart", wrapper: str | None = N
     )
 
 
+@_REQUIRES_PWSH
 def test_smart_allows_multiline_comments_and_quotes_in_comments(tmp_path):
     script = "# step 1: check ''x'' | dry; run\npytest -q tests\n# step 2\ngit status"
     assert _decide(tmp_path, script, policy="smart").action == "allow_once"
@@ -75,6 +82,7 @@ def test_smart_blocks_comment_quote_smuggling_and_lookalikes(tmp_path):
         assert _decide(tmp_path, bad, policy="smart").action != "allow_once", bad
 
 
+@_REQUIRES_PWSH
 def test_smart_allows_stderr_merge_and_out_string(tmp_path):
     for good in (
         "pytest -q tests 2>&1 | Select-Object -First 20",
@@ -103,6 +111,7 @@ def test_smart_allows_full_pwsh_path_double_quotes_and_interior_dashes(tmp_path)
     assert _decide(tmp_path, 'rg "2020–2026" src', policy="balanced").action != "allow_once"
 
 
+@_REQUIRES_PWSH
 def test_scratch_output_buffer_policy(tmp_path):
     tee_ok = "pytest -q tests 2>&1 | Tee-Object -FilePath out/scratch/pytest.log | Select-Object -First 20"
     out_ok = "git diff | Out-File -FilePath scratch/diff.txt -Encoding utf8"

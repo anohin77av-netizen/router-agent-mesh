@@ -187,9 +187,16 @@ def _find_powershell_binary() -> str | None:
 class PsAstCanonicalBuffer:
     """Thread-safe LRU cache + lazy warm PowerShell static AST equivalence verifier."""
 
-    def __init__(self, *, maxsize: int = 512, timeout_s: float = 1.5) -> None:
+    def __init__(
+        self,
+        *,
+        maxsize: int = 512,
+        timeout_s: float = 1.5,
+        startup_timeout_s: float = 8.0,
+    ) -> None:
         self._maxsize = max(1, int(maxsize))
         self._timeout_s = float(timeout_s)
+        self._startup_timeout_s = max(self._timeout_s, float(startup_timeout_s))
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, bool] = OrderedDict()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -204,13 +211,13 @@ class PsAstCanonicalBuffer:
         h.update(view.encode("utf-8"))
         return h.hexdigest()
 
-    def _start_worker_locked(self) -> bool:
+    def _start_worker_locked(self) -> tuple[bool, bool]:
         if self._proc is not None and self._proc.poll() is None:
-            return True
+            return True, False
         self._close_locked()
         binary = _find_powershell_binary()
         if not binary:
-            return False
+            return False, False
         encoded = base64.b64encode(_PWSH_AST_VERIFIER_SCRIPT.encode("utf-16-le")).decode("ascii")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
@@ -223,7 +230,7 @@ class PsAstCanonicalBuffer:
                 creationflags=flags,
             )
         except OSError:
-            return False
+            return False, False
         q: queue.Queue[bytes | None] = queue.Queue()
 
         def _reader(stream: Any, out_q: queue.Queue[bytes | None]) -> None:
@@ -247,7 +254,7 @@ class PsAstCanonicalBuffer:
         self._proc = proc
         self._stdout_queue = q
         self._reader_thread = thread
-        return True
+        return True, True
 
     def _close_locked(self) -> None:
         proc = self._proc
@@ -291,7 +298,8 @@ class PsAstCanonicalBuffer:
             if cached is not None:
                 self._cache.move_to_end(key)
                 return cached
-            if not self._start_worker_locked():
+            started, fresh = self._start_worker_locked()
+            if not started:
                 return False
             assert self._proc is not None and self._proc.stdin is not None
             assert self._stdout_queue is not None
@@ -304,8 +312,9 @@ class PsAstCanonicalBuffer:
             except OSError:
                 self._close_locked()
                 return False
+            wait_timeout = self._startup_timeout_s if fresh else self._timeout_s
             try:
-                raw_line = self._stdout_queue.get(timeout=self._timeout_s)
+                raw_line = self._stdout_queue.get(timeout=wait_timeout)
             except queue.Empty:
                 self._close_locked()
                 return False
