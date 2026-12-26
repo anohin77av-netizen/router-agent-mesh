@@ -19,6 +19,7 @@ import atexit
 import base64
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -31,6 +32,9 @@ import time
 from typing import Any
 
 from .ps_containment import script_view
+
+# Set/reset by the ACP callback, never populated from request metadata.
+_permission_metrics: ContextVar[dict[str, Any] | None] = ContextVar("permission_metrics", default=None)
 
 _CTRL_OR_UNICODE_BREAK_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]")
 _UNICODE_QUOTE_LOOKALIKE_RE = re.compile(r"[\u2018-\u201f\u00ab\u00bb\u2039\u203a]")
@@ -71,6 +75,42 @@ function Get-NormalizedTokens($tokens, [bool]$DropStderrMerge) {
     return $items
 }
 
+# Fail closed on indirect invocation, nested evaluation and unsupported command heads.
+$heads = @('git','git.exe','python','python.exe','py','pytest','pytest.exe','ruff','ruff.exe','rg','rg.exe',
+    'Select-String','Select-Object','Get-ChildItem','Get-Content','Test-Path','Write-Output','New-Item',
+    'Measure-Object','Out-File','Tee-Object','Out-String','Get-Location','Get-Item','Remove-Item')
+$parameters = @{
+    'Out-File' = @('FilePath','LiteralPath','Encoding','Append','NoNewline','Force','Width')
+    'Tee-Object' = @('FilePath','LiteralPath','Append')
+    'Out-String' = @('Stream','NoNewline','Width')
+    'New-Item' = @('ItemType','Path','Force')
+    'Remove-Item' = @('Path','LiteralPath','Force','Recurse')
+}
+function Test-CommandTree($tree) {
+    $unsafe = $tree.Find({
+        param($n)
+        if ($n -is [System.Management.Automation.Language.CommandAst]) {
+            $head = $n.GetCommandName()
+            if ($n.InvocationOperator -ne 'Unknown' -or $head -notin $heads) { return $true }
+            if ($parameters.ContainsKey($head)) {
+                foreach ($el in $n.CommandElements) {
+                    if ($el -is [System.Management.Automation.Language.CommandParameterAst] -and
+                        $el.ParameterName -notin $parameters[$head]) { return $true }
+                }
+            }
+        }
+        if ($n -is [System.Management.Automation.Language.SubExpressionAst] -or
+            $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
+            # Same literal GUID idiom as the directory gate in ps_containment.
+            return $n.Extent.Text -cnotin @('$([guid]::NewGuid())','[guid]::NewGuid()')
+        }
+        return $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+               $n -is [System.Management.Automation.Language.FileRedirectionAst] -or
+               $n -is [System.Management.Automation.Language.UsingExpressionAst]
+    }, $true)
+    return $null -eq $unsafe
+}
+
 while ($null -ne ($line = [Console]::In.ReadLine())) {
     if (-not $line) { continue }
     $ok = $false
@@ -83,9 +123,6 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $astA = [System.Management.Automation.Language.Parser]::ParseInput($orig, [ref]$tokA, [ref]$errA)
         $astB = [System.Management.Automation.Language.Parser]::ParseInput($view, [ref]$tokB, [ref]$errB)
         if ($errA.Count -eq 0 -and $errB.Count -eq 0) {
-            $fileRedirs = $astA.FindAll({
-                param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst]
-            }, $true)
             $badMerge = $false
             $merges = $astA.FindAll({
                 param($n) $n -is [System.Management.Automation.Language.MergingRedirectionAst]
@@ -96,13 +133,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                     break
                 }
             }
-            if ($fileRedirs.Count -eq 0 -and -not $badMerge) {
-                $sigA = Get-NormalizedTokens $tokA $true
-                $sigB = Get-NormalizedTokens $tokB $false
+            if (-not $badMerge -and (Test-CommandTree $astA)) {
+                $sigA = @(Get-NormalizedTokens $tokA $true)
+                $sigB = @(Get-NormalizedTokens $tokB $false)
                 if ($sigA.Count -gt 0 -and $sigA.Count -eq $sigB.Count) {
                     $match = $true
                     for ($i = 0; $i -lt $sigA.Count; $i++) {
-                        if ($sigA[$i] -cne $sigB[$i]) {
+                        if (-not [string]::Equals($sigA[$i], $sigB[$i], [StringComparison]::Ordinal)) {
                             $match = $false
                             break
                         }
@@ -200,8 +237,9 @@ class PsAstCanonicalBuffer:
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, bool] = OrderedDict()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stdin_queue: queue.Queue[bytes | None] | None = None
         self._stdout_queue: queue.Queue[bytes | None] | None = None
-        self._reader_thread: threading.Thread | None = None
+        self._io_thread: threading.Thread | None = None
 
     @staticmethod
     def _cache_key(orig: str, view: str) -> str:
@@ -231,43 +269,48 @@ class PsAstCanonicalBuffer:
             )
         except OSError:
             return False, False
-        q: queue.Queue[bytes | None] = queue.Queue()
+        requests: queue.Queue[bytes | None] = queue.Queue()
+        answers: queue.Queue[bytes | None] = queue.Queue()
 
-        def _reader(stream: Any, out_q: queue.Queue[bytes | None]) -> None:
+        def _exchange() -> None:
+            # One request at a time. Both pipe writes and reads can stall.
+            assert proc.stdin is not None and proc.stdout is not None
             try:
-                while True:
-                    line = stream.readline()
-                    if not line:
-                        out_q.put(None)
-                        break
-                    out_q.put(line)
-            except Exception:
-                out_q.put(None)
+                with proc.stdin, proc.stdout:
+                    while (payload := requests.get()) is not None:
+                        proc.stdin.write(payload)
+                        proc.stdin.flush()
+                        line = proc.stdout.readline(128)
+                        if not line.endswith(b"\n"):
+                            break
+                        answers.put(line)
+                        del payload
+            except (OSError, ValueError):
+                pass
+            finally:
+                answers.put(None)
 
-        thread = threading.Thread(
-            target=_reader,
-            args=(proc.stdout, q),
-            daemon=True,
-            name="mesh-ps-ast-buffer-reader",
-        )
-        thread.start()
+        thread = threading.Thread(target=_exchange, daemon=True, name="mesh-ps-ast-io")
         self._proc = proc
-        self._stdout_queue = q
-        self._reader_thread = thread
+        self._stdin_queue = requests
+        self._stdout_queue = answers
+        self._io_thread = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            self._io_thread = None
+            self._close_locked()
+            return False, False
         return True, True
 
     def _close_locked(self) -> None:
-        proc = self._proc
-        self._proc = None
-        self._stdout_queue = None
-        self._reader_thread = None
+        proc, requests, thread = self._proc, self._stdin_queue, self._io_thread
+        self._proc = self._stdin_queue = self._stdout_queue = self._io_thread = None
         if proc is None:
             return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
+        if requests is not None:
+            requests.put(None)
+        # Terminate first. Closing a pipe held by a blocked writer can itself block.
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -278,60 +321,68 @@ class PsAstCanonicalBuffer:
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
-        try:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        except OSError:
-            pass
+        if thread is not None:
+            thread.join(timeout=0.25)
+        else:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    stream.close()
 
     def close(self) -> None:
         with self._lock:
             self._close_locked()
+            self._cache.clear()
 
     def verify_equivalence(self, orig: str, view: str) -> bool:
-        """Return True iff PowerShell ParseInput confirms exact non-comment token parity."""
-        if not orig or not view:
-            return False
-        key = self._cache_key(orig, view)
-        with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None:
+        """Only verified positive token matches are reusable. Bound queue and pipe waits."""
+        start = time.monotonic()
+        metrics = _permission_metrics.get()
+
+        def result(state: str, ok: bool = False) -> bool:
+            if metrics is not None:
+                metrics["parser_state"] = state
+                metrics["parser_ms"] = round((time.monotonic() - start) * 1000, 3)
+            return ok
+
+        if not orig or not view or max(len(orig), len(view)) > 65536 or "\0" in orig or "\0" in view:
+            return result("invalid")
+        try:
+            key = self._cache_key(orig, view)
+        except UnicodeError:
+            return result("invalid")
+        if not self._lock.acquire(timeout=self._startup_timeout_s):
+            return result("busy")
+        try:
+            if key in self._cache:
                 self._cache.move_to_end(key)
-                return cached
+                return result("hit", True)
             started, fresh = self._start_worker_locked()
             if not started:
-                return False
-            assert self._proc is not None and self._proc.stdin is not None
-            assert self._stdout_queue is not None
-            payload = (
-                json.dumps({"orig": orig, "view": view}, ensure_ascii=True) + "\n"
-            ).encode("utf-8")
+                return result("unavailable")
+            assert self._stdin_queue is not None and self._stdout_queue is not None
+            payload = (json.dumps({"orig": orig, "view": view}, ensure_ascii=True) + "\n").encode()
+            remaining = self._startup_timeout_s - (time.monotonic() - start)
+            if remaining <= 0:
+                return result("busy")
+            self._stdin_queue.put(payload)
             try:
-                self._proc.stdin.write(payload)
-                self._proc.stdin.flush()
-            except OSError:
-                self._close_locked()
-                return False
-            wait_timeout = self._startup_timeout_s if fresh else self._timeout_s
-            try:
-                raw_line = self._stdout_queue.get(timeout=wait_timeout)
+                line = self._stdout_queue.get(timeout=remaining if fresh else min(remaining, self._timeout_s))
             except queue.Empty:
                 self._close_locked()
-                return False
-            if raw_line is None:
+                return result("timeout")
+            # The helper emits exactly one of two fixed ASCII responses.
+            answer = line.rstrip(b"\r\n") if line is not None else b""
+            if answer == b'{"ok":false}':
+                return result("mismatch")
+            if answer != b'{"ok":true}':
                 self._close_locked()
-                return False
-            try:
-                parsed = json.loads(raw_line.decode("utf-8").strip())
-                ok = isinstance(parsed, dict) and parsed.get("ok") is True
-            except (UnicodeDecodeError, ValueError):
-                self._close_locked()
-                return False
-            self._cache[key] = ok
-            self._cache.move_to_end(key)
-            while len(self._cache) > self._maxsize:
+                return result("io_error")
+            self._cache[key] = True
+            if len(self._cache) > self._maxsize:
                 self._cache.popitem(last=False)
-            return ok
+            return result("cold" if fresh else "warm", True)
+        finally:
+            self._lock.release()
 
 
 _DEFAULT_AST_BUFFER_LOCK = threading.Lock()
@@ -449,6 +500,7 @@ def smart_script_view(
     *,
     powershell: bool,
     ast_buffer: PsAstCanonicalBuffer | None = None,
+    require_ast: bool = False,
 ) -> tuple[str | None, bool]:
     """Return ``(analysis_view, ast_verified)`` for ``script_policy='smart'``.
 
@@ -456,7 +508,7 @@ def smart_script_view(
     When that returns ``None`` for an explicit PowerShell wrapper, runs the pure-Python
     pre-screen and verifies non-comment token equivalence with native ``Parser::ParseInput``.
     """
-    if "2>&1" not in script:
+    if not require_ast and "2>&1" not in script:
         fast_view = script_view(script, balanced=True, powershell=powershell)
         if fast_view is not None:
             return fast_view, False
@@ -467,7 +519,7 @@ def smart_script_view(
     if candidate is None:
         return None, False
 
-    if not has_outside_hash and not has_stream_merge and has_quoted_dash:
+    if not require_ast and not has_outside_hash and not has_stream_merge and has_quoted_dash:
         return candidate, False
 
     verifier = ast_buffer if ast_buffer is not None else get_default_ast_buffer()
@@ -633,12 +685,19 @@ def compute_effect_digest(params: dict[str, Any]) -> str:
 class PermissionEscalationBuffer:
     """Semantic memoization, unanswered-timeout circuit breaker, and diagnostic ring buffer."""
 
-    def __init__(self, *, decision_maxsize: int = 512, telemetry_maxlen: int = 256) -> None:
+    def __init__(
+        self, *, decision_maxsize: int = 512, telemetry_maxlen: int = 256,
+        cooldown_maxsize: int = 1024, session_maxsize: int = 256, streak_ttl_s: float = 900,
+    ) -> None:
         self._lock = threading.Lock()
         self._decision_maxsize = max(1, int(decision_maxsize))
         self._decision_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-        self._cooldowns: dict[tuple[str, str, str], float] = {}
-        self._unanswered_streak: dict[tuple[str, str], int] = {}
+        self._cooldown_maxsize = max(1, int(cooldown_maxsize))
+        self._session_maxsize = max(1, int(session_maxsize))
+        self._streak_ttl_s = max(0.0, float(streak_ttl_s))
+        self._cooldowns: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        self._unanswered_streak: OrderedDict[tuple[str, str], tuple[int, float]] = OrderedDict()
+        self._next_expiry = float("inf")
         self._telemetry: deque[dict[str, Any]] = deque(maxlen=max(1, int(telemetry_maxlen)))
 
     def get_cached_decision(self, cache_key: tuple[Any, ...]) -> Any | None:
@@ -655,17 +714,22 @@ class PermissionEscalationBuffer:
             while len(self._decision_cache) > self._decision_maxsize:
                 self._decision_cache.popitem(last=False)
 
+    def _expire_locked(self, now: float) -> None:
+        # Cooldowns can have different durations. Avoid a full scan on ordinary lookups.
+        if now >= self._next_expiry:
+            for key, expiry in list(self._cooldowns.items()):
+                if expiry <= now:
+                    del self._cooldowns[key]
+            self._next_expiry = min(self._cooldowns.values(), default=float("inf"))
+        while self._unanswered_streak and next(iter(self._unanswered_streak.values()))[1] <= now:
+            self._unanswered_streak.popitem(last=False)
+
     def check_cooldown(self, owner_key: str, session_id: str, effect_digest: str) -> bool:
         now = time.monotonic()
         ck = (owner_key, session_id, effect_digest)
         with self._lock:
-            expires_at = self._cooldowns.get(ck)
-            if expires_at is None:
-                return False
-            if now >= expires_at:
-                self._cooldowns.pop(ck, None)
-                return False
-            return True
+            self._expire_locked(now)
+            return ck in self._cooldowns
 
     def effective_timeout(
         self,
@@ -677,7 +741,8 @@ class PermissionEscalationBuffer:
         unattended_timeout_s: float = 5.0,
     ) -> float:
         with self._lock:
-            streak = self._unanswered_streak.get((owner_key, session_id), 0)
+            self._expire_locked(time.monotonic())
+            streak, _ = self._unanswered_streak.get((owner_key, session_id), (0, 0.0))
         if streak_threshold > 0 and streak >= streak_threshold:
             return min(float(base_timeout_s), float(unattended_timeout_s))
         return float(base_timeout_s)
@@ -688,7 +753,7 @@ class PermissionEscalationBuffer:
         sk = (owner_key, session_id)
         ck = (owner_key, session_id, effect_digest)
         with self._lock:
-            self._unanswered_streak[sk] = 0
+            self._unanswered_streak.pop(sk, None)
             self._cooldowns.pop(ck, None)
 
     def record_unanswered_timeout(
@@ -702,9 +767,19 @@ class PermissionEscalationBuffer:
         sk = (owner_key, session_id)
         ck = (owner_key, session_id, effect_digest)
         with self._lock:
-            self._unanswered_streak[sk] = self._unanswered_streak.get(sk, 0) + 1
+            now = time.monotonic()
+            self._expire_locked(now)
+            count, _ = self._unanswered_streak.pop(sk, (0, 0.0))
+            self._unanswered_streak[sk] = (count + 1, now + self._streak_ttl_s)
+            if len(self._unanswered_streak) > self._session_maxsize:
+                self._unanswered_streak.popitem(last=False)
             if cooldown_s > 0:
-                self._cooldowns[ck] = time.monotonic() + float(cooldown_s)
+                expiry = now + float(cooldown_s)
+                self._cooldowns[ck] = expiry
+                self._cooldowns.move_to_end(ck)
+                self._next_expiry = min(self._next_expiry, expiry)
+                if len(self._cooldowns) > self._cooldown_maxsize:
+                    self._cooldowns.popitem(last=False)
 
     def record_telemetry(
         self,
@@ -739,9 +814,9 @@ class PermissionEscalationBuffer:
     def summary(self) -> dict[str, Any]:
         with self._lock:
             rows = list(self._telemetry)
-            active_cooldowns = sum(
-                1 for exp in self._cooldowns.values() if exp > time.monotonic()
-            )
+            self._expire_locked(time.monotonic())
+            active_cooldowns = len(self._cooldowns)
+            unattended_sessions = len(self._unanswered_streak)
             cache_size = len(self._decision_cache)
         evaluations = Counter(r["evaluation"] for r in rows if r["evaluation"])
         reasons = Counter(r["reason_code"] for r in rows if r["reason_code"])
@@ -751,6 +826,7 @@ class PermissionEscalationBuffer:
             "cache_hits": sum(1 for r in rows if r["cache_hit"]),
             "ast_verified_count": sum(1 for r in rows if r["ast_verified"]),
             "active_cooldowns": active_cooldowns,
+            "sessions_with_timeouts": unattended_sessions,
             "decision_cache_size": cache_size,
             "evaluations": dict(evaluations),
             "reason_codes": dict(reasons),

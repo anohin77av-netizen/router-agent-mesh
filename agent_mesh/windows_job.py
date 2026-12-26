@@ -374,10 +374,10 @@ class WindowsJobApi:
         return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
 
     def create_job_attribute_list(
-        self, job_handle: int, inherited: tuple[int, ...] = ()
+        self, job_handle: int, inherited: tuple[int, ...] = (), *, security: Any = None
     ) -> ctypes.Array[ctypes.c_char]:
         unique_handles = tuple(dict.fromkeys(h for h in inherited if not _is_invalid_handle(h)))
-        count = 2 if unique_handles else 1
+        count = (2 if unique_handles else 1) + int(security is not None)
         size = SIZE_T(0)
         self.kernel.InitializeProcThreadAttributeList(None, count, 0, ctypes.byref(size))
         err = self.get_error()
@@ -393,11 +393,14 @@ class WindowsJobApi:
             attributes.append(
                 (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, (HANDLE * len(unique_handles))(*unique_handles))
             )
+        if security is not None:
+            attributes.append((0x00020009, security))  # PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
         setattr(attr_buf, "_values", attributes)
         try:
             for attribute, value in attributes:
                 if not self.kernel.UpdateProcThreadAttribute(
-                    attr_buf, 0, attribute, value, ctypes.sizeof(value), None, None
+                    attr_buf, 0, attribute, ctypes.byref(value) if attribute == 0x00020009 else value,
+                    ctypes.sizeof(value), None, None
                 ):
                     self._raise("UpdateProcThreadAttribute")
         except Exception:
@@ -592,6 +595,7 @@ class WindowsJob:
         stdin_handle: int | None = None,
         stdout_handle: int | None = None,
         stderr_handle: int | None = None,
+        appcontainer: Any = None,
     ) -> OwnedProcess:
         if self._handle is None:
             raise RuntimeError("Job handle is closed")
@@ -648,11 +652,24 @@ class WindowsJob:
             si.StartupInfo.hStdOutput = resolve_stdio(stdout_handle, stdout_path, STD_OUTPUT_HANDLE)
             si.StartupInfo.hStdError = resolve_stdio(stderr_handle, stderr_path, STD_ERROR_HANDLE)
             unique_handles = tuple(owned_handles)
-            attr_buf = self._api.create_job_attribute_list(self._handle, unique_handles)
+            if appcontainer is None:
+                attr_buf = self._api.create_job_attribute_list(self._handle, unique_handles)
+            else:
+                from .windows_worker import image
+                if cwd is None or Path(cwd).resolve() != appcontainer.root:
+                    raise PermissionError("Container cwd mismatch")
+                executable = image(argv[0], appcontainer)
+                argv = [str(executable), *argv[1:]]
+                env = appcontainer.environment(executable)
+                attr_buf = self._api.create_job_attribute_list(
+                    self._handle, unique_handles, security=appcontainer.attribute(),
+                )
             si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
 
             # 4. Environment
             creation_flags = EXTENDED_STARTUPINFO_PRESENT
+            if appcontainer is not None:
+                creation_flags |= 0x4  # CREATE_SUSPENDED
             if env is not None:
                 creation_flags |= CREATE_UNICODE_ENVIRONMENT
                 if not env:
@@ -671,7 +688,7 @@ class WindowsJob:
 
             pi = PROCESS_INFORMATION()
             success = self._api.create_process(
-                None,
+                argv[0] if appcontainer is not None else None,
                 cmd_buf,
                 None,
                 None,
@@ -688,6 +705,12 @@ class WindowsJob:
             process_handle = int(pi.hProcess)
             thread_handle = int(pi.hThread)
 
+            if appcontainer is not None:
+                try:
+                    appcontainer.verify_and_resume(process_handle, thread_handle)
+                except BaseException:
+                    self.terminate(125)
+                    raise
             # Close thread handle immediately as per specification
             self._api.close_handle(thread_handle)
             thread_handle = None

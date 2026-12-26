@@ -1,9 +1,9 @@
 """Build script for Router Agent Mesh standalone release.
 
 Builds:
-1. Pure Python wheel (`router_agent_mesh-0.4.5-py3-none-any.whl`)
-2. Source distribution (`router_agent_mesh-0.4.5.tar.gz`)
-3. Allowlisted standalone source archive (`router-agent-mesh-0.4.5-source.zip`)
+1. Pure Python wheel (`router_agent_mesh-0.4.6-py3-none-any.whl`)
+2. Source distribution (`router_agent_mesh-0.4.6.tar.gz`)
+3. Allowlisted standalone source archive (`router-agent-mesh-0.4.6-source.zip`)
 
 Verifies:
 - Wheel contains ONLY `agent_mesh` files and `.dist-info` metadata.
@@ -76,6 +76,7 @@ REQUIRED_WHEEL_MODULES = (
     "agent_mesh/forum_export.py",
     "agent_mesh/forum_demo.py",
     "agent_mesh/platform_paths.py",
+    "agent_mesh/windows_worker.py",
     "agent_mesh/gui_assets/demo_fixture.json",
     "agent_mesh/qwen_detach_spawn.py",
     "agent_mesh/runtime_config.py",
@@ -138,6 +139,7 @@ ALLOWLIST_PATTERNS = (
     "CONTRIBUTING.md",
     "SECURITY.md",
     ".github/workflows/agent-mesh.yml",
+    ".github/workflows/publish.yml",
     "agent_mesh/*.py",
     "agent_mesh/contracts/*.py",
     "agent_mesh/gateway/*.py",
@@ -172,6 +174,7 @@ ALLOWLIST_PATTERNS = (
     "tests/product/*.py",
     "tests/product/**/*.py",
     "tests/product/gui_browser.spec.js",
+    "tests/product/permission_cases.json",
     "docs/agent_mesh/*.md",
     "docs/agent_mesh/**/*.md",
     "examples/agent_mesh/*",
@@ -427,6 +430,7 @@ REQUIRED_SOURCE_ENTRIES = (
     "agent_mesh/forum_export.py",
     "agent_mesh/forum_demo.py",
     "agent_mesh/platform_paths.py",
+    "agent_mesh/windows_worker.py",
     "agent_mesh/gui_assets/demo_fixture.json",
     "tests/product/test_forum_context.py",
     "tests/product/test_forum_export_demo.py",
@@ -434,6 +438,7 @@ REQUIRED_SOURCE_ENTRIES = (
     "tests/product/test_gui_server.py",
     "tests/product/test_gui_viewmodel.py",
     "tests/product/gui_browser.spec.js",
+    "tests/product/permission_cases.json",
     "scripts/acceptance/probe_mesh_gui.py",
     "scripts/acceptance/mesh_gui_browser_runner.cjs",
     "scripts/acceptance/gui_browser_tools/package.json",

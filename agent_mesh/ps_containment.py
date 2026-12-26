@@ -102,6 +102,7 @@ def _stage_ok(
     variables: set[str],
     *,
     allow_scratch_write: bool = False,
+    validate_temp: PathCheck,
 ) -> bool:
     without_literals = _LITERAL_RE.sub(" ", stage)
     # What is left must have no way to run, redirect, group, or interpolate inside double quotes.
@@ -124,7 +125,7 @@ def _stage_ok(
         scratch_ok = scratch_pipeline_stage_ok(
             tokens,
             base=base,
-            validate=validate,
+            validate=validate_temp,
             is_safe_temp_target=_is_safe_temp_target,
             allow_scratch_write=allow_scratch_write,
         )
@@ -148,25 +149,39 @@ def _stage_ok(
         if len(words) < 3 or not _ruff_args_readonly(words[2], args[3:]):
             return False
     is_pytest = head == "pytest" or (head in {"python", "python.exe"} and words[:2] == ["-m", "pytest"])
-    is_new_item = head == "new-item"
+    if head == "new-item":
+        # Only one destination. Free positional arguments are not part of this contract.
+        it = iter(args)
+        seen: set[str] = set()
+        for arg in it:
+            flag = arg.lower()
+            if flag in seen:
+                return False
+            seen.add(flag)
+            if flag == "-path":
+                path = _bare(next(it, ""))
+                if not _is_safe_temp_target(path) or validate_temp(path, base)[1]:
+                    return False
+            elif flag == "-itemtype":
+                if next(it, "").lower() != "directory":
+                    return False
+            elif flag != "-force":
+                return False
+        return {"-itemtype", "-path"} <= seen
+    if head == "remove-item":
+        # The first gate already restricts switches. Only a single literal target is valid.
+        paths = [_bare(arg) for arg in args if not arg.startswith("-")]
+        return len(paths) == 1 and not validate_temp(paths[0], base)[1]
     search = head in {"rg", "select-string"}
     pattern_pending = search and not any(w in {"-e", "--regexp", "-pattern"} for w in words)
     check_single = head in _SINGLE_SEG_VALIDATE_CMDS
     skip_next = False
     expect_basetemp = False
-    expect_new_item_path = False
-    saw_new_item_path = False
     for token in args:
         value = _bare(token)
         if expect_basetemp:
             expect_basetemp = False
-            if not _is_safe_temp_target(value) or not _path_ok(value, base, validate, check_single=True):
-                return False
-            continue
-        if expect_new_item_path:
-            expect_new_item_path = False
-            saw_new_item_path = True
-            if not _is_safe_temp_target(value) or not _path_ok(value, base, validate, check_single=True):
+            if not _is_safe_temp_target(value) or validate_temp(value, base)[1]:
                 return False
             continue
         if skip_next:
@@ -178,12 +193,9 @@ def _stage_ok(
                 continue
             if value.lower().startswith("--basetemp="):
                 bt_val = value.split("=", 1)[1]
-                if not _is_safe_temp_target(bt_val) or not _path_ok(bt_val, base, validate, check_single=True):
+                if not _is_safe_temp_target(bt_val) or validate_temp(bt_val, base)[1]:
                     return False
                 continue
-        if is_new_item and value.lower() == "-path":
-            expect_new_item_path = True
-            continue
         if search and value.lower() in {"-e", "--regexp", "-pattern", "-g", "--glob"}:
             skip_next = True
             continue
@@ -204,11 +216,7 @@ def _stage_ok(
             value = value.split(":", 1)[-1]  # revision:path, for example HEAD:src/app.py
         if head != "write-output" and not _path_ok(value, base, validate, check_single=check_single):
             return False
-    if expect_basetemp or expect_new_item_path:
-        return False
-    if is_new_item and not saw_new_item_path:
-        return False
-    return True
+    return not expect_basetemp
 
 
 def _foreach_body_contained(loop: re.Match[str], split_statements: Callable[[str], list[str]]) -> bool:
@@ -301,14 +309,18 @@ def pytest_override_ok(value: str, *, allow_empty_addopts: bool) -> bool:
 def script_stays_contained(
     script: str, base: Any, validate: PathCheck,
     split_statements: Callable[[str], list[str]], split_pipeline: Callable[[str], list[str]],
-    *, allow_scratch_write: bool = False,
+    *, allow_scratch_write: bool = False, validate_temp: PathCheck | None = None,
 ) -> bool:
+    if validate_temp is None:
+        validate_temp = validate
     variables: set[str] = set()
     for statement in split_statements(script.replace(_GUID, "GUID")):
         text = statement.strip()
         loop = _FOREACH_RE.match(text)
         if loop:
-            if not _foreach_body_contained(loop, split_statements):
+            if not _foreach_body_contained(loop, split_statements) or any(
+                validate_temp(_bare(item), base)[1] for item in loop.group("items").split(",") if item.strip()
+            ):
                 return False
             continue
         env = _ENV_ASSIGN_RE.match(text)
@@ -320,7 +332,7 @@ def script_stays_contained(
             new_dir = _NEW_DIR_RE.match(value)
             if new_dir:
                 value = new_dir.group("path")
-                if not _is_safe_temp_target(value) or not _path_ok(_bare(value), base, validate, check_single=True):
+                if not _is_safe_temp_target(value) or validate_temp(_bare(value), base)[1]:
                     return False
                 continue
             if not (_LITERAL_RE.fullmatch(value) or re.fullmatch(_ENV, value, re.IGNORECASE)):
@@ -341,7 +353,8 @@ def script_stays_contained(
             continue
         stages = split_pipeline(text)
         if not stages or not all(
-            _stage_ok(stage, base, validate, variables, allow_scratch_write=allow_scratch_write)
+            _stage_ok(stage, base, validate, variables, allow_scratch_write=allow_scratch_write,
+                      validate_temp=validate_temp)
             for stage in stages
         ):
             return False

@@ -1004,6 +1004,7 @@ class JsonRpcRouterMixin:
         *,
         stdin_bytes: bytes | None = None,
         execution_claimed: bool = False,
+        profile_id: str | None = None,
     ) -> Any:
         lock = self._stop_locks.get(task_id) or threading.Lock()
         event = None
@@ -1069,6 +1070,8 @@ class JsonRpcRouterMixin:
                 kwargs["stdin_bytes"] = stdin_bytes
             elif len(stdin_bytes) > 0:
                 raise QwenTransportError("supervisor.execute does not support required stdin_bytes")
+        if profile_id and (has_var_kw or "profile_id" in parameters):
+            kwargs["profile_id"] = profile_id
         return self.supervisor.execute(list(argv), **kwargs)
 
     def _stop_verification(

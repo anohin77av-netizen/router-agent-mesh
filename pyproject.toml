@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "router-agent-mesh"
-version = "0.4.5"
+version = "0.4.6"
 description = "Local authenticated CLI orchestration with explicit process-lifecycle evidence"
 readme = "docs/agent_mesh/README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Router Agent Mesh contributors" }]
-keywords = ["agents", "cli", "mcp", "orchestration", "windows"]
+keywords = ["agents", "cli", "mcp", "orchestration", "windows", "linux", "posix"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",

@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [ master, main, mcp ]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -32,6 +33,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip "setuptools>=77.0"
           python -m pip install ".[dev]"
+
+      - name: Require live PowerShell parser on Windows
+        shell: pwsh
+        run: |
+          Get-Command pwsh -ErrorAction Stop
+          python -c "from agent_mesh.permission_buffer import get_default_ast_buffer as parser; assert parser().verify_equivalence('git status', 'git status')"
 
       - name: Run product test suite
         run: |
@@ -71,15 +78,19 @@ jobs:
 
   test-posix:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: "pip"
 
       - name: Install package and development tools
@@ -96,4 +107,28 @@ jobs:
 
       - name: Run product test suite (tests marked windows_only are skipped)
         run: |
-          python -m pytest -c pyproject.toml tests/product -v -ra
+          python -m pytest -c pyproject.toml tests/product -v -ra --junitxml=artifacts/mesh_ci/pytest-posix.xml
+
+      - name: Build distribution packages
+        run: |
+          python scripts/build_mesh_release.py --output-dir dist/ci-proposal
+
+      - name: Install exact wheel outside repository imports
+        run: |
+          shopt -s nullglob
+          python -m venv "$RUNNER_TEMP/mesh-clean-install"
+          BIN="$RUNNER_TEMP/mesh-clean-install/bin"
+          wheels=(dist/ci-proposal/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then echo "Expected a unique wheel"; exit 1; fi
+          "$BIN/python" -I -m pip install "${wheels[0]}"
+          "$BIN/python" -I scripts/verify_mesh_install.py
+
+      - name: Preserve test results and release proposal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesh-linux-py${{ matrix.python-version }}
+          path: |
+            artifacts/mesh_ci/pytest-posix.xml
+            dist/ci-proposal/*
+          if-no-files-found: warn

@@ -86,13 +86,17 @@ class GuardianControlServer:
         cancel_grace_s: float = 5.0,
         max_spool_bytes: int = 64 * 1024 * 1024,
         nonce: str | None = None,
+        profile_id: str = "",
+        appcontainer: Any = None,
     ) -> None:
         self.session_id = session_id
         self.run_dir = Path(run_dir).resolve()
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.argv = list(argv)
         self.cwd = Path(cwd).resolve() if cwd else self.run_dir
-        self.env = worker_env(dict(env if env is not None else os.environ))
+        self._appcontainer = appcontainer
+        self.env = worker_env(dict(env if env is not None else os.environ),
+                              profile_id=profile_id, ambient=env is None)
 
         self.session_budget_s = float(session_budget_s)
         self.turn_budget_s = float(turn_budget_s)
@@ -187,6 +191,7 @@ class GuardianControlServer:
                     stdin_handle=handles[0],
                     stdout_handle=handles[1],
                     stderr_handle=handles[2],
+                    **({"appcontainer": self._appcontainer} if self._appcontainer is not None else {}),
                 )
             except BaseException:
                 for attr in ("stdin_w", "stdout_r", "stderr_r"):

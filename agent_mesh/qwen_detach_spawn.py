@@ -73,7 +73,8 @@ def _wait(root: Path) -> int:
     if not __package__:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from agent_mesh.guardian import worker_env
-    env = {} if cfg.get("clean_env") is True else worker_env(dict(os.environ))
+    profile_id = str(cfg.get("profile_id") or "")
+    env = {} if cfg.get("clean_env") is True else worker_env(dict(os.environ), profile_id=profile_id)
     for key in cfg.get("drop_env") or []:
         env.pop(str(key), None)
     for key, value in (cfg.get("env") or {}).items():
@@ -91,7 +92,7 @@ def _wait(root: Path) -> int:
             proc = subprocess.Popen(
                 argv,
                 cwd=cfg.get("cwd") or None,
-                env=worker_env(env),
+                env=worker_env(env, profile_id=profile_id, ambient=False),
                 stdin=stdin_ctx if stdin_ctx is not None else subprocess.DEVNULL,
                 stdout=stdout,
                 stderr=stderr,

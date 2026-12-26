@@ -45,7 +45,7 @@ from .acp_client import (
 from .ps_containment import (
     _foreach_body_contained, _ruff_args_readonly, pytest_override_ok, script_stays_contained, script_view,
 )
-from .permission_buffer import scratch_pipeline_stage_ok, smart_script_view
+from .permission_buffer import _permission_metrics, scratch_pipeline_stage_ok, smart_script_view
 from .governance_constants import BLOCKED_NESTED_CLIS
 from .session_modes import (
     PROFILE_SESSION_CAPABILITIES,
@@ -496,6 +496,8 @@ class PermissionDecision:
     action: Literal["allow_once", "reject_once", "escalate"]
     reason: str
     requires_mk3_slot: bool = False
+    # Only a successful static script decision with no filesystem lookups may be reused.
+    cacheable: bool = field(default=False, compare=False, repr=False)
 
 
 _SAFE_TEMP_DIR_RE = re.compile(
@@ -849,7 +851,11 @@ def evaluate_acp_permission(
                    or relative.casefold().startswith(pattern.rstrip("/").casefold() + "/")
                    for pattern in scope)
 
+    checked_path = False
+
     def validate_path(value: str, base: Path = root) -> tuple[str, PermissionDecision | None]:
+        nonlocal checked_path
+        checked_path = True
         path = value.replace("\\", "/")
         if re.search(r"(?i)(?:^|/)(?:\.env(?:\.[^/]*)?|(?:gateway_)?tokens\.json)(?:[:/]|$)|(?:%localappdata%|appdata/local)/router_", path):
             return "", PermissionDecision("reject_once", "Protected credential path")
@@ -868,6 +874,44 @@ def evaluate_acp_permission(
         if in_scope(rel, forbidden_change_scope):
             return "", PermissionDecision("reject_once", "Forbidden scope")
         return rel, None
+
+    def validate_temp(value: str, base: Path) -> tuple[str, PermissionDecision | None]:
+        # A temporary name is an additional constraint, never an implicit grant.
+        from fnmatch import fnmatchcase
+
+        raw = value.replace("\\", "/")
+        if not _is_safe_temp_target(raw) or any(
+            part in ("", ".", "..") or re.fullmatch(
+                r"(?i)(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?", part
+            ) for part in raw.split("/")
+        ):
+            return "", unknown
+        rel, denied = validate_path(raw, base)
+        if denied:
+            return "", denied
+        # Reject redirected targets even when a link points back into this workspace.
+        target = base / raw
+        if target != root / rel:
+            return "", unknown
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return "", unknown
+        else:
+            import stat
+
+            if not (stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+                return "", unknown
+        for pattern in allowed_change_scope:
+            scope = pattern.replace("\\", "/").rstrip("/")
+            path = rel
+            if os.name == "nt":
+                path, scope = path.casefold(), scope.casefold()
+            if scope and (fnmatchcase(path, scope) or path.startswith(scope + "/")):
+                return rel, None
+        return "", unknown
 
     locations = tool.get("locations", [])
     if not isinstance(locations, list):
@@ -951,10 +995,18 @@ def evaluate_acp_permission(
                 was_wrapped and not args and isinstance(inputs["command"], str)
                 and re.fullmatch(_ps_prefix_re + r"\"[^\"$`]*\"\s*", command) is not None
             )
-            if script_policy not in ("balanced", "strict", "smart"):
+            if script_policy not in ("balanced", "strict", "smart", "native"):
                 return PermissionDecision("escalate", "Unknown script policy")
-            if script_policy == "smart":
-                view, ast_verified = smart_script_view(inner_cmd, powershell=(is_ps_single or is_ps_double))
+            if script_policy in ("smart", "native"):
+                explicit_ps = is_ps_single or is_ps_double
+                require_ast = script_policy == "native" or bool(
+                    re.search(
+                        r"(?i)\b(?:Out-File|Tee-Object|New-Item|Remove-Item|foreach)\b|\$\(|--basetemp", inner_cmd
+                    )
+                )
+                view, ast_verified = smart_script_view(
+                    inner_cmd, powershell=explicit_ps, require_ast=require_ast,
+                )
             else:
                 view = script_view(
                     inner_cmd,
@@ -965,12 +1017,10 @@ def evaluate_acp_permission(
             if view is None:
                 return PermissionDecision("escalate", "Ambiguous shell syntax")
             if ast_verified:
-                from .acp_client_tools import _permission_metrics
-
                 _metrics = _permission_metrics.get()
                 if _metrics is not None:
                     _metrics["ast_verified"] = True
-            allow_scratch = script_policy == "smart"
+            allow_scratch = script_policy in ("smart", "native")
             safe_script, uses_pytest = _is_safe_worktree_script(
                 view, effective_base, validate_path,
                 allow_empty_addopts=(script_policy in ("balanced", "smart") and allow_empty_addopts is True),
@@ -980,9 +1030,11 @@ def evaluate_acp_permission(
             # cmd.exe expands %VAR% before the command runs, so its scripts with % go to review.
             if safe_script and script_stays_contained(
                 view, effective_base, validate_path, _split_ps_statements, _split_ps_pipeline,
-                allow_scratch_write=allow_scratch,
+                allow_scratch_write=allow_scratch, validate_temp=validate_temp,
             ) and not ("%" in inner_cmd and re.match(r"(?i)^\W*(?:\S*[\\/])?cmd(?:\.exe)?\b", command)):
-                return PermissionDecision("allow_once", "Safe worktree verification script", uses_pytest)
+                return PermissionDecision(
+                    "allow_once", "Safe worktree verification script", uses_pytest, cacheable=not checked_path,
+                )
 
         if tokens[:2] == ["python", "-m"]:
             tokens = tokens[2:]
@@ -1607,6 +1659,7 @@ class AcpContractGuard:
             if rw_digest == req.pool_key.policy_digest
             else replace(req.pool_key, policy_digest=rw_digest)
         )
+        eff_key = replace(eff_key, canonical_workspace=str(resolved_ws))
         eff_req = replace(req, workspace=resolved_ws, pool_key=eff_key)
         return self._execute_turn_impl(
             eff_req,
@@ -1760,6 +1813,9 @@ class AcpContractGuard:
         active_sid: str | None = None
         restore_method: str | None = None
         pre_cancelled = False
+        write_tree_verified = False
+        stop_reason = "cancel_unconfirmed"
+        prompt_res: dict[str, Any] = {}
         active_turn_cleared = False
 
         # AcpSessionPool.acquire() serializes turns via turn_lock; no anomaly gate runs inside.
@@ -2114,11 +2170,20 @@ class AcpContractGuard:
                     stop_reason not in {"end_turn", "canceled", "cancelled"}
                     or not active_turn_cleared
                 )
+                if allow_worktree_write and (
+                    breach or stop_reason in {"canceled", "cancelled", "cancel_unconfirmed", "timeout"}
+                    or (cancel_event is not None and cancel_event.is_set())
+                ):
+                    # Retire this exact slot while still holding its turn lock.
+                    if cancel_event is not None and cancel_event.is_set():
+                        stop_reason = "cancelled"
+                    raise UnconfirmedTurnError()
                 if stall_unconfirmed or stop_reason == "cancel_unconfirmed" or (
                     "result" in turn_receipt and raw_res is None
                 ):
                     raise UnconfirmedTurnError()
-        except UnconfirmedTurnError:
+        except UnconfirmedTurnError as exc:
+            write_tree_verified = allow_worktree_write and exc.tree_verified
             # The pool has handled teardown. Preserve the structured turn receipt.
             if breach:
                 stop_reason = "cancel_unconfirmed"
@@ -2144,7 +2209,8 @@ class AcpContractGuard:
         # Contour 2 (Post-run Egress): STRICTLY OUTSIDE AcpSessionPool locks
         # ------------------------------------------------------------------
         if breach:
-            confirmed = stop_reason in {"canceled", "cancelled", "end_turn"}
+            confirmed = (write_tree_verified if allow_worktree_write
+                         else stop_reason in {"canceled", "cancelled", "end_turn"})
             with self._lock:
                 self._trace_entries.append({"ok": False, "session_id": active_sid,
                                             "correlation_id": req.correlation_id, "stop_reason": breach,
@@ -2254,6 +2320,11 @@ class AcpContractGuard:
                 cleanup_state = "NOT_APPLICABLE"
                 complete_tree = True
                 stop_confirmed = True
+        elif allow_worktree_write and stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}:
+            ok = False
+            complete_tree = stop_confirmed = write_tree_verified
+            cleanup_state = "verified" if write_tree_verified else "unknown"
+            stop_reason = "cancelled" if write_tree_verified else "cancel_unconfirmed"
         elif stop_reason in {"canceled", "cancelled"}:
             ok = False
             cleanup_state = "NOT_APPLICABLE" if pre_cancelled else "PENDING"

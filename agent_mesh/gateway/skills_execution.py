@@ -189,6 +189,7 @@ class SkillsExecutionMixin:
                 deadline_s,
                 stdin_bytes=stdin_bytes,
                 execution_claimed=raw_exec_claimed,
+                profile_id=agent,
             )
             out = res.to_a2a_dict(cwd=work_dir, elapsed_s=time.monotonic() - t0)
             if isinstance(out.get("stdout"), str):

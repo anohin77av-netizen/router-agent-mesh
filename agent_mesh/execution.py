@@ -103,7 +103,7 @@ class ExecutionManager:
                 extra_env: Mapping[str, str] | None = None, drop_env: Sequence[str] | None = None,
                 attempt: dict[str, Any] | None = None, stdin_bytes: bytes | None = None,
                 sandbox_policy: WindowsSandboxPolicy | None = None, isolated: bool = False,
-                clean_env: bool = False) -> QwenTransportResult:
+                clean_env: bool = False, profile_id: str | None = None) -> QwenTransportResult:
         from .launch_policy import check_launch, isolate
         check_launch(isolated=isolated)
         if os.name == "posix":
@@ -166,6 +166,8 @@ class ExecutionManager:
                **({"stdin_file": stdin_file} if stdin_file is not None else {})}
         if isolated or clean_env:
             cfg["clean_env"] = True
+        if profile_id and not isolated:
+            cfg["profile_id"] = str(profile_id)
         if spec is not None:
             from dataclasses import asdict
             cfg["job_limits"] = asdict(spec.job_limits)

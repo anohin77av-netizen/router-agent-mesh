@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.4.6
+
+- Test clean wheel installs on Linux and Windows with Python 3.11 and 3.12. Gate PyPI publishing on CI and a matching version tag.
+
+- Include 21D bounded permission history, scratch scope checks, recovery and local timing.
+- Separate ambient credentials by ACP profile. Retire canceled writers with pool cleanup evidence.
+- Bind StageKit exemptions to gateway profiles and add typed PowerShell command checks.
+- Add an opt-in Windows AppContainer pilot for disposable workers and isolated pytest.
+- Extend worker access diagnostics for linked trees, operator profiles and private files.
+
 - Guard trusted checkers with a minimal environment and supervised cleanup. Detect changed roots before dispatch.
 - Add an optional Linux direct execution mode with an empty isolated workspace and deny unsupported strict routes.
 - Version the forum, lease and stage digest schemas. Guard verification on old clients and support offline SQLite snapshots.

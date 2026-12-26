@@ -14,9 +14,9 @@ Implements client-side callbacks invoked by external ACP agents:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from contextvars import ContextVar
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,13 +29,10 @@ from typing import Any
 from agent_mesh.governance_constants import BLOCKED_NESTED_CLIS
 from .permission_buffer import (
     PermissionEscalationBuffer,
+    _permission_metrics as _permission_metrics,
     classify_reason_code,
     compute_effect_digest,
 )
-
-
-# Scoped to one callback, never populated from agent-controlled request metadata.
-_permission_metrics: ContextVar[dict[str, Any] | None] = ContextVar("permission_metrics", default=None)
 
 
 def _extract_auto_review(params: dict[str, Any]) -> dict[str, Any] | None:
@@ -639,11 +636,12 @@ class AcpClientTools:
                 started = time.monotonic()
                 decision: Any = None
                 cache_key: tuple[Any, ...] | None = None
-                if self.permission_evaluator is None and structured and buffer_enabled:
+                if (self.permission_evaluator is None and structured and buffer_enabled
+                        and isinstance(effect.get("rawInput"), dict) and shell):
                     with self._lock:
                         write_gen = self._write_generation
                     cache_key = (
-                        str(self.workspace),
+                        context, str(self.workspace),
                         tuple(self.allowed_change_scope),
                         policy_mode,
                         self.permission_policy.get("allow_empty_addopts") is True,
@@ -664,7 +662,9 @@ class AcpClientTools:
                         ast_verified = metrics.get("ast_verified") is True
                         if prev_ast_flag and not ast_verified:
                             metrics["ast_verified"] = prev_ast_flag
-                    if cache_key is not None and decision is not None:
+                    # Never memoize review, transient parser failure, or mutable filesystem state.
+                    if (cache_key is not None and getattr(decision, "cacheable", False)
+                            and decision.action == "allow_once"):
                         self.permission_buffer.put_cached_decision(cache_key, (decision, ast_verified))
                 elif metrics is not None and ast_verified:
                     metrics["ast_verified"] = True
@@ -715,6 +715,11 @@ class AcpClientTools:
                 if buffer_enabled
                 else base_timeout_s
             )
+            if not math.isfinite(timeout_s) or timeout_s <= 0 or not math.isfinite(cooldown_s):
+                _record_buf("invalid_timeout")
+                if metrics is not None:
+                    metrics["review"] = "invalid_timeout"
+                return finish(dict(cancelled))
             review_started = time.monotonic()
             if metrics is not None:
                 metrics["_review_start"] = review_started
@@ -724,11 +729,23 @@ class AcpClientTools:
                 operation=operation, options=options, timeout_s=timeout_s,
             )
             deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
+
+            def _finish_review(result: str) -> None:
+                if metrics is not None:
+                    metrics["review_result"] = result
+                _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
+
+            poll_s = 0.05
+            while True:
                 with self._lock:
                     if (self.owner_key, self.active_session_id, self.active_turn_id, self.active_task_id) != context:
-                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
+                        _finish_review("context_changed")
                         return finish(dict(cancelled))
+                # One last read picks up a resolution committed between polls. TaskService
+                # enforces its own expiry in the same transaction as the decision.
+                at_deadline = time.monotonic() >= deadline
+                if at_deadline:
+                    self.task_service.check_expired_permissions()
                 current_perm = self.task_service.get_permission(perm["permission_id"])
                 if current_perm:
                     status = current_perm.get("status")
@@ -737,7 +754,7 @@ class AcpClientTools:
                             self.permission_buffer.record_operator_resolution(
                                 context[0], session_key, effect_digest
                             )
-                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
+                        _finish_review("resolved")
                         selected_id = current_perm.get("selected_option_id")
                         if legacy:
                             return finish(selected_id if selected_id in {"approve_once", "deny"} else "deny")
@@ -745,22 +762,20 @@ class AcpClientTools:
                             return finish(dict(cancelled))
                         return finish({"outcome": "selected", "optionId": selected_id})
                     if status == "expired":
-                        if buffer_enabled:
-                            self.permission_buffer.record_unanswered_timeout(
-                                context[0], session_key, effect_digest, cooldown_s=cooldown_s
-                            )
-                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
-                        return finish(dict(cancelled))
+                        break
                     if status == "cancelled":
-                        _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
+                        _finish_review("cancelled")
                         return finish(dict(cancelled))
-                time.sleep(0.05)
-            self.task_service.check_expired_permissions()
+                if at_deadline:
+                    break
+                time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+                # Keep fast human responses snappy while reducing idle SQLite polling.
+                poll_s = min(0.2, poll_s * 1.15)
             if buffer_enabled:
                 self.permission_buffer.record_unanswered_timeout(
                     context[0], session_key, effect_digest, cooldown_s=cooldown_s
                 )
-            _record_buf("requested", review_ms=round((time.monotonic() - review_started) * 1000, 3))
+            _finish_review("expired")
             return finish(dict(cancelled))
         except Exception:
             # A failed request must not become a reusable pending grant.

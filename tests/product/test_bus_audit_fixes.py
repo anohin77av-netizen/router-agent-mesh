@@ -169,6 +169,10 @@ def test_stage_kit_is_exempt_matches_acp_worker_ids(tmp_path: Path):
     )
     assert policy.is_exempt("codex") is True
     assert policy.is_exempt("codex_acp") is True
+    assert not policy.is_exempt("acp-codex_acp-task123")
+    assert not policy.is_exempt("acp-grok-review1")
+    policy.bind_worker_profile("acp-codex_acp-task123", "codex_acp")
+    policy.bind_worker_profile("acp-grok-review1", "grok_acp")
     assert policy.is_exempt("acp-codex_acp-task123") is True
     assert policy.is_exempt("acp-grok-review1") is True
     assert policy.is_exempt("grok_acp") is True

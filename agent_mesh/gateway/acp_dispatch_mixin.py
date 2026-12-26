@@ -218,6 +218,7 @@ class AcpDispatchMixin:
         workspace: str | None = None,
         board_mcp: bool = True,
         read_tools_mcp: bool = False,
+        profile_binding: str = "",
     ) -> dict[str, Any]:
         if not self.gateway_url:
             raise ValueError("gateway_url is not configured for worker MCP")
@@ -239,6 +240,9 @@ class AcpDispatchMixin:
                 )
                 write_private_file(token_path, tok)
                 self._acp_worker_tokens[worker_owner_id] = (tok, token_path)
+            policy = getattr(getattr(self, "contract_hook", None), "stage_kit_policy", None)
+            if callable(getattr(policy, "bind_worker_profile", None)):
+                policy.bind_worker_profile(worker_owner_id, profile_binding)
         server_name = "router-bus-board" if board_mcp else "router-bus-read"
         args = [
             "-B",
@@ -465,6 +469,7 @@ class AcpDispatchMixin:
                         workspace=request["cwd"],
                         board_mcp=want_board,
                         read_tools_mcp=want_read,
+                        profile_binding="" if norm["fallback_profiles"] else norm["profile_id"],
                     )
                 ]
         dispatch = self._resolve_acp_dispatcher()
@@ -557,6 +562,11 @@ class AcpDispatchMixin:
             "cleanup_state": cleanup_state,
             "outcome": outcome,
         }
+        if not norm["read_only"] and raw_stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}:
+            if not (raw_complete is True and raw_cleanup == "verified" and stop_confirmed is True):
+                stop_confirmed = False
+                exec_block.update(stop_confirmed=False, complete_tree=False, cleanup_state="unknown",
+                                  reason="cancel_unconfirmed", outcome="canceled")
         if stop_confirmed is True and raw_stop_reason in {"canceled", "cancelled"}:
             exec_block["stop_confirmed"] = True
             exec_block["reason"] = raw_stop_reason
@@ -612,7 +622,10 @@ class AcpDispatchMixin:
                     or raw_exec.get("reason") in {"canceled", "cancelled"}
                 )
             )
-            if cur.get("cancel_requested"):
+            if raw_exec.get("reason") == "cancel_unconfirmed":
+                state = "cancel_unconfirmed"
+                require_cleanup_proof = True
+            elif cur.get("cancel_requested"):
                 state = "canceled" if (cur.get("stop_confirmed") or coop_canceled) else "cancel_unconfirmed"
                 if isinstance(result_data.get("execution"), dict):
                     result_data["execution"] = {**result_data["execution"], "outcome": "canceled"}

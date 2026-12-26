@@ -106,6 +106,8 @@ class BackpressureError(Exception):
 class UnconfirmedTurnError(Exception):
     """Signal that a pooled client must be closed before another turn."""
 
+    tree_verified: bool = False
+
 
 @dataclass
 class PooledSessionSlot:
@@ -119,6 +121,7 @@ class PooledSessionSlot:
     queue_size: int = 0
     created_at: float = field(default_factory=time.time)
     last_idle_at: float = field(default_factory=time.time)
+    require_empty_tree: bool = False
 
 
 class AcpSessionPool:
@@ -251,6 +254,9 @@ class AcpSessionPool:
             if not isinstance(receipt, dict) or not (
                 str(receipt.get("cleanup_state") or "").lower() == "verified"
                 and receipt.get("complete_tree") is True
+                and receipt.get("stop_confirmed", True) is True
+                and (receipt.get("active_processes") is None and not rec.slot.require_empty_tree
+                     or type(receipt.get("active_processes")) is int and receipt["active_processes"] == 0)
             ):
                 raise RuntimeError("client cleanup is not positively verified")
             with self._lock:
@@ -386,6 +392,14 @@ class AcpSessionPool:
                     raise RuntimeError(
                         f"Session key is quarantined after unverified cleanup (STOP_UNKNOWN): {key}"
                     )
+                # A profile/owner change must not bypass a pending writer teardown.
+                if "rw" in key.policy_digest.split(":") and any(
+                    r.state in (ClientOwnershipState.CLOSING, ClientOwnershipState.QUARANTINED)
+                    and "rw" in r.slot.key.policy_digest.split(":")
+                    and Path(r.slot.key.canonical_workspace) == Path(key.canonical_workspace)
+                    for r in self._owned_clients.values()
+                ):
+                    raise RuntimeError("STOP_UNKNOWN: writer workspace is quarantined")
                 existing = self._slots.get(key)
                 if existing is None or existing.state in (PooledSessionState.DEAD, PooledSessionState.QUARANTINED, PooledSessionState.DRAINING):
                     if time.monotonic() >= deadline:
@@ -657,7 +671,7 @@ class AcpSessionPool:
                     if isinstance(getattr(slot.client, "active_turn_id", None), str):
                         unresolved_turn = True
                         raise UnconfirmedTurnError()
-            except BaseException:
+            except BaseException as turn_error:
                 if not entered_turn:
                     raise
                 should_close_turn = False
@@ -666,18 +680,21 @@ class AcpSessionPool:
                     slot.state = PooledSessionState.DEAD
                     if self._slots.get(key) is slot:
                         del self._slots[key]
+                    slot.require_empty_tree = "rw" in slot.key.policy_digest.split(":")
                     rec_turn = slot.ownership_record
                     if rec_turn is not None:
                         should_close_turn = self._begin_close_locked(rec_turn)
                 # The failed turn's client is marked CLOSING before releasing _lock, then closed outside _lock.
+                verified = False
                 if rec_turn is not None and should_close_turn:
-                    if not self._execute_close(rec_turn):
-                        with self._lock:
-                            slot.state = PooledSessionState.QUARANTINED
+                    verified = self._execute_close(rec_turn)
                 elif rec_turn is None:
-                    if not self._close_client(slot, slot.client):
-                        with self._lock:
-                            slot.state = PooledSessionState.QUARANTINED
+                    verified = self._close_client(slot, slot.client)
+                if not verified:
+                    with self._lock:
+                        slot.state = PooledSessionState.QUARANTINED
+                if isinstance(turn_error, UnconfirmedTurnError):
+                    turn_error.tree_verified = verified
                 if not unresolved_turn:
                     raise
             finally:

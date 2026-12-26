@@ -686,11 +686,11 @@ class HandoffRunnerMixin:
                 "extra_env": {"ROUTER_V6_DELEGATION_DEPTH": "1", "MESH_LEAF": "1"},
                 "attempt": attempt,
             }
-            if (
-                stdin_bytes is not None
-                and "stdin_bytes" in inspect.signature(self.execution_manager.execute).parameters
-            ):
+            exec_params = inspect.signature(self.execution_manager.execute).parameters
+            if stdin_bytes is not None and "stdin_bytes" in exec_params:
                 exec_kwargs["stdin_bytes"] = stdin_bytes
+            if agent and "profile_id" in exec_params:
+                exec_kwargs["profile_id"] = agent
             res = self.execution_manager.execute(argv, **exec_kwargs)
             cli_exit = res.exit_code
             ex = dict(res.execution or {})

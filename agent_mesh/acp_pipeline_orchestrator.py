@@ -210,6 +210,11 @@ class WarmAcpDispatcher:
             "outcome": "canceled" if is_canceled else ("completed" if env_status == "ok" else "failed"),
         }
         if is_canceled:
+            if not request.get("read_only", True):
+                verified = (raw_stop_confirmed is True and env.get("complete_tree") is True
+                            and env.get("cleanup_state") == "verified")
+                exec_block.update(complete_tree=verified, cleanup_state="verified" if verified else "unknown")
+                raw_stop_confirmed = verified
             if stop_reason in {"canceled", "cancelled"}:
                 exec_block["reason"] = stop_reason
             if raw_stop_confirmed is True and stop_reason in {"canceled", "cancelled"}:
@@ -353,19 +358,24 @@ class WarmAcpDispatcher:
                     **_process_started_kwargs(execute, on_process_started),
                 )
             except AcpStallError as exc:
-                if not exc.stop_confirmed or attempt >= min(retry_budget, len(profiles) - 1):
+                if (not exc.stop_confirmed or (cancel_event is not None and cancel_event.is_set())
+                        or attempt >= min(retry_budget, len(profiles) - 1)):
                     raise
                 continue
             finally:
                 if self.pool_publisher is not None:
                     self.pool_publisher.publish_once()
             if (
-                result.stop_reason in {"canceled", "cancelled"}
-                and cancel_event is not None
-                and cancel_event.is_set()
+                result.stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}
+                and (not read_only or (cancel_event is not None and cancel_event.is_set()))
             ):
-                confirmed = bool(result.stop_confirmed)
+                confirmed = result.stop_confirmed is True
+                if not read_only:
+                    confirmed = (confirmed and result.complete_tree is True
+                                 and str(result.cleanup_state).lower() == "verified")
                 return {
+                    "complete_tree": confirmed and not read_only,
+                    "cleanup_state": "verified" if confirmed and not read_only else "unknown",
                     "status": "canceled",
                     "summary": "ACP turn canceled",
                     "files_modified": [],

@@ -97,6 +97,7 @@ class AcpClient:
         allowed_change_scope: Sequence[str] = (),
         clean_read_only: bool = False,
     ) -> None:
+        self._container_root = os.getenv("MESH_ACP_CONTAINER_ROOT")
         self.profile = profile
         self.run_dir = Path(run_dir).resolve()
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -182,12 +183,27 @@ class AcpClient:
         """Spawns CLI inside GuardianControl and initializes IPC."""
         from agent_mesh.launch_policy import check_launch
         check_launch()
+        if self._container_root != os.getenv("MESH_ACP_CONTAINER_ROOT"):
+            raise PermissionError("ACP isolation changed, restart the pool")
+        box = None
+        if self._container_root is not None:
+            import sys
+            from .windows_worker import load, run as run_container
+            if not self._allow_write or not Path(self._container_root).is_absolute():
+                raise PermissionError("Dedicated writable ACP container required")
+            box = load(Path(self._container_root), self.profile.id)
+            if box.root != self.workspace or self.run_dir.is_relative_to(box.root):
+                raise PermissionError("Invalid container workspace or private state")
         if self.server is not None:
             return
 
+        if box is not None:
+            runtime = os.environ.get("MESH_ACP_PROBE_PYTHON", sys.executable)
+            if run_container(box, runtime, probe=True, timeout=15, report=False):
+                raise PermissionError("AppContainer preflight failed")
         session_id = f"acp_sess_{secrets.token_hex(10)}"
         from .guardian import worker_env
-        child_env = worker_env(dict(os.environ))
+        child_env = worker_env(dict(os.environ), profile_id=self.profile.id)
         _ci_norm_keys = {"CODEX_CONFIG", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_PROJECT_DIR"}
         for key, value in self.profile.env_overrides.items():
             key_upper = key.upper()
@@ -260,7 +276,9 @@ class AcpClient:
             run_dir=self.run_dir,
             argv=effective_argv,
             cwd=self.workspace,
-            env=worker_env(child_env),
+            env={} if box else worker_env(child_env, profile_id=self.profile.id, ambient=False),
+            **({"appcontainer": box} if box else {}),
+            profile_id=self.profile.id,
             session_budget_s=self.session_budget_s,
             turn_budget_s=self.turn_budget_s,
         )
@@ -500,7 +518,10 @@ class AcpClient:
                 return resp
             finally:
                 _permission_metrics.reset(token)
-        if self._native_read_only and request.get("method") == "fs/write_text_file":
+        if self._container_root is not None and str(request.get("method")).startswith(("fs/", "terminal/")):
+            resp = {"jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32001, "message": "Host callbacks unavailable in AppContainer"}}
+        elif self._native_read_only and request.get("method") == "fs/write_text_file":
             resp = {
                 "jsonrpc": "2.0",
                 "id": request["id"],
@@ -723,6 +744,8 @@ class AcpClient:
     def _prepare_session_mcp_servers(
         self, mcp_servers: list[dict[str, Any]] | None
     ) -> list[dict[str, Any]]:
+        if self._container_root is not None and mcp_servers:
+            raise PermissionError("Host MCP bridges disabled for AppContainer workers")
         if not mcp_servers:
             return []
         servers = [dict(item) for item in mcp_servers]

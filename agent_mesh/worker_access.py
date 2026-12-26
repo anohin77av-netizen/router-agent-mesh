@@ -10,8 +10,11 @@ from pathlib import Path
 from .allowed_roots import get_allowed_roots_file
 
 
-def _can_change(path: Path) -> bool:
+def _can_change(path: Path, *, rights_override: list[int] | None = None) -> bool:
     if sys.platform != "win32":
+        if rights_override is not None:
+            return os.access(path, os.R_OK if rights_override == [1] else os.W_OK,
+                             effective_ids=os.access in os.supports_effective_ids)
         return path.stat().st_uid == os.geteuid() or os.access(
             path, os.W_OK, effective_ids=os.access in os.supports_effective_ids)
     import ctypes
@@ -29,7 +32,7 @@ def _can_change(path: Path) -> bool:
     rights = [0x2, 0x4, 0x10000, 0x40000, 0x80000]  # write, append, delete, change ACL, change owner
     if path.is_dir():
         rights.append(0x40)  # FILE_DELETE_CHILD
-    for right in rights:
+    for right in rights_override if rights_override is not None else rights:
         handle = create(str(path), right, 7, None, 3, 0x02000000, None)
         if handle != wintypes.HANDLE(-1).value:
             close(handle)
@@ -68,15 +71,67 @@ def inspect(workspace: Path, state: Path, roots: Path) -> dict[str, str]:
     return results
 
 
+def _probe(path: Path, rights: list[int] | None = None) -> str:
+    try:
+        if path.resolve(strict=True) != path.absolute() or path.is_symlink():
+            return "unknown"
+        return "accessible" if _can_change(path, rights_override=rights) else "denied"
+    except (OSError, RuntimeError, ValueError):
+        return "unknown"
+
+
+def inspect_assignment(repo: Path, worktree: Path) -> dict[str, str]:
+    """The main repository must remain protected. Only the assigned tree should be writable."""
+    result = {"worktree": "unknown", "git_pointer": "unknown", "git_admin": "unknown"}
+    try:
+        git = repo.resolve(strict=True) / ".git"
+        root = worktree.resolve(strict=True)
+        if (root != worktree.absolute() or not root.is_dir() or root == repo.resolve()
+                or git.resolve(strict=True) != git or not git.is_dir()):
+            return result
+        if _probe(root, [2]) == "accessible" and _probe(root, [4]) == "accessible":
+            result["worktree"] = "allowed"
+        pointer = root / ".git"
+        if not pointer.is_file() or pointer.resolve(strict=True) != pointer:
+            return result
+        result["git_pointer"] = _probe(pointer)
+        result["pointer_parent_delete"] = _probe(root, [0x40])
+        if pointer.stat().st_size > 4096:
+            return result
+        line = pointer.read_text(encoding="utf-8").strip()
+        if not line.startswith("gitdir: ") or "\n" in line:
+            return result
+        admin = (root / line[8:]).resolve(strict=True)
+        if admin.parent != git / "worktrees" or not admin.is_dir():
+            return result
+        result["git_admin"] = _probe(admin)
+        for name in ("commondir", "gitdir", "HEAD", "index"):
+            result[f"admin_{name}"] = _probe(admin / name)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--roots-file", type=Path, default=get_allowed_roots_file())
+    parser.add_argument("--worktree", type=Path, help="assigned linked tree, --workspace stays the main repository")
+    parser.add_argument("--operator-profile", type=Path)
+    parser.add_argument("--private-file", action="append", type=Path, default=[])
     args = parser.parse_args()
     report = inspect(args.workspace, args.state_dir, args.roots_file)
+    if args.worktree:
+        report.update(inspect_assignment(args.workspace, args.worktree))
+    if args.operator_profile:
+        report["operator_profile_write"] = _probe(args.operator_profile)
+        report["operator_profile_list"] = _probe(args.operator_profile, [1])
+    for i, private in enumerate(args.private_file):
+        report[f"private_{i}_read"] = _probe(private, [1])
+        report[f"private_{i}_write"] = _probe(private)
     print(json.dumps(report))
-    if any(v in {"unknown", "writable"} for v in report.values()):
+    if any(v not in {"denied", "absent", "allowed"} for v in report.values()):
         raise SystemExit(1)
 
 

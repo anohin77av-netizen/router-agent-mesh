@@ -633,7 +633,9 @@ class TaskBook:
                     task["status"] = {"state": actual_outcome}
                 else:
                     task["status"] = {
-                        "state": "cancel_unconfirmed" if task["cancel_requested"] else "failed"
+                        "state": "cancel_unconfirmed" if (
+                            task["cancel_requested"] or execution.get("reason") == "cancel_unconfirmed"
+                        ) else "failed"
                     }
                     task["error_cause"] = (
                         execution.get("reason") or "cleanup evidence unconfirmed; attempt quarantined"

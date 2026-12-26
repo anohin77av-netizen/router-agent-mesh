@@ -372,6 +372,8 @@ class StageKitPolicy:
         self.current_epoch: Callable[[], int] = lambda: 1
         self.governed_modules = frozenset(str(m).strip() for m in governed_modules if str(m).strip())
         self.governed_prefixes = tuple(str(p) for p in governed_prefixes if str(p))
+        self._profile_bindings: dict[str, str] = {}
+        self._profile_lock = threading.Lock()
         self.exempt_agents = frozenset(str(a).strip() for a in (exempt_agents or ()) if str(a).strip())
 
     def request_capability(self, agent_id, task_id, session_id, capability, reason, ttl_s=120.0, actor="agent"):
@@ -393,26 +395,26 @@ class StageKitPolicy:
         return (module in self.governed_modules or tool_name.startswith(self.governed_prefixes)
                 or (canonical_id or "").startswith(self.governed_prefixes))
 
+    def bind_worker_profile(self, owner: str, profile: str) -> None:
+        """Called only by the gateway after binding a credential. Empty means mixed profiles."""
+        with self._profile_lock:
+            if self._profile_bindings.setdefault(owner, profile) != profile:
+                raise ValueError("ACP owner already bound to another profile")
+
     def is_exempt(
         self, agent_id: str | None, *, role: str | None = None, hop_depth: int = 0,
     ) -> bool:
         exempt = self.exempt_agents or ()
         aid = (agent_id or "").strip()
-        if aid:
-            if aid in exempt:
+        reserved = {"operator", "orchestrator"}
+        with self._profile_lock:
+            profile = self._profile_bindings.get(aid)
+        if profile is not None:
+            return bool(profile and profile.removesuffix("_acp") not in reserved
+                        and (profile in exempt or profile.removesuffix("_acp") in exempt))
+        if aid and role != "worker" and aid.removesuffix("_acp") not in reserved:
+            if aid in exempt or aid.removesuffix("_acp") in exempt:
                 return True
-            if aid.endswith("_acp") and aid[:-4] in exempt:
-                return True
-            if aid.startswith("acp-"):
-                rest = aid[4:]
-                for candidate in exempt:
-                    if candidate and (
-                        rest == candidate
-                        or rest.startswith(f"{candidate}-")
-                        or rest.startswith(f"{candidate}_acp-")
-                        or rest == f"{candidate}_acp"
-                    ):
-                        return True
         r = (role or "").strip()
         return r in {"operator", "orchestrator"} and int(hop_depth or 0) == 0 and r in exempt
 

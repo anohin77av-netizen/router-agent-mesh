@@ -1113,6 +1113,11 @@ def serve_a2a_gateway(
     )
     print(f"[MK4 A2A Gateway] listening on http://{host}:{port}")
     try:
+        if os.environ.get("MESH_PS_PREWARM") == "1":
+            from agent_mesh.permission_buffer import get_default_ast_buffer
+            parser = get_default_ast_buffer()
+            threading.Thread(target=parser.verify_equivalence, args=("git status", "git status"),
+                             name="mesh-ps-prewarm", daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
