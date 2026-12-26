@@ -86,6 +86,139 @@ def _is_safe_readonly_subdir(target: Path, root: Path, raw_paths: Sequence[str])
         cur = cur.parent
 
 
+def _build_write_apply_outcome(
+    *,
+    result_data: dict[str, Any] | None,
+    error: BaseException | None,
+    acceptance_state: str,
+    reason_code: str,
+    wt_decision: Any,
+) -> dict[str, Any]:
+    """Build deterministic operator-facing apply_outcome for code.write.commit."""
+    existing = result_data.get("apply_outcome") if isinstance(result_data, dict) else None
+    existing_map = existing if isinstance(existing, dict) else {}
+    status_str = str((result_data or {}).get("status") or "").strip().lower() if isinstance(result_data, dict) else ""
+    committed_files = (result_data or {}).get("committed_files") if isinstance(result_data, dict) else None
+    rejected_files = (result_data or {}).get("rejected_files") if isinstance(result_data, dict) else None
+    files: list[dict[str, Any]] = []
+    if isinstance(existing_map.get("files"), list):
+        files = list(existing_map["files"])
+    else:
+        if isinstance(committed_files, list):
+            for item in committed_files:
+                if isinstance(item, dict):
+                    files.append(
+                        {
+                            "path": item.get("rel_path") or item.get("path"),
+                            "state": "applied",
+                            "sha256": item.get("postimage_sha256") or item.get("sha256"),
+                        }
+                    )
+        if isinstance(rejected_files, list):
+            for item in rejected_files:
+                if isinstance(item, dict):
+                    files.append(
+                        {
+                            "path": item.get("rel_path") or item.get("path"),
+                            "state": "not_applied",
+                            "sha256": None,
+                            "reason": item.get("reason"),
+                        }
+                    )
+
+    actual_sha = (
+        (wt_decision.observed_candidate_hash if wt_decision is not None and wt_decision.observed_candidate_hash else None)
+        or existing_map.get("actual_sha256")
+        or ((result_data or {}).get("bundle_sha256") if isinstance(result_data, dict) else None)
+        or ((result_data or {}).get("post_state_sha256") if isinstance(result_data, dict) else None)
+    )
+    wt_reasons = list(getattr(wt_decision, "reasons", ()) or ()) if wt_decision is not None else []
+    detail_reason = wt_reasons[0] if wt_reasons else (existing_map.get("reason_code") or reason_code)
+
+    if error is not None and result_data is None:
+        # Rejection before commit execution (e.g., STAGING_UNAVAILABLE, PERMIT_*, PRECONDITION_MISMATCH)
+        # is provably not applied; transport/broker ambiguity is unknown.
+        err_code = str(getattr(error, "code", "") or "")
+        pre_commit_codes = {
+            "STAGING_UNAVAILABLE",
+            "STAGING_REQUIRED",
+            "STAGING_TOKEN_REDACTED",
+            "STAGING_MODE_MISMATCH",
+            "PERMIT_REQUIRED",
+            "PERMIT_BINDING_MISMATCH",
+            "PERMIT_MODE_MISMATCH",
+            "PRECONDITION_MISMATCH",
+            "WORKTREE_SCOPE_INVALID",
+            "WORKTREE_SCOPE_UNVERIFIED",
+            "CHECK_PLAN_INVALID",
+            "CHECK_PLAN_REQUIRED",
+            "INVALID_ARGUMENT",
+        }
+        if err_code in pre_commit_codes:
+            return {
+                "apply_state": "not_applied",
+                "actual_sha256": None,
+                "files": [],
+                "reason_code": err_code,
+                "safe_next_step": "re_preview_and_commit",
+            }
+        return {
+            "apply_state": "unknown",
+            "actual_sha256": None,
+            "files": [],
+            "reason_code": err_code or "COMMIT_OUTCOME_UNKNOWN",
+            "safe_next_step": "inspect_worktree_state_before_retry",
+        }
+
+    if existing_map.get("apply_state") == "partially_applied" or status_str == "partial":
+        return {
+            "apply_state": "partially_applied",
+            "actual_sha256": actual_sha,
+            "files": files,
+            "reason_code": detail_reason,
+            "safe_next_step": "inspect_worktree_state_before_retry",
+        }
+
+    if status_str in {"committed", "applied", "written", "ok", "success"}:
+        if acceptance_state == "ACCEPTED":
+            accepted_reason = (
+                "VERIFIED_ACCEPTED"
+                if detail_reason in {None, "", "COMMIT_WRITTEN_PENDING_VERIFICATION"}
+                else detail_reason
+            )
+            return {
+                "apply_state": "applied_accepted",
+                "actual_sha256": actual_sha,
+                "files": files,
+                "reason_code": accepted_reason,
+                "safe_next_step": "none",
+            }
+        return {
+            "apply_state": "applied_unverified",
+            "actual_sha256": actual_sha,
+            "files": files,
+            "reason_code": detail_reason,
+            "safe_next_step": "run_verification_without_rewrite",
+        }
+
+    if isinstance(result_data, dict) and result_data.get("exitCode", 0) != 0 and not committed_files:
+        return {
+            "apply_state": "not_applied",
+            "actual_sha256": None,
+            "files": files,
+            "reason_code": detail_reason,
+            "safe_next_step": "re_preview_and_commit",
+        }
+
+    return {
+        "apply_state": "unknown",
+        "actual_sha256": actual_sha,
+        "files": files,
+        "reason_code": detail_reason,
+        "safe_next_step": "inspect_worktree_state_before_retry",
+    }
+
+
 def _resolve_base_git_head(worktree_path: str | None) -> str | None:
     """Resolve current 40-hex git HEAD OID without spawning a subprocess."""
     if not worktree_path:
@@ -577,7 +710,19 @@ class DispatchLifecycleMixin:
         assigned_checks: tuple[tuple[str, str | None], ...] = ()
         if cap is not None and cap.effect == EffectClass.WRITE_TWO_STEP and canonical_id == "code.write.commit":
             from .check_plan import bind_checks
-            assigned_checks = bind_checks(worktree_path, self.worktree_verifier)
+            assigned_checks = bind_checks(
+                worktree_path,
+                self.worktree_verifier,
+                dynamic_plans=getattr(self, "_commit_check_plans", None),
+            )
+            env_req = os.environ.get("MESH_REQUIRE_COMMIT_CHECK_PLAN", "").strip().lower() in {"1", "true", "yes"}
+            explicit_req = getattr(self, "require_commit_check_plan", None)
+            if self.worktree_verifier is not None and not assigned_checks and (explicit_req is True or (explicit_req is None and env_req)):
+                raise ContractHookRejection(
+                    -32002,
+                    "CHECK_PLAN_REQUIRED",
+                    "Operator check plan is required before commit when no dynamic or MESH_COMMIT_CHECKS plan is bound for worktree",
+                )
 
         # Serialize same-(workspace_id, idempotency_key) calls so idempotent pre-check
         # executes strictly BEFORE permit redemption without cross-key contention.
@@ -1571,6 +1716,12 @@ class DispatchLifecycleMixin:
                         acceptance_state = "PENDING"
                         reason_code = "GATEWAY_CANCEL_VERIFIED"
                         failure_class = None
+                    elif stop_confirmed and raw_cleanup_str == "session_open":
+                        final_attempt_state = "STOP_UNKNOWN"
+                        task_state = "STOP_UNKNOWN_HOLD"
+                        acceptance_state = "EVIDENCE_INCOMPLETE"
+                        reason_code = "GATEWAY_CANCEL_COOPERATIVE_SESSION_OPEN"
+                        failure_class = "CANCEL_STOP_UNVERIFIED"
                     else:
                         final_attempt_state = "STOP_UNKNOWN"
                         task_state = "STOP_UNKNOWN_HOLD"
@@ -1795,6 +1946,25 @@ class DispatchLifecycleMixin:
                 actor="a2a_gateway",
             )
 
+            apply_outcome: dict[str, Any] | None = None
+            if (
+                ctx.capability is not None
+                and ctx.capability.effect == EffectClass.WRITE_TWO_STEP
+                and ctx.canonical_id == "code.write.commit"
+            ):
+                apply_outcome = _build_write_apply_outcome(
+                    result_data=result_data,
+                    error=error,
+                    acceptance_state=acceptance_state,
+                    reason_code=reason_code,
+                    wt_decision=wt_decision,
+                )
+            final_shadow_diff = (
+                {**(receipt.shadow_diff or {}), "apply_outcome": apply_outcome}
+                if apply_outcome is not None
+                else receipt.shadow_diff
+            )
+
             return ContractPostDispatchResult(
                 receipt_id=receipt.receipt_id,
                 receipt_sha256=receipt.receipt_sha256,
@@ -1807,7 +1977,8 @@ class DispatchLifecycleMixin:
                 attempt_state=final_attempt_state,
                 task_state=task_state,
                 acceptance_state=acceptance_state,
-                shadow_diff=receipt.shadow_diff,
+                shadow_diff=final_shadow_diff,
+                apply_outcome=apply_outcome,
             )
 
     def _record_shadow_metrics(self, decision: AuthorityDecision) -> None:

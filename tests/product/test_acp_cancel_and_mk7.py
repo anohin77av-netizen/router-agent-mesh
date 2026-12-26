@@ -591,3 +591,74 @@ def test_dispatcher_skips_on_process_started_for_custom_write_turn(tmp_path: Pat
         assert seen[0].cancel_event is ev
     finally:
         dispatcher.shutdown(grace_s=0.5)
+
+
+def test_cooperative_cancel_sets_cancel_requested_and_persists_complete_tree(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    entered = threading.Event()
+
+    def _on_prompt(_client: _FakeAcpClient, _prompt: str, cancel_event: threading.Event | None) -> dict[str, Any]:
+        entered.set()
+        assert cancel_event is not None and cancel_event.wait(timeout=3.0)
+        return {
+            "turn_id": "turn_1",
+            "session_id": "sess_fake_1",
+            "stop_reason": "cancelled",
+            "result": {"stopReason": "cancelled"},
+            "response_text": "",
+        }
+
+    client = _FakeAcpClient(pid=44888, create_time=133888777666555444, on_prompt=_on_prompt)
+    pool = AcpSessionPool(state_dir / "acp_pool", client_factory=lambda _key: client, fail_closed_on_quarantined_key=True)
+    guard = AcpContractGuard(
+        pool=pool, state_dir=state_dir, repo_root=ws, native_allowlist=("agy",),
+        single_agent_pilot=False, secret_scanner=lambda _text: False,
+    )
+    dispatcher = WarmAcpDispatcher(state_dir=state_dir, workspace=ws, repo_root=ws, pool=pool, guard=guard)
+    gw, token = _make_gateway_with_dispatcher(tmp_path, dispatcher, grace_s=1.5)
+    try:
+        resp = _send_async_acp(gw, token, "acp-coop-req-flag")
+        assert resp["result"]["status"]["state"] == "submitted"
+        assert entered.wait(timeout=3.0)
+        cancel_resp = _cancel_rpc(gw, token, "acp-coop-req-flag")
+        rec = cancel_resp["result"]
+        assert rec["cancel_requested"] is True
+        assert rec["stop_confirmed"] is True
+        assert rec["status"]["state"] == "canceled"
+        assert rec["stop_source"] in {"cooperative_cancel", "cooperative_cancel_session_open"}
+        # Repeat cancel is idempotent and does not alter verified stop
+        cancel_resp2 = _cancel_rpc(gw, token, "acp-coop-req-flag")
+        assert cancel_resp2["result"]["status"]["state"] == "canceled"
+        assert cancel_resp2["result"]["cancel_requested"] is True
+        assert cancel_resp2["result"]["stop_confirmed"] is True
+        assert _wait_until(lambda: "acp-coop-req-flag" not in gw._cancel_events, timeout_s=3.0)
+    finally:
+        dispatcher.shutdown(grace_s=0.5)
+
+
+def test_cancel_before_start_and_unconfirmed_stop_never_verified(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    gw = MK4A2AGateway(_DummySupervisor(), repo_root=ws, state_dir=state_dir)
+    # Cancel before start
+    gw._book.register_queued("pre-start-1", "owner-1")
+    rec_pre = gw.task_service.cancel_task("pre-start-1", caller="owner-1")
+    assert rec_pre["status"]["state"] == "canceled"
+    assert rec_pre["cancel_requested"] is True
+    assert rec_pre["stop_confirmed"] is True
+    assert rec_pre["cleanup_state"] == "verified"
+    assert rec_pre["complete_tree"] is True
+    assert rec_pre["stop_source"] == "canceled_before_start"
+
+    # Unconfirmed stop after start (no process identity published) MUST stay unverified
+    gw._book.register_queued("unconf-1", "owner-1")
+    gw._book.claim_execution("unconf-1")
+    rec_unconf = gw.task_service.cancel_task("unconf-1", caller="owner-1")
+    assert rec_unconf["status"]["state"] == "cancel_unconfirmed"
+    assert rec_unconf["stop_confirmed"] is False
+    assert rec_unconf["cleanup_state"] == "unknown"
+    assert rec_unconf["complete_tree"] is False
+    assert rec_unconf["stop_source"] == "cancel_unconfirmed"

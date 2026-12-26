@@ -270,9 +270,10 @@ class ContractPostDispatchResult:
     task_state: str
     acceptance_state: str
     shadow_diff: dict[str, Any] | None
+    apply_outcome: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "receipt_id": self.receipt_id,
             "receipt_sha256": self.receipt_sha256,
             "task_id": self.task_id,
@@ -286,6 +287,9 @@ class ContractPostDispatchResult:
             "acceptance_state": self.acceptance_state,
             "shadow_diff": self.shadow_diff,
         }
+        if self.apply_outcome is not None:
+            out["apply_outcome"] = self.apply_outcome
+        return out
 
 
 __all__ = [

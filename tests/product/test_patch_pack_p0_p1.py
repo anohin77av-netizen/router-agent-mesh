@@ -104,3 +104,52 @@ def test_epoch(monkeypatch):
 def test_headers():
     for header in (context_levels._LEAF_INVARIANT_HEADER, context_levels._ORCHESTRATOR_INVARIANT_HEADER):
         assert "500-800" in header and "[READING_EXTEND]" in header
+
+
+def test_release_after_turn_detailed_eviction_truthfulness(tmp_path):
+    from agent_mesh.session_pool import AcpSessionPool
+
+    def _run_case(*, close_ok: bool) -> dict:
+        pool = AcpSessionPool(tmp_path / f"pool_{close_ok}")
+        wt = tmp_path / f"wt_{close_ok}"
+        wt.mkdir()
+        key = SessionPoolKey("owner", "worker", "codex_acp", "1", str(wt.resolve()), "m", "ro")
+        slot = PooledSessionSlot(key, PooledSessionState.IDLE)
+        pool._slots[key] = slot
+        client = Mock()
+        client.close.return_value = (
+            {"cleanup_state": "verified", "complete_tree": True}
+            if close_ok
+            else {"cleanup_state": "unknown", "complete_tree": False}
+        )
+        pool._register_starting_client(slot, client)
+
+        gateway = AcpDispatchMixin()
+        gateway.repo_root = tmp_path
+        gateway.state_dir = tmp_path / f"state_{close_ok}"
+        gateway.acp_dispatcher = SimpleNamespace(
+            guard=SimpleNamespace(pool=pool),
+            dispatch=lambda _req: {
+                "status": "ok",
+                "output": "ACP_DB26_OK",
+                "exitCode": 0,
+                "execution": {"complete_tree": False, "cleanup_state": "session_open", "outcome": "completed"},
+            },
+        )
+        gateway._validate_cwd = lambda raw: wt.resolve()
+        gateway._allowed_workspace_roots = lambda explicit_env_only=False: (tmp_path.resolve(),)
+        return gateway.execute_acp_session_skill(
+            {"profile_id": "codex_acp", "prompt": "hi", "worktree_path": str(wt), "release_after_turn": True}
+        )
+
+    ok_res = _run_case(close_ok=True)
+    assert ok_res["execution"]["cleanup_state"] == "verified"
+    assert ok_res["execution"]["complete_tree"] is True
+    assert ok_res["execution"]["stop_confirmed"] is True
+    assert ok_res["execution"]["session_released"] is True
+
+    bad_res = _run_case(close_ok=False)
+    assert bad_res["execution"]["cleanup_state"] == "quarantined"
+    assert bad_res["execution"]["complete_tree"] is False
+    assert bad_res["execution"]["stop_confirmed"] is False
+    assert bad_res["execution"]["session_released"] is False

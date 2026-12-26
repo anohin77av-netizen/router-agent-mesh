@@ -6,6 +6,7 @@ import math
 import os
 import re
 import stat
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -30,6 +31,109 @@ _DEPENDENCY_DIRS = frozenset({"node_modules", ".venv", "venv", "__pypackages__"}
 MAX_DEPENDENCY_HASH_BYTES = 64 * 1024 * 1024
 # The router spills oversized tool answers here itself (TTL 30 min), also during read-only calls.
 _ANSWER_SPILL_RE = re.compile(r"scratch/artifacts/[0-9a-f]{32}(?:\.meta)?\.json")
+
+
+_INDEX_EXTENSIONS = frozenset({b"TREE", b"REUC", b"link", b"UNTR", b"FSMN", b"EOIE", b"IEOT", b"sdir"})
+
+
+def _read_varint_v4(data: bytes, pos: int, limit: int) -> tuple[int, int] | None:
+    if pos >= limit:
+        return None
+    b = data[pos]
+    pos += 1
+    val = b & 0x7F
+    while b & 0x80:
+        if pos >= limit:
+            return None
+        val += 1
+        b = data[pos]
+        pos += 1
+        val = (val << 7) + (b & 0x7F)
+    return val, pos
+
+
+def _semantic_git_index_digest(data: bytes) -> str | None:
+    """Hash semantic Git index v2/v3/v4 entries (stage, mode, oid, path), ignoring stat cache.
+
+    Returns None (fail-closed -> caller falls back to full raw bytes + metadata)
+    for unsupported versions, invalid checksums, or malformed structures.
+    """
+    n = len(data)
+    if n < 32 or data[:4] != b"DIRC":
+        return None
+    version, count = struct.unpack_from(">II", data, 4)
+    if version not in (2, 3, 4):
+        return None
+    if hashlib.sha1(data[:-20]).digest() == data[-20:]:
+        oid_len = 20
+        limit = n - 20
+    elif n >= 44 and hashlib.sha256(data[:-32]).digest() == data[-32:]:
+        oid_len = 32
+        limit = n - 32
+    else:
+        return None
+
+    pos = 12
+    prev_path = b""
+    entries: list[tuple[int, int, str, bytes]] = []
+    fixed_base = 40 + oid_len  # 10*4 stat/mode/uid/gid/size + oid
+    for _ in range(count):
+        entry_start = pos
+        if pos + fixed_base + 2 > limit:
+            return None
+        mode = struct.unpack_from(">I", data, pos + 24)[0]
+        oid_pos = pos + 40
+        oid_hex = data[oid_pos : oid_pos + oid_len].hex()
+        flags = struct.unpack_from(">H", data, oid_pos + oid_len)[0]
+        stage = (flags >> 12) & 0x3
+        extended = bool(flags & 0x4000) and version >= 3
+        pos = oid_pos + oid_len + 2
+        if extended:
+            if pos + 2 > limit:
+                return None
+            pos += 2
+        if version == 4:
+            decoded = _read_varint_v4(data, pos, limit)
+            if decoded is None:
+                return None
+            strip_len, pos = decoded
+            if strip_len > len(prev_path):
+                return None
+            nul = data.find(b"\x00", pos, limit)
+            if nul == -1:
+                return None
+            suffix = data[pos:nul]
+            path_bytes = prev_path[: len(prev_path) - strip_len] + suffix
+            pos = nul + 1
+            prev_path = path_bytes
+        else:
+            nul = data.find(b"\x00", pos, limit)
+            if nul == -1:
+                return None
+            path_bytes = data[pos:nul]
+            header_and_path = (pos - entry_start) + len(path_bytes)
+            padded_len = (header_and_path + 8) & ~7
+            pos = entry_start + padded_len
+            if pos > limit:
+                return None
+        entries.append((stage, mode, oid_hex, path_bytes))
+
+    # Validate any trailing index extension headers strictly (fail-closed on unknown corruption).
+    while pos < limit:
+        if pos + 8 > limit:
+            return None
+        ext_sig = data[pos : pos + 4]
+        ext_size = struct.unpack_from(">I", data, pos + 4)[0]
+        pos += 8 + ext_size
+        if pos > limit or (ext_sig not in _INDEX_EXTENSIONS and not ext_sig.isupper()):
+            return None
+
+    h = hashlib.sha256()
+    for stage, mode, oid_hex, path_bytes in sorted(entries, key=lambda e: (e[3], e[0], e[1], e[2])):
+        h.update(f"{stage}:{mode}:{oid_hex}:".encode("ascii"))
+        h.update(path_bytes)
+        h.update(b"\x00")
+    return h.hexdigest()
 
 
 def _is_answer_spill(entry: os.DirEntry[str], rel: str) -> bool:
@@ -177,7 +281,14 @@ def snapshot(worktree_path: str) -> Snapshot | None:
                         remaining -= info.st_size
                         data = _read_checked(path, info)
                     if data is not None:
-                        token += ":" + hashlib.sha256(data).hexdigest()
+                        if rel in {".git/index", ".git/worktree/index"}:
+                            sem = _semantic_git_index_digest(data)
+                            if sem is not None:
+                                token = f"git-index-v1:{sem}"
+                            else:
+                                token += ":" + hashlib.sha256(data).hexdigest()
+                        else:
+                            token += ":" + hashlib.sha256(data).hexdigest()
                         if rel in {".git/HEAD", ".git/worktree/HEAD"} and data.startswith(b"ref: "):
                             head_ref = ".git/" + os.fsdecode(data[5:].strip())
             rows[rel] = token
@@ -207,12 +318,16 @@ def snapshot_critical(root: Path, *, end: float, remaining: int) -> tuple[dict[s
         rows: dict[str, str] = {}
         head_ref = ""
 
-        def _record_regular(path: Path, info: os.stat_result) -> tuple[str, bytes] | None:
+        def _record_regular(path: Path, info: os.stat_result, rel: str = "") -> tuple[str, bytes] | None:
             nonlocal remaining
             if info.st_size > min(remaining, _MAX_CRITICAL_FILE_BYTES):
                 return None
             remaining -= info.st_size
             data = _read_checked(path, info)
+            if rel in {".git/index", ".git/worktree/index"}:
+                sem = _semantic_git_index_digest(data)
+                if sem is not None:
+                    return f"git-index-v1:{sem}", data
             return f"{_meta_token(info)}:{hashlib.sha256(data).hexdigest()}", data
 
         def _record_direct_file(rel: str, path: Path) -> bytes | None:
@@ -229,7 +344,7 @@ def snapshot_critical(root: Path, *, end: float, remaining: int) -> tuple[dict[s
                 rows[rel] = _dir_token(info)
                 return None
             if stat.S_ISREG(info.st_mode):
-                recorded = _record_regular(path, info)
+                recorded = _record_regular(path, info, rel)
                 if recorded is None:
                     raise ValueError("Critical file size limit exceeded")
                 token, data = recorded

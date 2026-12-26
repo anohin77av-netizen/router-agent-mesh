@@ -120,7 +120,7 @@ _NAMED_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], int], ...] = (
         "kv_secret_assignment",
         re.compile(
             r"""(?i)(['"]?\b(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?token|refresh[_-]?token"""
-            r"""|auth[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|owner[_-]?key"""
+            r"""|auth[_-]?token|approval[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|owner[_-]?key"""
             r"""|password|passwd|secret|token)\b['"]?\s*[:=]\s*['"]?)"""
             r"""(?!<redacted>|\[REDACTED\])([^\s'",;}{]{6,})"""
         ),
@@ -167,6 +167,17 @@ def is_sensitive_key(key: str, *, include_headers_and_sig: bool = False) -> bool
     return False
 
 
+_PUBLIC_STAGING_HANDLE_RE = re.compile(r"^stage_[0-9a-f]{32}$")
+_BARE_TOKEN_PREFIX_RE = re.compile(r"""^['"]?token['"]?\s*[:=]\s*['"]?$""", re.IGNORECASE)
+
+
+def _is_public_staging_kv(prefix: str, value: str) -> bool:
+    return bool(
+        _BARE_TOKEN_PREFIX_RE.fullmatch(prefix.strip())
+        and _PUBLIC_STAGING_HANDLE_RE.fullmatch(value)
+    )
+
+
 def _apply_named_patterns(
     text: str,
     *,
@@ -177,6 +188,8 @@ def _apply_named_patterns(
         return f"{m.group(1)}{replacement}{m.group(3)}"
 
     def _sub_mode1(m: re.Match[str]) -> str:
+        if _is_public_staging_kv(m.group(1), m.group(2)):
+            return m.group(0)
         return f"{m.group(1)}{replacement}"
 
     cleaned = text
@@ -222,7 +235,14 @@ def redact_secrets(
     if isinstance(val, Mapping):
         cleaned: dict[Any, Any] = {}
         for k, v in val.items():
-            if is_sensitive_key(str(k), include_headers_and_sig=include_headers_and_sig):
+            key_str = str(k)
+            if (
+                key_str.strip().lower() == "token"
+                and isinstance(v, str)
+                and _PUBLIC_STAGING_HANDLE_RE.fullmatch(v)
+            ):
+                cleaned[k] = v
+            elif is_sensitive_key(key_str, include_headers_and_sig=include_headers_and_sig):
                 cleaned[k] = replacement
             else:
                 cleaned[k] = redact_secrets(
@@ -265,8 +285,14 @@ def scan_secrets(label: str, text: str) -> list[str]:
     if not isinstance(text, str) or not text:
         return []
     findings: list[str] = []
-    for name, pattern, _mode in _NAMED_SECRET_PATTERNS:
-        if pattern.search(text):
+    for name, pattern, mode in _NAMED_SECRET_PATTERNS:
+        if mode == 1:
+            if any(
+                not _is_public_staging_kv(m.group(1), m.group(2))
+                for m in pattern.finditer(text)
+            ):
+                findings.append(f"{label}:{name}")
+        elif pattern.search(text):
             findings.append(f"{label}:{name}")
     return findings
 

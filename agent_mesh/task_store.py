@@ -489,6 +489,18 @@ class TaskBook:
 
         return self._apply(task_id, change)
 
+    def note_cancel_requested(self, task_id: str) -> bool:
+        """Persist cancel_requested=True immediately before signaling cooperative cancellation."""
+        def change(task):
+            if task is None:
+                raise KeyError(task_id)
+            if task.get("outcome") is None and not task.get("cancel_requested"):
+                task["cancel_requested"] = True
+                task["updated_at"] = time.time()
+            return task, bool(task.get("cancel_requested"))
+
+        return self._apply(task_id, change)
+
     def request_cancel(self, task_id: str) -> bool:
         def change(task):
             if task is None:
@@ -499,7 +511,13 @@ class TaskBook:
                 return task, False
             started = bool(task.get("execution_started"))
             if not started:
-                task.update(stop_confirmed=True, cleanup_state="verified", outcome="canceled")
+                task.update(
+                    stop_confirmed=True,
+                    cleanup_state="verified",
+                    complete_tree=True,
+                    stop_source="canceled_before_start",
+                    outcome="canceled",
+                )
                 task["status"] = {"state": "canceled"}
                 self._settled.setdefault(task_id, threading.Event()).set()
             return task, started
@@ -531,12 +549,29 @@ class TaskBook:
                     "state": "cancel_unconfirmed",
                     "message": "stop evidence is unavailable",
                 }
-                task.update(stop_confirmed=False, cleanup_state="unknown", updated_at=time.time())
+                task.update(
+                    stop_confirmed=False,
+                    cleanup_state="unknown",
+                    complete_tree=False,
+                    stop_source="cancel_unconfirmed",
+                    updated_at=time.time(),
+                )
                 return task, task
+            stop_src = (
+                str(evidence.get("stop_source"))
+                if isinstance(evidence, dict) and evidence.get("stop_source")
+                else (
+                    "cooperative_cancel"
+                    if isinstance(evidence, dict) and evidence.get("reason") in {"canceled", "cancelled"}
+                    else "verified_process_tree_kill"
+                )
+            )
             task.update(
                 cancel_requested=True,
                 stop_confirmed=True,
                 cleanup_state="verified",
+                complete_tree=True,
+                stop_source=stop_src,
                 outcome="canceled",
                 updated_at=time.time(),
             )
@@ -552,7 +587,14 @@ class TaskBook:
                 raise KeyError(task_id)
             if task.get("outcome") is not None and task.get("stop_confirmed"):
                 return task, task
-            task.update(cleanup_state="unknown", stop_confirmed=False, error_cause=reason, updated_at=time.time())
+            task.update(
+                cleanup_state="unknown",
+                stop_confirmed=False,
+                complete_tree=False,
+                stop_source="cancel_unconfirmed",
+                error_cause=reason,
+                updated_at=time.time(),
+            )
             task["status"] = {
                 "state": "cancel_unconfirmed" if task["cancel_requested"] else "failed",
                 "message": reason,
@@ -615,7 +657,15 @@ class TaskBook:
                     recorded_cleanup = raw_cleanup
                 else:
                     recorded_cleanup = "unknown"
-                task.update(stop_confirmed=verified or coop_canceled, cleanup_state=recorded_cleanup)
+                task.update(
+                    stop_confirmed=verified or coop_canceled,
+                    cleanup_state=recorded_cleanup,
+                    complete_tree=bool(verified),
+                )
+                if verified and coop_canceled:
+                    task["stop_source"] = "cooperative_cancel"
+                elif coop_canceled:
+                    task["stop_source"] = "cooperative_cancel_session_open"
                 if verified and actual_outcome in {"completed", "failed", "canceled", "timed_out"}:
                     task["outcome"] = actual_outcome
                     task["status"] = {
@@ -666,6 +716,8 @@ class TaskBook:
             task["acceptance"] = str(acceptance_state)
             if wp1_contract is not None:
                 task["wp1_contract"] = dict(wp1_contract)
+                if isinstance(wp1_contract.get("apply_outcome"), dict):
+                    task["apply_outcome"] = dict(wp1_contract["apply_outcome"])
             status = task.get("status")
             cur_state = status.get("state") if isinstance(status, dict) else None
             if cur_state in ("canceled", "cancelled", "cancel_unconfirmed"):

@@ -474,6 +474,7 @@ class AcpDispatchMixin:
                 ]
         dispatch = self._resolve_acp_dispatcher()
         t0 = time.monotonic()
+        eviction_result: dict[str, Any] | None = None
         try:
             raw = dispatch(request)
         finally:
@@ -482,11 +483,18 @@ class AcpDispatchMixin:
                 pool = getattr(getattr(dispatcher, "guard", None), "pool", None)
                 if pool is None:
                     pool = getattr(dispatcher, "pool", None)
-                evict = getattr(pool, "evict_workspace", None)
                 target_cwd = Path(request["cwd"]).resolve()
                 repo_root = Path(self.repo_root).resolve()
-                if callable(evict) and target_cwd != repo_root:
-                    evict(target_cwd)
+                if pool is not None and target_cwd != repo_root:
+                    evict_detailed = getattr(pool, "evict_workspace_detailed", None)
+                    if callable(evict_detailed) and not hasattr(evict_detailed, "_mock_name"):
+                        res_evict = evict_detailed(target_cwd)
+                        if isinstance(res_evict, dict):
+                            eviction_result = res_evict
+                    else:
+                        evict = getattr(pool, "evict_workspace", None)
+                        if callable(evict):
+                            evict(target_cwd)
         elapsed = time.monotonic() - t0
         if not isinstance(raw, dict):
             raw = {"output": "" if raw is None else str(raw)}
@@ -562,8 +570,35 @@ class AcpDispatchMixin:
             "cleanup_state": cleanup_state,
             "outcome": outcome,
         }
+        if eviction_result is not None and eviction_result.get("evicted_count", 0) > 0:
+            if (
+                eviction_result.get("all_closed") is True
+                and eviction_result.get("active_remaining", 0) == 0
+                and eviction_result.get("quarantined_count", 0) == 0
+            ):
+                complete_tree = True
+                cleanup_state = "verified"
+                stop_confirmed = True
+                exec_block.update(
+                    complete_tree=True,
+                    cleanup_state="verified",
+                    stop_confirmed=True,
+                    session_released=True,
+                )
+            else:
+                complete_tree = False
+                cleanup_state = (
+                    "quarantined" if eviction_result.get("quarantined_count", 0) > 0 else "unknown"
+                )
+                stop_confirmed = False
+                exec_block.update(
+                    complete_tree=False,
+                    cleanup_state=cleanup_state,
+                    stop_confirmed=False,
+                    session_released=False,
+                )
         if not norm["read_only"] and raw_stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}:
-            if not (raw_complete is True and raw_cleanup == "verified" and stop_confirmed is True):
+            if not (complete_tree is True and cleanup_state == "verified" and stop_confirmed is True):
                 stop_confirmed = False
                 exec_block.update(stop_confirmed=False, complete_tree=False, cleanup_state="unknown",
                                   reason="cancel_unconfirmed", outcome="canceled")

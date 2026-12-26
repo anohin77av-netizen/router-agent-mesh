@@ -823,6 +823,14 @@ def create_a2a_http_server(
             handle_notification_204=False,
         )
     )
+    registry.register(
+        McpAppModule(
+            name="governance_commit_checks",
+            routes=[RouteSpec("POST", "/internal/governance/commit-checks", max_body_bytes=32768)],
+            handler=gateway.handle_commit_checks_http,
+            handle_notification_204=False,
+        )
+    )
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

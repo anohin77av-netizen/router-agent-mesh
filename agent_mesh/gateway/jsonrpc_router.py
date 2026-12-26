@@ -763,6 +763,10 @@ class JsonRpcRouterMixin:
                             record = {**updated, "wp1_contract": wp1_dict}
                         else:
                             record = {**record, "acceptance": post_res.acceptance_state, "wp1_contract": wp1_dict}
+                        if post_res.apply_outcome is not None:
+                            record["apply_outcome"] = post_res.apply_outcome
+                            if isinstance(result_data, dict):
+                                result_data = {**result_data, "apply_outcome": post_res.apply_outcome}
                 except Exception:
                     self._reject_unverified(task_id)
                     raise
@@ -1115,6 +1119,12 @@ class JsonRpcRouterMixin:
         pre_task = self.task_service.get_task(task_id) or {}
         if caller is not None and pre_task.get("owner_key") and pre_task["owner_key"] != caller:
             raise PermissionError(f"caller {caller} does not own task {task_id}")
+        note_cancel = getattr(self._book, "note_cancel_requested", None)
+        if callable(note_cancel) and pre_task:
+            try:
+                note_cancel(task_id)
+            except KeyError:
+                pass
         event = self._cancel_events.get(task_id)
         if event is not None:
             event.set()
@@ -1287,4 +1297,88 @@ class JsonRpcRouterMixin:
             resp_payload["drivers_reloaded"] = True
             resp_payload["drivers"] = drivers_snap
         return _json_resp(200, resp_payload)
+
+    def handle_commit_checks_http(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, Any],
+        body: bytes = b"",
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Operator-only HTTP endpoint to assign or clear post-write check plans for dynamic worktrees."""
+        def _json_resp(status: int, data: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+            safe = redact_secrets(data)
+            return status, {"Content-Type": "application/json"}, json.dumps(safe).encode("utf-8")
+
+        if method.upper() != "POST":
+            return _json_resp(405, {"error": "method_not_allowed"})
+
+        hdrs = {str(k).lower(): str(v) for k, v in headers.items()}
+        principal = self.token_registry.authenticate(_bearer(hdrs.get("authorization")))
+        if principal is None:
+            return _json_resp(401, {"error": "authentication_required"})
+        if principal.role != "operator":
+            return _json_resp(403, {"error": "operator_role_required"})
+        if getattr(principal, "max_depth", 1) < 1 or not (
+            principal.has_scope("governance:reload") or principal.has_scope("task:send")
+        ):
+            return _json_resp(403, {"error": "insufficient_operator_scope"})
+        if len(body) > 32768:
+            return _json_resp(413, {"error": "request_body_too_large"})
+
+        hop_token = hdrs.get("x-router-bus-hop")
+        if hop_token:
+            hop_depth = verify_hop(self._hop_secret, hop_token)
+            if hop_depth is None or hop_depth > 0:
+                return _json_resp(403, {"error": "operator_root_context_required"})
+
+        plans_reg = getattr(self.contract_hook, "commit_check_plans", None)
+        if plans_reg is None:
+            return _json_resp(503, {"error": "commit_check_plans_unavailable"})
+
+        try:
+            payload = json.loads(body.decode("utf-8", errors="strict")) if body else {}
+        except (UnicodeDecodeError, ValueError):
+            return _json_resp(400, {"error": "invalid_json"})
+        if not isinstance(payload, dict):
+            return _json_resp(400, {"error": "request_body_must_be_object"})
+
+        allowed_keys = {"worktree_path", "checks", "list"}
+        unknown = sorted(set(payload.keys()) - allowed_keys)
+        if unknown:
+            return _json_resp(400, {"error": f"unsupported_fields: {', '.join(unknown)}"})
+
+        if payload.get("list") is True and "worktree_path" not in payload and "checks" not in payload:
+            return _json_resp(200, {"plans": plans_reg.snapshot()})
+
+        raw_wt = payload.get("worktree_path")
+        if not isinstance(raw_wt, str) or not raw_wt.strip():
+            return _json_resp(400, {"error": "worktree_path_required"})
+        try:
+            wt_resolved = self._validate_cwd(raw_wt)
+        except Exception as exc:
+            return _json_resp(403, {"error": f"worktree_scope_invalid: {exc}"})
+
+        if "checks" not in payload:
+            return _json_resp(400, {"error": "checks_field_required"})
+        checks = payload.get("checks")
+        if checks is None:
+            root, cleared = plans_reg.clear_plan(str(wt_resolved))
+            return _json_resp(200, {"worktree_path": root, "cleared": cleared, "checks": None})
+
+        try:
+            root, selectors = plans_reg.set_plan(str(wt_resolved), checks)
+        except (ValueError, OSError, RuntimeError, TypeError) as exc:
+            return _json_resp(400, {"error": f"invalid_check_plan: {exc}"})
+        return _json_resp(
+            200,
+            {
+                "worktree_path": root,
+                "checks": [
+                    {"path": p, **({"filter": f} if f is not None else {})}
+                    for p, f in selectors
+                ],
+                "count": len(selectors),
+            },
+        )
 

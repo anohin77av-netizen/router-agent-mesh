@@ -143,3 +143,78 @@ def test_uncatalogued_capability_never_skips_worktree_filter(tmp_path: Path) -> 
     assert ctx.pre_worktree_snapshot is None
     assert ev.call_count == 1
     assert ev.call_args.kwargs["worktree_path"] == str(repo)
+
+
+def test_semantic_git_index_digest_ignores_stat_cache_and_catches_staged_changes(tmp_path: Path) -> None:
+    import hashlib
+    from agent_mesh.hooks.readonly_manifest import _semantic_git_index_digest
+
+    repo = _init_repo(tmp_path, dirty=False)
+    idx = repo / ".git" / "index"
+    raw = idx.read_bytes()
+    d0 = _semantic_git_index_digest(raw)
+    assert d0 is not None and len(d0) == 64
+
+    # Corrupt checksum -> fail closed (None)
+    corrupt = bytearray(raw)
+    corrupt[-1] ^= 0xFF
+    assert _semantic_git_index_digest(bytes(corrupt)) is None
+
+    # Stat-cache refresh (ctime_ns mutation with valid SHA-1) -> same semantic digest
+    stat_mod = bytearray(raw[:-20])
+    stat_mod[12 + 4] ^= 0x01
+    stat_full = bytes(stat_mod) + hashlib.sha1(stat_mod).digest()
+    assert _semantic_git_index_digest(stat_full) == d0
+
+    # Real staged file addition -> MUST differ and MUST be rejected by read-only guard
+    hook, _ = _make_hook(tmp_path, repo)
+
+    def stage_change() -> None:
+        (repo / "staged.py").write_text("y = 1\n", encoding="utf-8")
+        _git(repo, "add", "staged.py")
+
+    _ctx, res = _run(hook, repo, payload=_ro_payload(), modular=True, rogue=stage_change)
+    assert res.task_state == "FAILED"
+    assert res.acceptance_state == "REJECTED_VERIFICATION"
+
+
+def test_linked_worktree_stat_cache_refresh_allowed_real_staged_denied(tmp_path: Path) -> None:
+    import hashlib
+
+    repo = _init_repo(tmp_path, dirty=False)
+    wt = repo / ".worktrees" / "T_idx_test"
+    wt.parent.mkdir(exist_ok=True)
+    _git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
+    hook, _ = _make_hook(tmp_path, repo)
+    idx = repo / ".git" / "worktrees" / "T_idx_test" / "index"
+
+    def refresh_stat_cache_only() -> None:
+        raw = idx.read_bytes()
+        body = bytearray(raw[:-20])
+        body[12 + 4] ^= 0x01  # ctime_ns in entry 0
+        idx.write_bytes(bytes(body) + hashlib.sha1(body).digest())
+
+    ctx = hook.before_dispatch(
+        task_id="task-ro-wt-stat",
+        payload=_ro_payload(),
+        metadata={"worktree_path": str(wt)},
+        request_sha256="e" * 64,
+        canonical_payload_bytes=64,
+        role="operator",
+        scopes=(),
+        caller="op-1",
+        hop_depth=0,
+        modular_call=True,
+    )
+    refresh_stat_cache_only()
+    res = hook.after_dispatch(
+        ctx,
+        gateway_record={"cancel_requested": False, "outcome": "completed"},
+        result_data={
+            "exitCode": 0,
+            "status": "ok",
+            "execution": {"complete_tree": True, "cleanup_state": "NOT_APPLICABLE", "outcome": "completed"},
+        },
+        error=None,
+    )
+    assert res is not None and res.acceptance_state == "ACCEPTED"

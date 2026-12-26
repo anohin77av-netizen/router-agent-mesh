@@ -169,6 +169,7 @@ class GatewayContractHook(_PolicyReloadMixin, _StageKitBridgeMixin, _Idempotency
         async_r1_runner: Any = None,
         worktree_verifier: Any = None,
         stage_kit_policy: Any = None,
+        require_commit_check_plan: bool | None = None,
         _catalog_path: Path | None = None,
         _schema_path: Path | None = None,
         _repo_root: Path | None = None,
@@ -230,6 +231,9 @@ class GatewayContractHook(_PolicyReloadMixin, _StageKitBridgeMixin, _Idempotency
         self._default_stage3_post_run_filter: Any = None
         self.async_r1_runner = async_r1_runner
         self.worktree_verifier = worktree_verifier
+        from .hooks.check_plan import OperatorCheckPlanRegistry
+        self._commit_check_plans = OperatorCheckPlanRegistry()
+        self.require_commit_check_plan: bool | None = require_commit_check_plan
         self._role_default_scopes: dict[str, tuple[str, ...]] = {
             str(role): tuple(scopes)
             for role, scopes in (role_default_scopes or {}).items()
@@ -312,6 +316,10 @@ class GatewayContractHook(_PolicyReloadMixin, _StageKitBridgeMixin, _Idempotency
 
     def policy_snapshot(self) -> _PolicyRuntimeSnapshot:
         return self._policy_snapshot
+
+    @property
+    def commit_check_plans(self) -> Any:
+        return self._commit_check_plans
 
     def get_exposed_tools_for_context(
         self,

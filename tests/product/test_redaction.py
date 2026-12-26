@@ -87,3 +87,32 @@ def test_events_reexports_unified_redact_secrets() -> None:
     assert events.redact_secrets is redact_secrets
     assert is_sensitive_key("bearer_token") is True
     assert is_sensitive_key("total_tokens") is False
+
+
+def test_public_staging_handle_preserved_only_for_bare_token_key() -> None:
+    handle = "stage_" + "0123456789abcdef" * 2
+    payload = {
+        "staging_id": handle,
+        "confirm_arguments": {"token": handle, "path": "a.md", "content": "hi\n"},
+        "approval_token": handle,
+        "access_token": handle,
+        "token": "not-a-staging-handle-secret",
+    }
+    out = redact_secrets(payload)
+    assert out["confirm_arguments"]["token"] == handle
+    assert out["staging_id"] == handle
+    assert out["approval_token"] == "<redacted>"
+    assert out["access_token"] == "<redacted>"
+    assert out["token"] == "<redacted>"
+
+    json_ok = f'{{"token": "{handle}", "path": "a.md"}}'
+    assert contains_secret(json_ok) is False
+    assert redact_text(json_ok) == json_ok
+
+    json_secret = f'{{"approval_token": "{handle}"}}'
+    assert contains_secret(json_secret) is True
+    assert handle not in redact_text(json_secret)
+
+    json_real_tok = '{"token": "supersecretvalue123"}'
+    assert contains_secret(json_real_tok) is True
+    assert "supersecretvalue123" not in redact_text(json_real_tok)

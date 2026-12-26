@@ -731,6 +731,9 @@ class AcpSessionPool:
         return self._evict_matching(lambda slot: cur_time - slot.last_idle_at >= self.idle_timeout_s)
 
     def evict_workspace(self, workspace_path: str | Path) -> int:
+        return int(self.evict_workspace_detailed(workspace_path)["evicted_count"])
+
+    def evict_workspace_detailed(self, workspace_path: str | Path) -> dict[str, Any]:
         root = Path(workspace_path).resolve()
 
         def matches(slot: PooledSessionSlot) -> bool:
@@ -739,7 +742,45 @@ class AcpSessionPool:
             except (OSError, RuntimeError, ValueError):
                 return False
 
-        return len(self._evict_matching(matches))
+        evicted_keys: list[SessionPoolKey] = []
+        records_to_close: list[tuple[PooledSessionSlot, OwnedClientRecord]] = []
+        active_remaining = 0
+
+        with self._lock:
+            for key, slot in list(self._slots.items()):
+                if not matches(slot):
+                    continue
+                if slot.state != PooledSessionState.IDLE or slot.queue_size > 0 or slot.turn_lock.locked():
+                    active_remaining += 1
+                    continue
+                slot.state = PooledSessionState.DRAINING
+                del self._slots[key]
+                evicted_keys.append(key)
+                rec = slot.ownership_record
+                if rec is not None and self._begin_close_locked(rec):
+                    records_to_close.append((slot, rec))
+
+        closed_count = 0
+        quarantined_count = 0
+        for slot, rec in records_to_close:
+            closed_ok = self._execute_close(rec)
+            with self._lock:
+                if closed_ok:
+                    slot.state = PooledSessionState.DEAD
+                    closed_count += 1
+                else:
+                    slot.state = PooledSessionState.QUARANTINED
+                    quarantined_count += 1
+
+        evicted_count = len(evicted_keys)
+        all_closed = (quarantined_count == 0) and (closed_count == len(records_to_close))
+        return {
+            "evicted_count": evicted_count,
+            "closed_count": closed_count,
+            "quarantined_count": quarantined_count,
+            "active_remaining": active_remaining,
+            "all_closed": all_closed,
+        }
 
     def _evict_matching(self, matches: Callable[[PooledSessionSlot], bool]) -> list[SessionPoolKey]:
         evicted_keys: list[SessionPoolKey] = []
