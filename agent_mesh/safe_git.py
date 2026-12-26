@@ -34,23 +34,53 @@ def git_binary() -> str:
 _USER_SETTINGS = (("core.excludesFile", "path"), ("core.autocrlf", None), ("core.eol", None))
 
 
+def _user_config_env(home: str, profile: str, xdg: str, scope: str) -> dict[str, str]:
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C",
+    }
+    if scope == "--global":
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+    elif scope == "--system":
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+    for key in ("SYSTEMROOT", "WINDIR", "PROGRAMDATA"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    if not home:
+        for key in ("HOMEDRIVE", "HOMEPATH"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+    if home:
+        env["HOME"] = home
+    if profile:
+        env["USERPROFILE"] = profile
+    if xdg:
+        env["XDG_CONFIG_HOME"] = xdg
+    return env
+
+
 @lru_cache(maxsize=8)
 def _user_flags(home: str, profile: str, xdg: str) -> tuple[str, ...]:
     """The few operator settings that only describe files. Reading them runs nothing.
 
     Without them git ignores the operator's global ignore rules (which often cover secrets) and
     rewrites line endings. Everything else in the global and system configuration stays unused."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     flags: list[str] = []
     for key, kind in _USER_SETTINGS:
         value = ""
         for scope in ("--global", "--system"):
-            args = [git_binary(), "config", scope, "--includes"]
+            args = [git_binary(), *_GIT_FLAGS, "config", scope, "--includes"]
             args += [f"--type={kind}"] if kind else []
             try:
                 proc = subprocess.run(
                     [*args, "--get", key], capture_output=True, text=True, timeout=5, check=False,
-                    env=env, cwd=os.path.abspath(os.sep), stdin=subprocess.DEVNULL,
+                    env=_user_config_env(home, profile, xdg, scope),
+                    cwd=os.path.abspath(os.sep), stdin=subprocess.DEVNULL,
                 )
             except (OSError, subprocess.SubprocessError):
                 continue

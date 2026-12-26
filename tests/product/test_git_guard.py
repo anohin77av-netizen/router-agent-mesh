@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent_mesh import worker_access
+from agent_mesh import safe_git, worker_access
 from agent_mesh.adapters.worktree_verifier import _git as verifier_git
 from agent_mesh.gdrive_inbox_exchange import _git_info
 from agent_mesh.hooks import readonly_manifest as manifest
@@ -125,35 +125,54 @@ def test_linked_lifecycle_and_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("GUARD_TEST_SECRET", "fixture")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
     hook, flt = _make_hook(tmp_path, repo)
-    with patch("subprocess.run", wraps=subprocess.run) as spy:
-        wt = manager.create_task_worktree(agent="qa", task_id="one")
-        private = linked_gitdir(wt.path)
-        assert private.parent == repo / ".git/worktrees"
-        before = manifest.snapshot(str(wt.path))
-        (private / "note").touch()
-        (repo / ".git/hooks/example").touch()
-        after = manifest.snapshot(str(wt.path))
-        assert before and after
-        assert set(_diff_worktree_snapshots(before, after)) == {".git/worktree/note", ".git/hooks/example"}
-        _, res = _run(hook, wt.path, payload=_ro_payload(), modular=True)
-        assert res.acceptance_state == "ACCEPTED"
-        (wt.path / "mod.py").write_text("x = 5\n")
-        assert _git_info(wt.path)["git_status"]
-        assert verifier_git(wt.path, "rev-parse", "HEAD")
-        pairs, diff, errors = flt._discover_git_changes(wt.path, tmp_path / "refs")
-        assert pairs and diff and not errors
-        assert "x = 5" in manager.capture_diff_artifact(wt)["patch"]
-        manager.cleanup_worktree(wt)
-        assert not wt.path.exists()
+    safe_git._user_flags.cache_clear()
+    try:
+        with patch("subprocess.run", wraps=subprocess.run) as spy:
+            wt = manager.create_task_worktree(agent="qa", task_id="one")
+            private = linked_gitdir(wt.path)
+            assert private.parent == repo / ".git/worktrees"
+            before = manifest.snapshot(str(wt.path))
+            (private / "note").touch()
+            (repo / ".git/hooks/example").touch()
+            after = manifest.snapshot(str(wt.path))
+            assert before and after
+            assert set(_diff_worktree_snapshots(before, after)) == {".git/worktree/note", ".git/hooks/example"}
+            _, res = _run(hook, wt.path, payload=_ro_payload(), modular=True)
+            assert res.acceptance_state == "ACCEPTED"
+            (wt.path / "mod.py").write_text("x = 5\n")
+            assert _git_info(wt.path)["git_status"]
+            assert verifier_git(wt.path, "rev-parse", "HEAD")
+            pairs, diff, errors = flt._discover_git_changes(wt.path, tmp_path / "refs")
+            assert pairs and diff and not errors
+            assert "x = 5" in manager.capture_diff_artifact(wt)["patch"]
+            manager.cleanup_worktree(wt)
+            assert not wt.path.exists()
+    finally:
+        safe_git._user_flags.cache_clear()
+    config_calls = 0
+    repo_calls = 0
     for call in spy.call_args_list:
         cmd, env = call.args[0], call.kwargs["env"]
         assert "GUARD_TEST_SECRET" not in env and "GIT_CONFIG_COUNT" not in env
-        assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == os.devnull
         assert {"core.fsmonitor=false", f"core.hooksPath={os.devnull}", "protocol.allow=never"} <= set(cmd)
-        assert any(a.startswith("--git-dir=") for a in cmd)
-        assert any(a.startswith("--work-tree=") for a in cmd)
-        if "diff" in cmd or "show" in cmd:
-            assert {"--no-ext-diff", "--no-textconv", "--ignore-submodules=all"} <= set(cmd)
+        if "config" in cmd and ("--global" in cmd or "--system" in cmd):
+            config_calls += 1
+            assert call.kwargs.get("cwd") == os.path.abspath(os.sep)
+            assert call.kwargs.get("stdin") == subprocess.DEVNULL
+            assert "--get" in cmd and cmd[-1] in {"core.excludesFile", "core.autocrlf", "core.eol"}
+            if "--global" in cmd:
+                assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+            else:
+                assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+        else:
+            repo_calls += 1
+            assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_CONFIG_GLOBAL"] == os.devnull
+            assert any(a.startswith("--git-dir=") for a in cmd)
+            assert any(a.startswith("--work-tree=") for a in cmd)
+            if "diff" in cmd or "show" in cmd:
+                assert {"--no-ext-diff", "--no-textconv", "--ignore-submodules=all"} <= set(cmd)
+    assert repo_calls >= 5
+    assert config_calls >= 1
 
 
 def test_fake_registration_refused(tmp_path):
@@ -309,3 +328,48 @@ def test_readonly_subdir_rejects_write_dotgit_traversal_and_links(tmp_path, monk
     else:
         link_path.symlink_to(outside, target_is_directory=True)
         _call(str(link_path), read_only=True)
+
+
+def test_user_flags_cold_start_uses_clean_env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "global_ignore").write_text("*.secret\n", encoding="utf-8")
+    (home / ".gitconfig").write_text(
+        f"[core]\n\texcludesFile = {(home / 'global_ignore').as_posix()}\n\tautocrlf = true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    decoy = {
+        "GUARD_TEST_SECRET": "fixture",
+        "OPENAI_API_KEY": "sk-test-never-leak",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.autocrlf",
+        "GIT_CONFIG_VALUE_0": "false",
+        "GIT_DIR": str(tmp_path / "poison"),
+    }
+    for k, v in decoy.items():
+        monkeypatch.setenv(k, v)
+    allowed = {
+        "PATH", "SYSTEMROOT", "WINDIR", "PROGRAMDATA", "HOMEDRIVE", "HOMEPATH",
+        "HOME", "USERPROFILE", "XDG_CONFIG_HOME",
+        "GIT_ATTR_NOSYSTEM", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT",
+        "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "LC_ALL",
+    }
+    safe_git._user_flags.cache_clear()
+    try:
+        with patch("subprocess.run", wraps=subprocess.run) as spy:
+            flags = safe_git.user_flags()
+    finally:
+        safe_git._user_flags.cache_clear()
+    assert spy.call_count >= 1
+    assert "core.autocrlf=true" in flags
+    assert any(
+        f.startswith("core.excludesFile=") and Path(f.split("=", 1)[1]).name == "global_ignore"
+        for f in flags
+    )
+    for call in spy.call_args_list:
+        env = call.kwargs["env"]
+        assert not (set(decoy) & set(env))
+        assert set(env.keys()) <= allowed
