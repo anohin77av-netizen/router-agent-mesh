@@ -207,6 +207,7 @@ def get_exposed_tools_for_context(
     agent_id: str | None = None,
     task_id: str | None = None,
     session_id: str | None = None,
+    promote_on_demand: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build filtered tools/list for a session context (eager + operator_only + 2 meta-tools)."""
     eff_role = str(principal_role or "anonymous")
@@ -227,6 +228,13 @@ def get_exposed_tools_for_context(
         if principal_scopes is not None
         else None
     )
+    promoted: set[str] = set()
+    if promote_on_demand is not None:
+        for raw in promote_on_demand:
+            if len(promoted) >= 12:
+                break
+            if isinstance(raw, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}", raw):
+                promoted.add(raw)
 
     tools: list[dict[str, Any]] = []
     scoped = _stage_scoped_checker(
@@ -235,8 +243,20 @@ def get_exposed_tools_for_context(
     for rec in catalog.records:
         if rec.effect == EffectClass.DISABLED:
             continue
-        if rec.exposure in {"pipeline_only", "on_demand"}:
+        if rec.exposure == "pipeline_only":
             continue
+        if rec.exposure == "on_demand":
+            if not promoted:
+                continue
+            nm = rec.name_mapping
+            identifiers = {
+                _mcp_wire_name(rec),
+                nm.canonical_id,
+                *((nm.v6_mcp_name,) if nm.v6_mcp_name else ()),
+                *nm.aliases,
+            }
+            if not identifiers.intersection(promoted):
+                continue
         if rec.exposure == "operator_only" and not can_access_operator_tool(
             rec,
             eff_role,

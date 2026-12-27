@@ -50,4 +50,4 @@ def test_task_gateway(tmp_path):
     assert [r["canonical_id"] for r in json.loads(result["result"]["content"][0]["text"])["items"]] == [
         "code.tests.run"
     ]
-    assert selected_tools({"a": {"name": "a"}}, set(), view="task") == [{"name": "a"}]
+    assert selected_tools({"a": {"name": "a"}}, set(), view="task") == []  # Explicit profiles also constrain legacy listings.

@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import json
 from pathlib import Path
+import re
 import secrets
 import sys
 import threading
@@ -969,6 +970,13 @@ class JsonRpcRouterMixin:
             return _rpc_error(req_id, -32601, "Method not found: mesh.exposed_tools")
         meta = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
         allowed_modules = params.get("allowed_modules", meta.get("allowed_modules"))
+        raw_promote = params.get("promote_on_demand", meta.get("promote_on_demand"))
+        promoted: list[str] | None = None
+        if isinstance(raw_promote, (list, tuple)):
+            promoted = [
+                item for item in raw_promote[:12]
+                if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}", item)
+            ]
         try:
             tools = self.contract_hook.get_exposed_tools_for_context(
                 allowed_modules,
@@ -977,6 +985,7 @@ class JsonRpcRouterMixin:
                 hop_depth=int(hop_depth or 0),
                 **self._stage_discovery_context(caller, params, meta, root_conversation_id),
                 include_meta_tools=bool(params.get("include_meta_tools", True)),
+                promote_on_demand=promoted,
             )
         except Exception as exc:
             rpc_err = _rpc_error_from_exception(req_id, exc)

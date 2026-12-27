@@ -206,6 +206,8 @@ class AcpDispatchMixin:
                 normalized.pop(key, None)
             else:
                 normalized[key] = val
+        from agent_mesh.task_kit import assignment
+        assignment(normalized)
         return normalized
 
     def _collides_with_non_worker_owner(self, candidate: str) -> bool:
@@ -439,6 +441,22 @@ class AcpDispatchMixin:
         worker_owner_id: str | None = None
         want_board = bool(norm.get("board_mcp"))
         want_read = bool(norm.get("read_tools_mcp"))
+        from agent_mesh.task_kit import SKILLS, assignment
+        kit = assignment(norm)
+        if kit is not None:
+            tools, skills = kit
+            want_board = bool(set(tools).intersection(_ACP_BOARD_MCP_TOOLS))
+            want_read = bool(set(tools).intersection(_ACP_READ_MCP_TOOLS))
+            if tools and not self.gateway_url:
+                raise ValueError("Assigned tools require the worker gateway")
+            request["operation"] = "start"
+            signature = json.dumps([norm.get("session_affinity_key"), tools, skills])
+            request["session_affinity_key"] = "kit-" + hashlib.sha256(signature.encode()).hexdigest()[:24]
+            request["prompt"] += "\nAssigned Mesh tools: " + (", ".join(tools) or "none")
+            for skill in skills:
+                request["prompt"] += f"\n[{skill}] {SKILLS[skill]}"
+            if len(request["prompt"]) > 131072:
+                raise ValueError("Task kit exceeds ACP prompt limit")
         if want_board or want_read:
             raw_owner = norm.get("worker_owner_id") or (
                 f"acp-{norm['profile_id']}-{norm.get('session_affinity_key') or task_id}"
@@ -457,7 +475,7 @@ class AcpDispatchMixin:
                 (tuple(_ACP_BOARD_MCP_TOOLS) if want_board else ())
                 + (tuple(_ACP_READ_MCP_TOOLS) if want_read else ())
             )
-            request["allowed_mcp_tools"] = allowed_tools
+            request["allowed_mcp_tools"] = tuple(kit[0]) if kit is not None else allowed_tools
             if norm["profile_id"] == "qwen_acp" and request.get("requested_mode") is None:
                 # Qwen plan mode blocks non-readOnly MCP tools before permission callback;
                 # "default" delegates every non-readOnly call to AcpClientTools (fail-closed).
@@ -472,6 +490,9 @@ class AcpDispatchMixin:
                         profile_binding="" if norm["fallback_profiles"] else norm["profile_id"],
                     )
                 ]
+                if kit is not None:
+                    for tool in kit[0]:
+                        request["mcp_servers"][0]["args"].extend(["--only-tool", tool])
         dispatch = self._resolve_acp_dispatcher()
         t0 = time.monotonic()
         eviction_result: dict[str, Any] | None = None
@@ -619,6 +640,9 @@ class AcpDispatchMixin:
             "elapsed_s": round(elapsed, 4),
             "execution": exec_block,
         }
+        if kit is not None:
+            res_payload["assigned_kit"] = {"tools": kit[0], "skills": kit[1]}
+            res_payload["mcp_servers_attached"] = bool(request.get("mcp_servers"))
         if isinstance(raw_stop_reason, str) and raw_stop_reason:
             res_payload["stop_reason"] = raw_stop_reason
         if review:
@@ -952,6 +976,12 @@ class AcpDispatchMixin:
                 if escaped != prompt:
                     cause = cause.replace(escaped, "<redacted>")
             cause = _trim_utf8(redact_secrets(cause).encode("utf-8", "replace").decode("utf-8"), _ACP_SUMMARY_MAX_BYTES)
+            err_kit: tuple[list[str], list[str]] | None = None
+            try:
+                from agent_mesh.task_kit import assignment as _kit_assignment
+                err_kit = _kit_assignment(payload)
+            except Exception:
+                err_kit = None
             artifact = redact_secrets({
                 "status": "error",
                 "profile_id": payload.get("profile_id") or payload.get("agent") or payload.get("pipeline") or skill,
@@ -959,6 +989,7 @@ class AcpDispatchMixin:
                 "elapsed_s": round(time.monotonic() - run.start, 4),
                 "exitCode": 1, "files_modified": [], "action_items": [],
                 **({"worktree_path": str(payload["worktree_path"])} if payload.get("worktree_path") else {}),
+                **({"assigned_kit": {"tools": err_kit[0], "skills": err_kit[1]}} if err_kit is not None else {}),
             })
             try:
                 path = self._acp_artifact_path(task_id)

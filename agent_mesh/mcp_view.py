@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
 from typing import Any
 
@@ -28,6 +29,7 @@ _ORCHESTRATOR_CORE_TOOLS = frozenset({
     "forum_write",
 })
 _PROFILES = {
+    "adaptive": _DISCOVERY | {"acp_dispatch", "tasks_wait_any", "board_summary", "get_task", "cancel_task"},
     "task": _ORCHESTRATOR_CORE_TOOLS,
     "minimal": _DISCOVERY | {"board_summary", "tasks_wait_any"},
     "worker": _DISCOVERY | {"board_summary", "forum_read", "forum_write", "inbox_lease", "inbox_ack"},
@@ -45,7 +47,7 @@ def selected_tools(
     view: str = "agent",
     preserve_tools: frozenset[str] | set[str] = frozenset(),
 ) -> list[dict[str, Any]]:
-    if not _DISCOVERY.issubset(tools):
+    if view not in _PROFILES and not _DISCOVERY.issubset(tools):
         return list(tools.values())
     hidden_exposures = {"eager", "operator_only"} if hide_operator_only else {"eager"}
     result = []
@@ -137,6 +139,45 @@ def success(payload: dict[str, Any], view: str, *, task: bool = False) -> dict[s
     return {"content": [{"type": "text", "text": _json(payload)}], "isError": False}
 
 
+def listing_result(
+    result: dict[str, Any],
+    listed: list[dict[str, Any]],
+    view: str,
+    *,
+    core_tools: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Report partial discovery and unresolved adaptive core names without leaking hidden tools."""
+    updated = {**result, "tools": listed}
+    if "count" in updated:
+        updated["count"] = len(listed)
+    if view in _PROFILES:
+        missing = sorted(_DISCOVERY.difference(t["name"] for t in listed))
+        profile_info: dict[str, Any] = {"view": view}
+        if missing:
+            profile_info["missing"] = missing
+        if view == "adaptive" and core_tools:
+            listed_ids: set[str] = set()
+            for t in listed:
+                nm = t.get("name")
+                if isinstance(nm, str) and nm:
+                    listed_ids.add(nm)
+                cid = t.get("canonical_id")
+                if isinstance(cid, str) and cid:
+                    listed_ids.add(cid)
+            missing_core = sorted(
+                {c for c in core_tools if isinstance(c, str) and c and c not in listed_ids}
+            )
+            if missing_core:
+                profile_info["missing_core"] = missing_core
+        if len(profile_info) > 1:
+            meta = result.get("_meta")
+            updated["_meta"] = {
+                **(meta if isinstance(meta, dict) else {}),
+                "router-agent-mesh/profile": profile_info,
+            }
+    return updated
+
+
 def bridge_response(
     method: str,
     response: dict[str, Any],
@@ -144,6 +185,7 @@ def bridge_response(
     pins: set[str],
     *,
     hide_operator_only: bool = False,
+    core_tools: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Adapt only known Router Bus frames after the bridge's existing redaction."""
     result = response.get("result")
@@ -151,6 +193,8 @@ def bridge_response(
         return response
     if method == "tools/list":
         tools = result.get("tools")
+        if view in _PROFILES and isinstance(tools, list):
+            tools = [t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)]
         if not isinstance(tools, list) or not all(
             isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools
         ):
@@ -161,10 +205,7 @@ def bridge_response(
             hide_operator_only=(hide_operator_only or view in {"minimal", "orchestrator"}),
             view=view,
         )
-        updated = {**result, "tools": listed}
-        if "count" in updated:
-            updated["count"] = len(listed)
-        return {**response, "result": updated}
+        return {**response, "result": listing_result(result, listed, view, core_tools=core_tools)}
     payload = result.get("structuredContent")
     if method != "tools/call" or result.get("isError") not in (False, None) or not isinstance(payload, dict):
         return response

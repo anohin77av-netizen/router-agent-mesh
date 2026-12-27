@@ -332,6 +332,7 @@ class GatewayContractHook(_PolicyReloadMixin, _StageKitBridgeMixin, _Idempotency
         task_id: str | None = None,
         session_id: str | None = None,
         include_meta_tools: bool = True,
+        promote_on_demand: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Build filtered tools/list for a session context (eager + operator_only + 2 meta-tools)."""
         snap = self._policy_snapshot
@@ -350,6 +351,7 @@ class GatewayContractHook(_PolicyReloadMixin, _StageKitBridgeMixin, _Idempotency
             modular_adapters_enabled=snap.modular_adapters_enabled,
             default_allowed_modules=self.default_allowed_modules,
             role_default_scopes=self._role_default_scopes,
+            promote_on_demand=promote_on_demand,
         )
 
         if include_meta_tools and scopes and allowed_modules is None and self.default_allowed_modules is None:

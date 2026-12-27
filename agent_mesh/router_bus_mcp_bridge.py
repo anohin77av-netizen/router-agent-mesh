@@ -62,6 +62,8 @@ class RouterBusMcpStdioBridge:
         read_tools: bool = False,
         mcp_view: str = "full",
         pins: tuple[str, ...] = (),
+        core_tools: tuple[str, ...] = (),
+        only_tools: tuple[str, ...] = (),
         hide_operator_only: bool = False,
         allowed_modules: tuple[str, ...] = (),
         worktree_path: str | Path | None = None,
@@ -81,11 +83,25 @@ class RouterBusMcpStdioBridge:
             raise ValueError("invalid MCP view")
         self.mcp_view = mcp_view
         self.pins = set(pins)
+        self.core_tools: tuple[str, ...] = tuple(
+            c for c in core_tools if isinstance(c, str) and c.strip()
+        )
+        if self.mcp_view == "adaptive":
+            self.pins.update(self.core_tools)
+        self._only = frozenset(only_tools)
+        if self._only:
+            broad = (_BOARD_INBOX_TOOLS if board_only else frozenset()) | (
+                _ACP_WORKER_READ_TOOLS if read_tools else frozenset()
+            )
+            if not self._only.issubset(broad):
+                raise ValueError("Task kit exceeds attached channel")
         self.hide_operator_only = bool(hide_operator_only)
         self.allowed_modules = tuple(m.strip() for m in allowed_modules if isinstance(m, str) and m.strip())
 
     @property
     def _worker_tool_allowlist(self) -> frozenset[str] | None:
+        if self._only:
+            return self._only
         if self.board_only and self.read_tools:
             return _BOARD_INBOX_TOOLS | _ACP_WORKER_READ_TOOLS
         if self.board_only:
@@ -137,6 +153,8 @@ class RouterBusMcpStdioBridge:
         if self.allowed_modules and not present("allowed_modules"):
             meta["allowed_modules"] = list(self.allowed_modules)
         if method == "tools/list":
+            if self.mcp_view == "adaptive" and self.core_tools and not present("promote_on_demand"):
+                meta["promote_on_demand"] = list(self.core_tools[:12])
             if meta == existing_meta or not meta:
                 return frame
             return {**frame, "params": {**params, "_meta": meta}}
@@ -357,7 +375,12 @@ class RouterBusMcpStdioBridge:
                 return resp
             eff_view = "full" if self.read_tools else self.mcp_view
             resp = bridge_response(
-                method, resp, eff_view, self.pins, hide_operator_only=self.hide_operator_only,
+                method,
+                resp,
+                eff_view,
+                self.pins,
+                hide_operator_only=self.hide_operator_only,
+                core_tools=self.core_tools,
             )
             result = resp.get("result")
             if (allowlist is not None and method == "tools/list" and "error" not in resp
@@ -453,12 +476,9 @@ def serve_stdio_stream(
             fut.result()
 
 
-def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(description="Stdio-to-HTTP bridge for Router Bus MCP (/mcp)")
+def _bridge_parser(*, migration: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(allow_abbrev=not migration, add_help=not migration,
+                                     exit_on_error=not migration, description="Stdio-to-HTTP bridge for Router Bus MCP (/mcp)")
     add_runtime_arguments(parser)
     parser.add_argument(
         "--board-only",
@@ -475,6 +495,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=sorted(VALID_VIEWS),
         default="full",
     )
+    parser.add_argument("--only-tool", action="append", default=[], help="Narrow worker transport")
+    parser.add_argument("--core-tool", action="append", default=[], help="Locally selected adaptive tool")
     parser.add_argument("--pin", action="append", default=[], help="Keep a canonical capability in tools/list")
     parser.add_argument(
         "--hide-operator-only",
@@ -492,6 +514,35 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Assigned worktree path injected into _meta.worktree_path without changing --state-dir workspace binding.",
     )
+    return parser
+
+
+def validate_bridge_args(argv: list[str]) -> argparse.Namespace:
+    """Validate managed client options without reading credentials or opening a connection."""
+    if not isinstance(argv, list) or not all(isinstance(a, str) and a.strip() for a in argv):
+        raise ValueError("Invalid bridge arguments")
+    seen: set[str] = set()
+    for arg in argv:
+        if arg.startswith("--"):
+            name = arg.partition("=")[0]
+            if arg.endswith("=") or name in seen and name not in {"--pin", "--module", "--core-tool", "--only-tool"}:
+                raise ValueError("Repeated bridge option")
+            seen.add(name)
+    try:
+        args, unknown = _bridge_parser(migration=True).parse_known_args(argv)
+    except argparse.ArgumentError:
+        raise ValueError("Invalid bridge options") from None
+    if unknown or not args.role:
+        raise ValueError("Explicit role and recognized bridge options required")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = _bridge_parser()
     args, _ = parser.parse_known_args(argv)
     if getattr(args, "workspace", None) is None:
         args.workspace = str(Path(__file__).resolve().parent.parent)
@@ -504,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
         read_tools=bool(args.read_tools),
         mcp_view=args.mcp_view,
         pins=tuple(args.pin),
+        core_tools=tuple(args.core_tool),
+        only_tools=tuple(args.only_tool),
         hide_operator_only=bool(args.hide_operator_only),
         allowed_modules=tuple(args.module),
         worktree_path=args.worktree_path,

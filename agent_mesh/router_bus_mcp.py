@@ -75,6 +75,14 @@ _TOOL_SCOPES = dict(
     mesh_pipeline_run="task:send",
     mesh_batch_invoke="task:get",
 )
+_KIT_PROPERTIES = {
+    "task_tools": {"type": "array", "uniqueItems": True,
+                   "items": {"enum": sorted(_ACP_WORKER_ALLOWED_MCP_TOOLS)},
+                   "description": "Exact ACP worker subset. Board tools require board_mcp. Empty disables attached MCP."},
+    "task_skills": {"type": "array", "uniqueItems": True,
+                    "items": {"enum": ["locate", "review", "verify", "handoff", "edit"]},
+                    "description": "Short instructions for a fresh session. Specify task_tools too or none attach."},
+}
 _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
     {
         "name": "acp_dispatch",
@@ -98,6 +106,7 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                 "idle_timeout_s": {"type": "number", "minimum": 30, "maximum": 620, "description": "ACP watchdog idle stall limit in seconds (default 420-600 by profile)"},
                 "ttft_timeout_s": {"type": "number", "minimum": 15, "maximum": 600},
                 "watchdog": {"type": "object", "description": "Optional explicit TurnWatchdogConfig overrides"},
+                **_KIT_PROPERTIES,
                 "board_mcp": {"type": "boolean", "default": False},
                 "read_tools_mcp": {
                     "type": "boolean",
@@ -126,6 +135,7 @@ _ORCHESTRATOR_TOOL_DEFS: tuple[dict[str, Any], ...] = (
                             "idle_timeout_s": {"type": "number", "minimum": 30, "maximum": 620},
                             "ttft_timeout_s": {"type": "number", "minimum": 15, "maximum": 600},
                             "watchdog": {"type": "object"},
+                            **_KIT_PROPERTIES,
                             "board_mcp": {"type": "boolean"},
                             "read_tools_mcp": {
                                 "type": "boolean",
@@ -1292,6 +1302,8 @@ class RouterBusMcpServer:
                     allow_fs and arguments.get("read_tools_mcp") is not False
                     and item.get("read_tools_mcp") is not False
                 )
+                from .task_kit import attach
+                attach(arguments, item, data_part)
                 wd_raw = item.get("watchdog") if item.get("watchdog") is not None else arguments.get("watchdog")
                 wd_cfg: dict[str, Any] = dict(wd_raw) if isinstance(wd_raw, dict) else {}
                 eff_idle = item.get("idle_timeout_s") if item.get("idle_timeout_s") is not None else arguments.get("idle_timeout_s")
@@ -1327,10 +1339,12 @@ class RouterBusMcpServer:
                     raise ValueError("tasks must be a list of 1..16 ACP task dicts")
                 submitted: list[dict[str, Any]] = []
                 pending_ids: list[str] = []
+                prepared = []
                 for idx, entry in enumerate(raw_tasks):
                     if not isinstance(entry, dict):
                         raise ValueError(f"tasks[{idx}] must be an object")
-                    tid, rpc_obj = _build_acp_rpc(entry, force_mode="async")
+                    prepared.append((entry, *_build_acp_rpc(entry, force_mode="async")))
+                for entry, tid, rpc_obj in prepared:
                     gw_res = self._post_gateway(
                         rpc_obj,
                         extra_headers=extra_headers,
@@ -1691,7 +1705,8 @@ class RouterBusMcpServer:
             if principal and principal.has_scope("forum:review") and not principal.has_scope("board:write"):
                 visible = [forum.review_tool(t) if t["name"] == "forum_write" else t for t in visible]
             if not self.modular_mcp_tools:
-                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": visible}}
+                response = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": visible}}
+                return mcp_view.bridge_response("tools/list", response, self._view, self._pins)
             if self.current_depth > 0 and not (hop_token or os.environ.get("ROUTER_BUS_HOP")
                                                or (self.config and self.config.hop_token)):
                 return {"jsonrpc": "2.0", "id": req_id, "error": {
@@ -1713,8 +1728,16 @@ class RouterBusMcpServer:
             except ValueError as exc:
                 return {"jsonrpc": "2.0", "id": req_id,
                         "error": {"code": -32602, "message": str(exc)}}
-            discovery = {"allowed_modules": list(allowed_modules)
+            discovery: dict[str, Any] = {"allowed_modules": list(allowed_modules)
                          if isinstance(allowed_modules, (set, frozenset)) else allowed_modules}
+            raw_promote = params.get("promote_on_demand", metadata.get("promote_on_demand"))
+            if isinstance(raw_promote, (list, tuple)):
+                clean_promote = [
+                    item for item in raw_promote[:12]
+                    if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}", item)
+                ]
+                if clean_promote:
+                    discovery["promote_on_demand"] = clean_promote
             if stage:
                 discovery["metadata"] = stage
             try:
@@ -1760,9 +1783,7 @@ class RouterBusMcpServer:
                     view=self._view,
                 )
             )
-            updated = {**result, "tools": listed}
-            if "count" in updated:
-                updated["count"] = len(listed)
+            updated = mcp_view.listing_result(result, listed, self._view)
             return {**resp, "result": updated}
         if method == "tools/call":
             try:

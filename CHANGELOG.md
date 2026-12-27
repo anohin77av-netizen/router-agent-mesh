@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.4.9
+
+- Load a local adaptive core and narrow ACP task tools and skill instructions per assignment.
+
+- Keep explicit compact profiles bounded during incomplete discovery. Report missing discovery tools in MCP metadata.
+
+- Share bridge argument validation with Router client migration. Keep existing runtime defaults.
+- Include post-0.4.6 fixes through ded047a for read-only evidence, ACP cancellation and commit checks.
+
 ## 0.4.6
 
 - Test clean wheel installs on Linux and Windows with Python 3.11 and 3.12. Gate PyPI publishing on CI and a matching version tag.
