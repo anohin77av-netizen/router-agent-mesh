@@ -665,3 +665,206 @@ def test_cancel_before_start_and_unconfirmed_stop_never_verified(tmp_path: Path)
     assert rec_unconf["cleanup_state"] == "unknown"
     assert rec_unconf["complete_tree"] is False
     assert rec_unconf["stop_source"] == "cancel_unconfirmed"
+
+
+def test_execute_acp_session_skill_never_overwrites_unconfirmed_turn_on_unrelated_evict(
+    tmp_path: Path,
+) -> None:
+    """M2 + M3: unrelated idle slot eviction must never flip a failed/unconfirmed turn to verified."""
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "T_m2"
+    wt.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    gw = MK4A2AGateway(_DummySupervisor(), repo_root=repo, state_dir=state_dir)
+
+    class _FakePool:
+        def evict_workspace_detailed(self, _cwd: Path) -> dict[str, Any]:
+            # Simulates evicting an unrelated idle slot in the same worktree.
+            return {
+                "evicted_count": 1,
+                "closed_count": 1,
+                "quarantined_count": 0,
+                "active_remaining": 0,
+                "all_closed": True,
+            }
+
+    class _FakeDispatcher:
+        def __init__(self) -> None:
+            self.pool = _FakePool()
+
+        def __call__(self, _req: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "status": "error",
+                "exitCode": 1,
+                "output": "turn failed close",
+                "stop_reason": "cancel_unconfirmed",
+                "stop_confirmed": False,
+                "complete_tree": False,
+                "cleanup_state": "unknown",
+                "execution": {
+                    "complete_tree": False,
+                    "cleanup_state": "unknown",
+                    "stop_confirmed": False,
+                },
+            }
+
+    gw.acp_dispatcher = _FakeDispatcher()
+    res = gw.execute_acp_session_skill({
+        "_task_id": "acp-m2-test",
+        "profile_id": "codex_acp",
+        "prompt": "test",
+        "read_only": True,
+        "release_after_turn": True,
+        "worktree_path": str(wt),
+    })
+    ex = res["execution"]
+    assert ex["complete_tree"] is False
+    assert ex["cleanup_state"] == "unknown"
+    assert ex["stop_confirmed"] is False
+    assert ex["reason"] == "cancel_unconfirmed"
+    assert ex["outcome"] == "canceled"
+    assert ex["session_released"] is False
+
+
+def test_execute_acp_session_skill_read_only_release_cancel_unconfirmed(tmp_path: Path) -> None:
+    """M3: read_only=True with release_after_turn=True enforces cancel_unconfirmed fail-closed."""
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "T_m3"
+    wt.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    gw = MK4A2AGateway(_DummySupervisor(), repo_root=repo, state_dir=state_dir)
+
+    gw.acp_dispatcher = lambda _req: {
+        "status": "error",
+        "exitCode": 1,
+        "output": "unconfirmed",
+        "stop_reason": "cancel_unconfirmed",
+        "cleanup_state": "unverified",
+        "complete_tree": False,
+    }
+    res = gw.execute_acp_session_skill({
+        "_task_id": "acp-m3-test",
+        "profile_id": "codex_acp",
+        "prompt": "test",
+        "read_only": True,
+        "release_after_turn": True,
+        "worktree_path": str(wt),
+    })
+    ex = res["execution"]
+    assert ex["stop_confirmed"] is False
+    assert ex["complete_tree"] is False
+    assert ex["cleanup_state"] == "unknown"
+    assert ex["reason"] == "cancel_unconfirmed"
+    assert ex["outcome"] == "canceled"
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_guard_preserves_retired_tree_verified_on_timeout(tmp_path: Path, verified: bool) -> None:
+    """M5: retire_on_cancel=True preserves retired_tree_verified when stop_reason=='timeout'."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+
+    class _TimeoutClient(_FakeAcpClient):
+        def close(self) -> dict[str, Any]:
+            super().close()
+            return {"cleanup_state": "verified" if verified else "unknown", "complete_tree": verified}
+
+    client = _TimeoutClient(
+        on_prompt=lambda *_args: {
+            "turn_id": "turn_t",
+            "session_id": "sess_fake_1",
+            "stop_reason": "timeout",
+            "result": {"stopReason": "timeout"},
+            "response_text": "",
+        }
+    )
+    pool = AcpSessionPool(
+        state_dir / "acp_pool",
+        client_factory=lambda _key: client,
+        fail_closed_on_quarantined_key=True,
+    )
+    guard = AcpContractGuard(
+        pool=pool,
+        state_dir=state_dir,
+        repo_root=ws,
+        native_allowlist=("agy",),
+        single_agent_pilot=False,
+        secret_scanner=lambda _text: False,
+    )
+    req = AcpTurnRequest(
+        agent="agy_acp",
+        operation="start",
+        prompt="timeout test",
+        pool_key=_make_pool_key(ws),
+        workspace=ws,
+        idempotency_key="timeout-1",
+        correlation_id="timeout-1",
+        retire_on_cancel=True,
+    )
+    try:
+        res = guard.execute_turn(req)
+        assert res.ok is False
+        assert res.stop_reason == "timeout"
+        assert res.complete_tree is verified
+        assert res.stop_confirmed is verified
+        assert res.cleanup_state == ("verified" if verified else "unknown")
+    finally:
+        guard.shutdown(grace_s=0.5)
+
+
+def test_guard_snapshots_cancel_event_inside_pool_acquire(tmp_path: Path) -> None:
+    """M5: a cancel event raised AFTER pool.acquire() exits does not flip a completed turn."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    cancel_ev = threading.Event()
+    client = _FakeAcpClient(
+        on_prompt=lambda *_args: {
+            "turn_id": "turn_snap",
+            "session_id": "sess_fake_1",
+            "stop_reason": "end_turn",
+            "result": {"stopReason": "end_turn"},
+            "response_text": "All checks completed cleanly.",
+        }
+    )
+    pool = AcpSessionPool(
+        state_dir / "acp_pool",
+        client_factory=lambda _key: client,
+        fail_closed_on_quarantined_key=True,
+    )
+    orig_acquire = pool.acquire
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def acquire_then_cancel(*args: Any, **kwargs: Any):
+        with orig_acquire(*args, **kwargs) as c:
+            yield c
+        cancel_ev.set()
+
+    pool.acquire = acquire_then_cancel  # type: ignore[method-assign]
+    guard = AcpContractGuard(
+        pool=pool,
+        state_dir=state_dir,
+        repo_root=ws,
+        native_allowlist=("agy",),
+        single_agent_pilot=False,
+        secret_scanner=lambda _text: False,
+    )
+    req = AcpTurnRequest(
+        agent="agy_acp",
+        operation="start",
+        prompt="snapshot test",
+        pool_key=_make_pool_key(ws),
+        workspace=ws,
+        idempotency_key="snap-1",
+        correlation_id="snap-1",
+        cancel_event=cancel_ev,
+    )
+    try:
+        res = guard.execute_turn(req)
+        assert res.ok is True
+        assert res.stop_reason == "end_turn"
+    finally:
+        guard.shutdown(grace_s=0.5)

@@ -592,9 +592,16 @@ class AcpDispatchMixin:
             "cleanup_state": cleanup_state,
             "outcome": outcome,
         }
+        turn_unconfirmed = (
+            raw_cleanup in {"unknown", "quarantined"}
+            or raw_stop_reason == "cancel_unconfirmed"
+            or stop_confirmed is False
+            or (raw_complete is False and raw_cleanup not in {"session_open", "not_applicable", None})
+        )
         if eviction_result is not None and eviction_result.get("evicted_count", 0) > 0:
             if (
-                eviction_result.get("all_closed") is True
+                not turn_unconfirmed
+                and eviction_result.get("all_closed") is True
                 and eviction_result.get("active_remaining", 0) == 0
                 and eviction_result.get("quarantined_count", 0) == 0
             ):
@@ -607,7 +614,12 @@ class AcpDispatchMixin:
                     stop_confirmed=True,
                     session_released=True,
                 )
-            else:
+            elif (
+                eviction_result.get("quarantined_count", 0) > 0
+                or eviction_result.get("all_closed") is not True
+                or eviction_result.get("active_remaining", 0) > 0
+                or turn_unconfirmed
+            ):
                 complete_tree = False
                 cleanup_state = (
                     "quarantined" if eviction_result.get("quarantined_count", 0) > 0 else "unknown"
@@ -619,7 +631,9 @@ class AcpDispatchMixin:
                     stop_confirmed=False,
                     session_released=False,
                 )
-        if not norm["read_only"] and raw_stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}:
+        if (not norm["read_only"] or norm.get("release_after_turn") is True) and raw_stop_reason in {
+            "canceled", "cancelled", "cancel_unconfirmed"
+        }:
             if not (complete_tree is True and cleanup_state == "verified" and stop_confirmed is True):
                 stop_confirmed = False
                 exec_block.update(stop_confirmed=False, complete_tree=False, cleanup_state="unknown",

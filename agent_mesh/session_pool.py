@@ -371,7 +371,6 @@ class AcpSessionPool:
         if not math.isfinite(timeout_s):
             raise ValueError("Session acquisition timeout must be finite")
         deadline = time.monotonic() + timeout_s
-        retried_retired_slot = False
         while True:
             slot: PooledSessionSlot
             rec: OwnedClientRecord | None = None
@@ -539,6 +538,7 @@ class AcpSessionPool:
                             queue_held = False
                     raise TimeoutError(f"Timed out waiting for session slot start: {key}")
 
+                should_retry_before_lock = False
                 with self._lock:
                     if slot.start_error is not None:
                         if queue_held:
@@ -546,7 +546,6 @@ class AcpSessionPool:
                             queue_held = False
                         raise RuntimeError(f"Session slot failed during start: {slot.start_error}")
                     if self._closed or slot.state in (
-                        PooledSessionState.DEAD,
                         PooledSessionState.QUARANTINED,
                         PooledSessionState.DRAINING,
                     ):
@@ -558,6 +557,23 @@ class AcpSessionPool:
                             if self._closed
                             else f"Session slot is in invalid state: {slot.state}"
                         )
+                    if slot.state == PooledSessionState.DEAD:
+                        rec_check = slot.ownership_record
+                        is_evicted = self._slots.get(key) is not slot
+                        if is_evicted and rec_check is not None and rec_check.state == ClientOwnershipState.CLOSED:
+                            if queue_held:
+                                slot.queue_size = max(0, slot.queue_size - 1)
+                                queue_held = False
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("Session acquisition deadline expired")
+                            should_retry_before_lock = True
+                        elif not (is_evicted and rec_check is not None and rec_check.state == ClientOwnershipState.CLOSING):
+                            if queue_held:
+                                slot.queue_size = max(0, slot.queue_size - 1)
+                                queue_held = False
+                            raise RuntimeError(f"Session slot is in invalid state: {slot.state}")
+                if should_retry_before_lock:
+                    continue
 
             # Acquire turn queue execution lock for this session
             remaining = max(0.0, deadline - time.monotonic())
@@ -574,6 +590,21 @@ class AcpSessionPool:
             unresolved_turn = False
             evicted_dead_slot = False
             try:
+                rec_closing: OwnedClientRecord | None = None
+                with self._lock:
+                    if (
+                        not self._closed
+                        and not should_start
+                        and slot.state == PooledSessionState.DEAD
+                        and self._slots.get(key) is not slot
+                        and slot.ownership_record is not None
+                        and slot.ownership_record.state == ClientOwnershipState.CLOSING
+                    ):
+                        rec_closing = slot.ownership_record
+                if rec_closing is not None:
+                    rem_close = max(0.0, deadline - time.monotonic())
+                    if rem_close <= 0.0 or not rec_closing.done_event.wait(timeout=rem_close):
+                        raise TimeoutError("Session acquisition deadline expired while waiting for retired slot close")
                 with self._lock:
                     if time.monotonic() >= deadline:
                         if queue_held:
@@ -586,13 +617,11 @@ class AcpSessionPool:
                     if (
                         not self._closed
                         and not should_start
-                        and not retried_retired_slot
                         and slot.state == PooledSessionState.DEAD
                         and self._slots.get(key) is not slot
                         and slot.ownership_record is not None
                         and slot.ownership_record.state == ClientOwnershipState.CLOSED
                     ):
-                        retried_retired_slot = True
                         continue
                     if self._closed or slot.state in (
                         PooledSessionState.DEAD,
@@ -759,12 +788,15 @@ class AcpSessionPool:
 
         evicted_keys: list[SessionPoolKey] = []
         records_to_close: list[tuple[PooledSessionSlot, OwnedClientRecord]] = []
+        seen_record_ids: set[str] = set()
         active_remaining = 0
 
         with self._lock:
             for key, slot in list(self._slots.items()):
                 if not matches(slot):
                     continue
+                if slot.ownership_record is not None:
+                    seen_record_ids.add(slot.ownership_record.record_id)
                 if slot.state != PooledSessionState.IDLE or slot.queue_size > 0 or slot.turn_lock.locked():
                     active_remaining += 1
                     continue
@@ -787,8 +819,23 @@ class AcpSessionPool:
                     slot.state = PooledSessionState.QUARANTINED
                     quarantined_count += 1
 
+        with self._lock:
+            for rec in self._owned_clients.values():
+                if rec.record_id in seen_record_ids:
+                    continue
+                if not matches(rec.slot):
+                    continue
+                if rec.state == ClientOwnershipState.QUARANTINED:
+                    quarantined_count += 1
+                elif rec.state in (ClientOwnershipState.CLOSING, ClientOwnershipState.STARTING):
+                    active_remaining += 1
+
         evicted_count = len(evicted_keys)
-        all_closed = (quarantined_count == 0) and (closed_count == len(records_to_close))
+        all_closed = (
+            quarantined_count == 0
+            and active_remaining == 0
+            and closed_count == len(records_to_close)
+        )
         return {
             "evicted_count": evicted_count,
             "closed_count": closed_count,

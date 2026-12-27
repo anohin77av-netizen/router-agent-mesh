@@ -427,3 +427,176 @@ def test_session_pool_checking_shutdown_waits_for_inspect(tmp_path: Path):
     assert shutdown_result[0]["cleanup_state"] == "verified"
     assert shutdown_result[0]["unclosed_sessions_count"] == 0
     assert events == ["inspect_start", "inspect_end", "close"]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_pre_turn_lock_race_after_retired_owner(tmp_path: Path, verified: bool):
+    """Waiter queued before owner retires (before reaching turn_lock) retries or sees QUARANTINED."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    spawns = []
+    owner_closed = threading.Event()
+    waiter_queued = threading.Event()
+
+    class ClosingClient(MockAcpClient):
+        def close(self):
+            super().close()
+            owner_closed.set()
+            return {"cleanup_state": "verified" if verified else "unknown", "complete_tree": verified}
+
+    class GateEvent:
+        """Pause waiter between start_event.wait() and the pre-turn_lock state check."""
+        def __init__(self, real: threading.Event) -> None:
+            self._real = real
+            self._paused = False
+
+        def set(self) -> None:
+            self._real.set()
+
+        def is_set(self) -> bool:
+            return self._real.is_set()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            ok = self._real.wait(timeout=timeout)
+            if ok and not self._paused:
+                self._paused = True
+                waiter_queued.set()
+                owner_closed.wait(timeout=5.0)
+                time.sleep(0.05)  # Let owner complete _execute_close and release turn_lock.
+            return ok
+
+    pool = AcpSessionPool(state_dir=tmp_path, client_factory=lambda k: ClosingClient(k, spawns))
+    key = SessionPoolKey("owner", "worker", "codex_acp", "v1", str(tmp_path), "cfg", "ro")
+    turns = []
+
+    def waiter():
+        with pool.acquire(key, timeout_s=5) as client:
+            turns.append(client)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pytest.raises(ValueError, match="owner failed"):
+                with pool.acquire(key) as first:
+                    old = pool._slots[key]
+                    old.start_event = GateEvent(old.start_event)  # type: ignore[assignment]
+                    queued = executor.submit(waiter)
+                    assert waiter_queued.wait(timeout=3.0)
+                    raise ValueError("owner failed")
+            if verified:
+                queued.result(timeout=6.0)
+                assert len(turns) == 1 and turns[0] is not first
+            else:
+                with pytest.raises(RuntimeError, match="QUARANTINED"):
+                    queued.result(timeout=6.0)
+                assert not turns
+            assert first.closed and old.queue_size == 0 and not old.turn_lock.locked()
+    finally:
+        pool.shutdown()
+
+
+def test_queued_turn_waits_on_turn_lock_and_handles_chained_cancels(tmp_path: Path):
+    """3 threads: owner cancels, waiter1 cancels, waiter2 succeeds on a 3rd fresh client."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    spawns = []
+    w1_at_lock = threading.Event()
+    w2_at_lock = threading.Event()
+    clients: list[MockAcpClient] = []
+
+    def factory(k: SessionPoolKey) -> MockAcpClient:
+        c = MockAcpClient(k, spawns)
+        clients.append(c)
+        return c
+
+    pool = AcpSessionPool(state_dir=tmp_path, client_factory=factory)
+    key = SessionPoolKey("owner", "worker", "codex_acp", "v1", str(tmp_path), "cfg", "ro")
+
+    class TrackedLock:
+        def __init__(self, real: threading.Lock, on_wait: threading.Event) -> None:
+            self._real = real
+            self._on_wait = on_wait
+
+        def acquire(self, *args, **kwargs):
+            self._on_wait.set()
+            return self._real.acquire(*args, **kwargs)
+
+        def release(self):
+            return self._real.release()
+
+        def locked(self):
+            return self._real.locked()
+
+    seen: list[MockAcpClient] = []
+    w1_entered = threading.Event()
+    w1_release = threading.Event()
+
+    def waiter1():
+        with pool.acquire(key, timeout_s=5.0) as c:
+            seen.append(c)
+            slot2 = pool._slots[key]
+            slot2.turn_lock = TrackedLock(slot2.turn_lock, w2_at_lock)  # type: ignore[assignment]
+            w1_entered.set()
+            assert w1_release.wait(timeout=5.0)
+            raise ValueError("waiter1 canceled")
+
+    def waiter2():
+        with pool.acquire(key, timeout_s=5.0) as c:
+            seen.append(c)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            with pytest.raises(ValueError, match="owner canceled"):
+                with pool.acquire(key) as c0:
+                    slot0 = pool._slots[key]
+                    slot0.turn_lock = TrackedLock(slot0.turn_lock, w1_at_lock)  # type: ignore[assignment]
+                    f1 = executor.submit(waiter1)
+                    assert w1_at_lock.wait(timeout=3.0)
+                    time.sleep(0.02)
+                    raise ValueError("owner canceled")
+            assert w1_entered.wait(timeout=5.0)
+            f2 = executor.submit(waiter2)
+            assert w2_at_lock.wait(timeout=3.0)
+            time.sleep(0.02)
+            w1_release.set()
+            with pytest.raises(ValueError, match="waiter1 canceled"):
+                f1.result(timeout=6.0)
+            f2.result(timeout=6.0)
+            assert len(clients) == 3
+            assert c0.closed and clients[1].closed
+            assert seen[-1] is clients[2]
+            assert len({id(c) for c in clients}) == 3
+    finally:
+        pool.shutdown()
+
+
+def test_evict_workspace_detailed_reports_quarantined_owned_client(tmp_path: Path):
+    """Quarantined owned client removed from _slots still prevents all_closed=True."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    class FailCloseClient(MockAcpClient):
+        def close(self):
+            self.closed = True
+            return {"cleanup_state": "unknown", "complete_tree": False}
+
+    class OkClient(MockAcpClient):
+        pass
+
+    pool = AcpSessionPool(
+        state_dir=tmp_path / "state",
+        client_factory=lambda k: FailCloseClient(k, []) if k.owner_key == "bad" else OkClient(k, []),
+    )
+    bad_key = SessionPoolKey("bad", "worker", "codex_acp", "v1", str(ws), "cfg", "ro")
+    idle_key = SessionPoolKey("other", "worker", "codex_acp", "v1", str(ws), "cfg", "ro")
+    try:
+        with pytest.raises(ValueError, match="boom"):
+            with pool.acquire(bad_key):
+                raise ValueError("boom")
+        with pool.acquire(idle_key):
+            pass
+        report = pool.evict_workspace_detailed(ws)
+        assert report["evicted_count"] == 1
+        assert report["quarantined_count"] >= 1
+        assert report["all_closed"] is False
+    finally:
+        pool.shutdown()

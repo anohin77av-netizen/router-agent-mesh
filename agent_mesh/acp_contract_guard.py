@@ -1846,6 +1846,7 @@ class AcpContractGuard:
         active_sid: str | None = None
         restore_method: str | None = None
         pre_cancelled = False
+        cancel_set = False
         retire_on_cancel = allow_worktree_write or req.retire_on_cancel
         retired_tree_verified = False
         stop_reason = "cancel_unconfirmed"
@@ -2203,12 +2204,13 @@ class AcpContractGuard:
                     stop_reason not in {"end_turn", "canceled", "cancelled"}
                     or not active_turn_cleared
                 )
+                cancel_set = bool(cancel_event is not None and cancel_event.is_set())
                 if retire_on_cancel and (
                     breach or stop_reason in {"canceled", "cancelled", "cancel_unconfirmed", "timeout"}
-                    or (cancel_event is not None and cancel_event.is_set())
+                    or cancel_set
                 ):
                     # Retire this exact slot while still holding its turn lock.
-                    if cancel_event is not None and cancel_event.is_set():
+                    if cancel_set:
                         stop_reason = "cancelled"
                     raise UnconfirmedTurnError()
                 if stall_unconfirmed or stop_reason == "cancel_unconfirmed" or (
@@ -2316,7 +2318,6 @@ class AcpContractGuard:
                             seen_files.add(clean_f)
                             files_modified.append(clean_f)
 
-        cancel_set = bool(req.cancel_event is not None and req.cancel_event.is_set())
         if has_session_failure:
             ok = False
             stop_reason = "session_failure"
@@ -2353,11 +2354,12 @@ class AcpContractGuard:
                 cleanup_state = "NOT_APPLICABLE"
                 complete_tree = True
                 stop_confirmed = True
-        elif retire_on_cancel and stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}:
+        elif retire_on_cancel and stop_reason in {"canceled", "cancelled", "cancel_unconfirmed", "timeout"}:
             ok = False
             complete_tree = stop_confirmed = retired_tree_verified
             cleanup_state = "verified" if retired_tree_verified else "unknown"
-            stop_reason = "cancelled" if retired_tree_verified else "cancel_unconfirmed"
+            if stop_reason != "timeout":
+                stop_reason = "cancelled" if retired_tree_verified else "cancel_unconfirmed"
         elif stop_reason in {"canceled", "cancelled"}:
             ok = False
             cleanup_state = "NOT_APPLICABLE" if pre_cancelled else "PENDING"
