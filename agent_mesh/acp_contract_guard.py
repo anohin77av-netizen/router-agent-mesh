@@ -26,6 +26,7 @@ import math
 import os
 import re
 import secrets
+import subprocess
 import threading
 import time
 from collections import deque
@@ -72,6 +73,37 @@ _NATIVE_ACP_ALLOWLIST_ALIASES: dict[str, str] = {
 MAX_WP2_ACP_NATIVE_AGENTS: int = 1
 DEFAULT_MAX_INLINE_BYTES: int = 8192
 DEFAULT_AGY_ACP_MODEL: str = "gemini-helium-high"
+_WT_WALK_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", "__pycache__", ".venv", ".ruff_cache", ".pytest_cache",
+    ".mypy_cache", ".tmp", ".pyinstaller_cache", ".hypothesis", ".tox", "node_modules",
+})
+
+
+def _filter_git_ignored(workspace: Path, rel_paths: list[str]) -> list[str]:
+    """Exclude git-ignored relative paths from detected_fs_mods; fail open on non-git/errors."""
+    if not rel_paths or not (workspace / ".git").exists():
+        return rel_paths
+    try:
+        from .safe_git import git_command, git_env
+
+        cmd = [
+            arg for arg in git_command(workspace, "check-ignore", "--stdin", "-z")
+            if arg != "--literal-pathspecs"
+        ]
+        proc = subprocess.run(
+            cmd,
+            input="\0".join(rel_paths).encode("utf-8"),
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+            env=git_env(),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return rel_paths
+    if proc.returncode != 0:
+        return rel_paths
+    ignored = {p.replace("\\", "/") for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p}
+    return [p for p in rel_paths if p not in ignored]
 
 
 def _resolve_default_acp_model(
@@ -2048,9 +2080,8 @@ class AcpContractGuard:
                     wt_before: dict[str, tuple[int, int]] | None = None
                     if allow_worktree_write and not req.read_only and workspace.is_dir():
                         wt_before = {}
-                        skip_dirs = {".git", "__pycache__", ".venv", ".ruff_cache", ".pytest_cache", "node_modules"}
                         for root_dir, dirnames, filenames in os.walk(workspace):
-                            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                            dirnames[:] = [d for d in dirnames if d not in _WT_WALK_SKIP_DIRS]
                             for fname in filenames:
                                 fpath = Path(root_dir) / fname
                                 try:
@@ -2100,9 +2131,8 @@ class AcpContractGuard:
                     finally:
                         if wt_before is not None and workspace.is_dir():
                             detected_fs_mods: list[str] = []
-                            skip_dirs = {".git", "__pycache__", ".venv", ".ruff_cache", ".pytest_cache", "node_modules"}
                             for root_dir, dirnames, filenames in os.walk(workspace):
-                                dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                                dirnames[:] = [d for d in dirnames if d not in _WT_WALK_SKIP_DIRS]
                                 for fname in filenames:
                                     fpath = Path(root_dir) / fname
                                     try:
@@ -2113,6 +2143,7 @@ class AcpContractGuard:
                                             detected_fs_mods.append(rel)
                                     except OSError:
                                         continue
+                            detected_fs_mods = _filter_git_ignored(workspace, detected_fs_mods)
                             if detected_fs_mods and isinstance(turn_receipt, dict):
                                 existing_fm = list(turn_receipt.get("files_modified") or [])
                                 for rel in sorted(detected_fs_mods):

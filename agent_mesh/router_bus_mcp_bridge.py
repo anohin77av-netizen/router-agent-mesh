@@ -25,7 +25,7 @@ import time
 import urllib.error
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from .bus_config import ScopedTokenRegistry
 from .mcp_view import VALID_VIEWS, _PROFILES, bridge_response
@@ -43,6 +43,78 @@ from .runtime_config import RuntimeConfig, add_runtime_arguments, config_from_na
 _DEFAULT_HTTP_POSTER = _KeepAliveHttpPoster()
 _CONTROL_POSTER = _KeepAliveHttpPoster()
 _LIST_TTL_S = 60.0
+_OPERATOR_CROSS_ROOT_READ_TOOLS: frozenset[str] = frozenset({
+    "code_slicer",
+    "code.source.slice",
+    "universal_code_search",
+    "code.universal.search",
+    "router_ast_search",
+    "code.ast.search",
+    "lsp_navigate",
+    "code.lsp.navigate",
+    "code_anomaly_check",
+    "code.anomaly.check",
+    "code_lint_and_format",
+    "code.quality.lint_format",
+})
+
+
+def _nonempty_str(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _operator_should_skip_default_worktree(params: dict[str, Any], ws_resolved: Path) -> bool:
+    """Skip injecting the bridge's default workspace when an operator targets another root."""
+    tool_name = str(params.get("name") or "")
+    raw_args = params.get("arguments")
+    args = raw_args if isinstance(raw_args, dict) else {}
+    if tool_name in {"mesh_invoke", "mesh.invoke"}:
+        inv_meta = args.get("metadata")
+        if isinstance(inv_meta, dict) and _nonempty_str(inv_meta.get("worktree_path")):
+            return True
+        eff_tool = str(args.get("canonical_id") or "")
+        raw_eff_args = args.get("arguments")
+        eff_args = raw_eff_args if isinstance(raw_eff_args, dict) else {}
+    else:
+        eff_tool = tool_name
+        eff_args = args
+
+    if _nonempty_str(eff_args.get("workspace")) or _nonempty_str(eff_args.get("worktree_path")):
+        return True
+    nested_params = eff_args.get("params")
+    if isinstance(nested_params, dict) and (
+        _nonempty_str(nested_params.get("workspace"))
+        or _nonempty_str(nested_params.get("workspace_root"))
+    ):
+        return True
+
+    if eff_tool in _OPERATOR_CROSS_ROOT_READ_TOOLS:
+        path_candidates: list[str] = []
+        for key in ("path", "target_path", "ref_path"):
+            val = eff_args.get(key)
+            if _nonempty_str(val):
+                path_candidates.append(val)
+        outline_paths = eff_args.get("outline_paths")
+        if isinstance(outline_paths, (list, tuple)):
+            for item in outline_paths:
+                if _nonempty_str(item):
+                    path_candidates.append(item)
+        queries = eff_args.get("queries")
+        if isinstance(queries, (list, tuple)):
+            for item in queries:
+                if isinstance(item, dict) and _nonempty_str(item.get("path")):
+                    path_candidates.append(item["path"])
+        for raw_p in path_candidates:
+            cand = Path(raw_p).expanduser()
+            if not cand.is_absolute():
+                continue
+            try:
+                resolved_cand = cand.resolve(strict=False)
+            except (OSError, RuntimeError):
+                return False
+            if not resolved_cand.is_relative_to(ws_resolved):
+                return True
+    return False
 
 def _default_http_post(url: str, headers: dict[str, str], body: bytes, timeout_s: float) -> tuple[int, bytes]:
     return _DEFAULT_HTTP_POSTER(url, headers, body, timeout_s)
@@ -174,16 +246,28 @@ class RouterBusMcpStdioBridge:
                     pass
         elif ws is not None:
             ws_path = Path(ws)
-            if (not present("stage_task_id", "board_task_id") and "workspace_id" not in meta
-                    and ws_path.name):
-                meta["workspace_id"] = ws_path.name
-            if "worktree_path" not in meta:
-                if not is_leaf_or_worker or self._is_isolated_worktree(ws_path):
-                    try:
-                        if ws_path.is_dir():
-                            meta["worktree_path"] = str(ws_path.resolve())
-                    except OSError:
-                        pass
+            skip_default_ws = False
+            ws_resolved: Path | None = None
+            if not is_leaf_or_worker:
+                try:
+                    ws_resolved = ws_path.resolve()
+                    skip_default_ws = _operator_should_skip_default_worktree(params, ws_resolved)
+                except OSError:
+                    ws_resolved = None
+                    skip_default_ws = False
+            if not skip_default_ws:
+                if (not present("stage_task_id", "board_task_id") and "workspace_id" not in meta
+                        and ws_path.name):
+                    meta["workspace_id"] = ws_path.name
+                if "worktree_path" not in meta:
+                    if not is_leaf_or_worker or self._is_isolated_worktree(ws_path):
+                        try:
+                            if ws_path.is_dir():
+                                meta["worktree_path"] = str(
+                                    ws_resolved if ws_resolved is not None else ws_path.resolve()
+                                )
+                        except OSError:
+                            pass
         if "correlation_id" not in meta:
             meta["correlation_id"] = f"bridge-{uuid.uuid4().hex[:12]}"
         new_params = dict(params)
