@@ -734,22 +734,28 @@ class Win32ChatGptDriver:
         file_path = Path(path)
         if not file_path.is_file():
             raise UIAdapterError(f"CHATGPT_ATTACHMENT_NOT_FOUND: {file_path}")
+        self.activate(hwnd)
+        time.sleep(0.2)
         state = self.probe_page(hwnd)
         plus = self._find_button(state, ("добавить файлы и другое", "add files and more"))
         if plus is None:
             raise ChatGptDriverError("CHATGPT_ATTACH_BUTTON_NOT_FOUND")
         self.click(plus["x"] + plus["w"] // 2, plus["y"] + plus["h"] // 2)
-        time.sleep(0.8)
-        state = self.probe_page(hwnd)
-        item = self._find_button(
-            state,
-            (
-                "добавить фото и файлы",
-                "add photos and files",
-                "загрузить с компьютера",
-                "upload from computer",
-            ),
+        item = None
+        menu_prefixes = (
+            "файлы и папки",
+            "files and folders",
+            "добавить фото и файлы",
+            "add photos and files",
+            "загрузить с компьютера",
+            "upload from computer",
         )
+        for _ in range(3):
+            time.sleep(0.8)
+            state = self.probe_page(hwnd)
+            item = self._find_button(state, menu_prefixes)
+            if item is not None:
+                break
         if item is None:
             raise ChatGptDriverError("CHATGPT_UPLOAD_MENU_ITEM_NOT_FOUND")
         self.click(item["x"] + item["w"] // 2, item["y"] + item["h"] // 2)

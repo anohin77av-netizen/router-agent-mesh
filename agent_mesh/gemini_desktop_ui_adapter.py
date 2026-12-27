@@ -1618,8 +1618,8 @@ class GeminiDesktopUIAdapter:
     ) -> tuple[str, str, str, bool | None]:
         """Try open/submit once; on 'not ready', retry once on active chat with trailing space."""
         try:
+            self.driver.focus_window(hwnd)
             if new_chat:
-                self.driver.focus_window(hwnd)
                 chat_title = self.ensure_test_chat(hwnd, title_prefix)
             else:
                 chat_title = self.driver.read_chat_title(hwnd)
@@ -1630,6 +1630,8 @@ class GeminiDesktopUIAdapter:
             if not self._is_not_ready_error(exc):
                 raise
             retry_prompt = prompt if prompt.endswith(" ") else (prompt + " ")
+            self.driver.focus_window(hwnd)
+            time.sleep(0.3)
             chat_title = self.driver.read_chat_title(hwnd)
             prev_reply = self.driver.read_latest_reply(hwnd)
             clear_verified = self.submit_prompt_text(hwnd, retry_prompt)

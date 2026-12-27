@@ -70,6 +70,7 @@ _PROTECTED_ENV_KEYS = frozenset(
         "ROUTER_V6_GATEWAY_TOKEN_FILE",
         "ROUTER_V6_SHARED_MCP_TOKEN",
         "ROUTER_ACP_CLEAN_READONLY",
+        "PYTHONDONTWRITEBYTECODE",
         "CLAUDE_CODE_SAFE_MODE",
         AUTO_COMPACT_OVERRIDE_ENV,
     }
@@ -236,6 +237,10 @@ class AcpClient:
                     child_env.pop(existing_key, None)
                 child_env[gkey] = gval
         effective_argv = list(self.profile.argv)
+        if self._clean_read_only or not self._allow_write:
+            for existing_key in [k for k in child_env if k.upper() == "PYTHONDONTWRITEBYTECODE"]:
+                child_env.pop(existing_key, None)
+            child_env["PYTHONDONTWRITEBYTECODE"] = "1"
         if self._clean_read_only:
             child_env["ROUTER_ACP_CLEAN_READONLY"] = "1"
             if self.profile.id == "claude_acp":

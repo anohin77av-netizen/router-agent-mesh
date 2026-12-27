@@ -274,6 +274,12 @@ def run_guardian(root: Path) -> int:
             for key in cfg.get("drop_env") or []:
                 env.pop(str(key), None)
             env.update({str(key): str(value) for key, value in (cfg.get("env") or {}).items()})
+            if cfg.get("clean_env") is not True and (
+                cfg.get("read_only") is True or env.get("ROUTER_ACP_CLEAN_READONLY") == "1"
+            ):
+                for existing_key in [k for k in env if k.upper() == "PYTHONDONTWRITEBYTECODE"]:
+                    env.pop(existing_key, None)
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
             env = worker_env(env, profile_id=profile_id, ambient=False)
             stdin_path: Path | None = None
             raw_stdin = cfg.get("stdin_file")

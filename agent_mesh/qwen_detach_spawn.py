@@ -79,6 +79,12 @@ def _wait(root: Path) -> int:
         env.pop(str(key), None)
     for key, value in (cfg.get("env") or {}).items():
         env[str(key)] = str(value)
+    if cfg.get("clean_env") is not True and (
+        cfg.get("read_only") is True or env.get("ROUTER_ACP_CLEAN_READONLY") == "1"
+    ):
+        for existing_key in [k for k in env if k.upper() == "PYTHONDONTWRITEBYTECODE"]:
+            env.pop(existing_key, None)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     stdout_path = root / "child_stdout.bin"
     stderr_path = root / "child_stderr.bin"
     raw_stdin = cfg.get("stdin_file")
