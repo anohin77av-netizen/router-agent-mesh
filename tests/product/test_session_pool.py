@@ -600,3 +600,80 @@ def test_evict_workspace_detailed_reports_quarantined_owned_client(tmp_path: Pat
         assert report["all_closed"] is False
     finally:
         pool.shutdown()
+
+
+def test_evict_workspace_detailed_counts_quarantined_slot_in_pool(tmp_path: Path) -> None:
+    """In-pool QUARANTINED slot must increment quarantined_count instead of active_remaining."""
+    from agent_mesh.session_pool import ClientOwnershipState, PooledSessionState
+
+    ws = tmp_path / "ws_q_slot"
+    ws.mkdir()
+    pool = AcpSessionPool(
+        state_dir=tmp_path / "state_q",
+        client_factory=lambda k: MockAcpClient(k, []),
+    )
+    key = SessionPoolKey("o", "worker", "codex_acp", "v1", str(ws), "cfg", "ro")
+    try:
+        with pool.acquire(key):
+            pass
+        with pool._lock:
+            slot = pool._slots[key]
+            slot.state = PooledSessionState.QUARANTINED
+            if slot.ownership_record is not None:
+                slot.ownership_record.state = ClientOwnershipState.QUARANTINED
+        report = pool.evict_workspace_detailed(ws)
+        assert report["evicted_count"] == 0
+        assert report["quarantined_count"] == 1
+        assert report["active_remaining"] == 0
+        assert report["all_closed"] is False
+    finally:
+        pool.shutdown()
+
+
+def test_dead_slot_with_quarantined_record_reports_quarantined_error(tmp_path: Path) -> None:
+    """If ownership_record is already QUARANTINED before slot.state flips, error must say QUARANTINED."""
+    from agent_mesh.session_pool import ClientOwnershipState, PooledSessionState
+
+    ws = tmp_path / "ws_q_win"
+    ws.mkdir()
+    pool = AcpSessionPool(
+        state_dir=tmp_path / "state_qw",
+        client_factory=lambda k: MockAcpClient(k, []),
+    )
+    key = SessionPoolKey("o", "worker", "codex_acp", "v1", str(ws), "cfg", "ro")
+    try:
+        # First acquire so slot exists and is started cleanly
+        with pool.acquire(key):
+            pass
+        with pool._lock:
+            slot = pool._slots[key]
+            slot.turn_lock.acquire()
+
+        waiter_exc: list[BaseException] = []
+
+        def waiter() -> None:
+            try:
+                with pool.acquire(key, timeout_s=5.0):
+                    pass
+            except BaseException as exc:
+                waiter_exc.append(exc)
+
+        t_waiter = threading.Thread(target=waiter)
+        t_waiter.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with pool._lock:
+                if slot.queue_size >= 1:
+                    break
+            time.sleep(0.005)
+        with pool._lock:
+            slot.state = PooledSessionState.DEAD
+            pool._slots.pop(key, None)
+            if slot.ownership_record is not None:
+                slot.ownership_record.state = ClientOwnershipState.QUARANTINED
+        slot.turn_lock.release()
+        t_waiter.join(timeout=5.0)
+        assert waiter_exc and isinstance(waiter_exc[0], RuntimeError)
+        assert "QUARANTINED" in str(waiter_exc[0])
+    finally:
+        pool.shutdown()

@@ -1,9 +1,9 @@
 """Build script for Router Agent Mesh standalone release.
 
 Builds:
-1. Pure Python wheel (`router_agent_mesh-0.4.10-py3-none-any.whl`)
-2. Source distribution (`router_agent_mesh-0.4.10.tar.gz`)
-3. Allowlisted standalone source archive (`router-agent-mesh-0.4.10-source.zip`)
+1. Pure Python wheel (`router_agent_mesh-0.4.11-py3-none-any.whl`)
+2. Source distribution (`router_agent_mesh-0.4.11.tar.gz`)
+3. Allowlisted standalone source archive (`router-agent-mesh-0.4.11-source.zip`)
 
 Verifies:
 - Wheel contains ONLY `agent_mesh` files and `.dist-info` metadata.

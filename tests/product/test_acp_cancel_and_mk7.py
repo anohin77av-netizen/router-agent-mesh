@@ -758,6 +758,129 @@ def test_execute_acp_session_skill_read_only_release_cancel_unconfirmed(tmp_path
     assert ex["outcome"] == "canceled"
 
 
+@pytest.mark.parametrize(
+    "raw_resp,expected_cleanup",
+    [
+        (
+            {
+                "status": "canceled",
+                "exitCode": 1,
+                "output": "canceled",
+                "stop_reason": "cancelled",
+                "execution": {"complete_tree": False, "cleanup_state": "session_open"},
+            },
+            "unknown",
+        ),
+        (
+            {
+                "status": "error",
+                "exitCode": 1,
+                "output": "err",
+                "stop_reason": "unknown",
+                "execution": {"cleanup_state": "UNKNOWN"},
+            },
+            "unknown",
+        ),
+        (
+            {
+                "status": "error",
+                "exitCode": 1,
+                "output": "quar",
+                "stop_reason": "cancelled",
+                "execution": {"cleanup_state": "QUARANTINED"},
+            },
+            "quarantined",
+        ),
+    ],
+)
+def test_execute_acp_session_skill_blocks_unrelated_evict_overwrite_on_case_and_canceled(
+    tmp_path: Path, raw_resp: dict[str, Any], expected_cleanup: str
+) -> None:
+    """Unrelated idle eviction must not flip canceled/UNKNOWN/QUARANTINED turns to verified."""
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "T_m2_extra"
+    wt.mkdir(parents=True)
+    gw = MK4A2AGateway(_DummySupervisor(), repo_root=repo, state_dir=tmp_path / "state")
+
+    class _FakePool:
+        def evict_workspace_detailed(self, _cwd: Path) -> dict[str, Any]:
+            return {
+                "evicted_count": 1,
+                "closed_count": 1,
+                "quarantined_count": 0,
+                "active_remaining": 0,
+                "all_closed": True,
+            }
+
+    class _FakeDisp:
+        pool = _FakePool()
+
+        def __call__(self, _req: dict[str, Any]) -> dict[str, Any]:
+            return dict(raw_resp)
+
+    gw.acp_dispatcher = _FakeDisp()
+    res = gw.execute_acp_session_skill({
+        "_task_id": "acp-m2-extra",
+        "profile_id": "codex_acp",
+        "prompt": "test",
+        "read_only": True,
+        "release_after_turn": True,
+        "worktree_path": str(wt),
+    })
+    ex = res["execution"]
+    assert ex["complete_tree"] is False
+    assert ex["cleanup_state"] == expected_cleanup
+    assert ex["stop_confirmed"] is False
+    assert ex["session_released"] is False
+
+
+def test_execute_acp_session_skill_handles_zero_evict_with_quarantined_count(tmp_path: Path) -> None:
+    """If evict_workspace_detailed reports quarantined_count>0 with evicted_count==0, fail closed."""
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "T_m2_q0"
+    wt.mkdir(parents=True)
+    gw = MK4A2AGateway(_DummySupervisor(), repo_root=repo, state_dir=tmp_path / "state")
+
+    class _FakePool:
+        def evict_workspace_detailed(self, _cwd: Path) -> dict[str, Any]:
+            return {
+                "evicted_count": 0,
+                "closed_count": 0,
+                "quarantined_count": 1,
+                "active_remaining": 0,
+                "all_closed": False,
+            }
+
+    class _FakeDisp:
+        pool = _FakePool()
+
+        def __call__(self, _req: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "status": "canceled",
+                "exitCode": 1,
+                "output": "canceled",
+                "stop_reason": "cancelled",
+                "stop_confirmed": True,
+                "complete_tree": True,
+                "cleanup_state": "verified",
+            }
+
+    gw.acp_dispatcher = _FakeDisp()
+    res = gw.execute_acp_session_skill({
+        "_task_id": "acp-m2-q0",
+        "profile_id": "codex_acp",
+        "prompt": "test",
+        "read_only": True,
+        "release_after_turn": True,
+        "worktree_path": str(wt),
+    })
+    ex = res["execution"]
+    assert ex["complete_tree"] is False
+    assert ex["cleanup_state"] == "quarantined"
+    assert ex["stop_confirmed"] is False
+    assert ex["session_released"] is False
+
+
 @pytest.mark.parametrize("verified", [True, False])
 def test_guard_preserves_retired_tree_verified_on_timeout(tmp_path: Path, verified: bool) -> None:
     """M5: retire_on_cancel=True preserves retired_tree_verified when stop_reason=='timeout'."""

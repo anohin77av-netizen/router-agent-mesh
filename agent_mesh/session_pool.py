@@ -571,6 +571,10 @@ class AcpSessionPool:
                             if queue_held:
                                 slot.queue_size = max(0, slot.queue_size - 1)
                                 queue_held = False
+                            if rec_check is not None and rec_check.state == ClientOwnershipState.QUARANTINED:
+                                raise RuntimeError(
+                                    f"Session slot is in invalid state: {PooledSessionState.QUARANTINED}"
+                                )
                             raise RuntimeError(f"Session slot is in invalid state: {slot.state}")
                 if should_retry_before_lock:
                     continue
@@ -631,10 +635,20 @@ class AcpSessionPool:
                         if queue_held:
                             slot.queue_size = max(0, slot.queue_size - 1)
                             queue_held = False
+                        rec_err = slot.ownership_record
+                        eff_state = (
+                            PooledSessionState.QUARANTINED
+                            if (
+                                slot.state == PooledSessionState.DEAD
+                                and rec_err is not None
+                                and rec_err.state == ClientOwnershipState.QUARANTINED
+                            )
+                            else slot.state
+                        )
                         raise RuntimeError(
                             "Session pool is shut down"
                             if self._closed
-                            else f"Session slot is no longer active: {slot.state}"
+                            else f"Session slot is no longer active: {eff_state}"
                         )
                     check_liveness = (not should_start and slot.state == PooledSessionState.IDLE)
                     client_to_check = slot.client
@@ -790,6 +804,7 @@ class AcpSessionPool:
         records_to_close: list[tuple[PooledSessionSlot, OwnedClientRecord]] = []
         seen_record_ids: set[str] = set()
         active_remaining = 0
+        quarantined_count = 0
 
         with self._lock:
             for key, slot in list(self._slots.items()):
@@ -797,6 +812,12 @@ class AcpSessionPool:
                     continue
                 if slot.ownership_record is not None:
                     seen_record_ids.add(slot.ownership_record.record_id)
+                if slot.state == PooledSessionState.QUARANTINED or (
+                    slot.ownership_record is not None
+                    and slot.ownership_record.state == ClientOwnershipState.QUARANTINED
+                ):
+                    quarantined_count += 1
+                    continue
                 if slot.state != PooledSessionState.IDLE or slot.queue_size > 0 or slot.turn_lock.locked():
                     active_remaining += 1
                     continue
@@ -808,7 +829,6 @@ class AcpSessionPool:
                     records_to_close.append((slot, rec))
 
         closed_count = 0
-        quarantined_count = 0
         for slot, rec in records_to_close:
             closed_ok = self._execute_close(rec)
             with self._lock:

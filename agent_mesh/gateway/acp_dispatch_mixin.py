@@ -559,28 +559,30 @@ class AcpDispatchMixin:
             else (raw.get("complete_tree") if isinstance(raw.get("complete_tree"), bool) else None)
         )
         raw_cleanup = raw_exec.get("cleanup_state") or raw.get("cleanup_state")
+        raw_cleanup_norm = raw_cleanup.lower() if isinstance(raw_cleanup, str) else None
         stop_confirmed = (
             raw_exec.get("stop_confirmed")
             if isinstance(raw_exec.get("stop_confirmed"), bool)
             else (raw.get("stop_confirmed") if isinstance(raw.get("stop_confirmed"), bool) else None)
         )
         if raw_complete is True and stop_confirmed is not False and (
-            raw_cleanup == "verified" or (raw_cleanup is None and stop_confirmed is True)
+            raw_cleanup_norm == "verified" or (raw_cleanup_norm is None and stop_confirmed is True)
         ):
             complete_tree = True
             cleanup_state = "verified"
-        elif raw_cleanup == "verified":
+        elif raw_cleanup_norm == "verified":
             complete_tree = False
             cleanup_state = "unknown"
-        elif raw_cleanup in {"session_open", "not_applicable", "unverified", "unknown", "pending"}:
+        elif raw_cleanup_norm in {"session_open", "not_applicable", "unverified", "unknown", "pending", "quarantined"}:
             complete_tree = False
-            cleanup_state = str(raw_cleanup)
+            cleanup_state = raw_cleanup_norm
         else:
             complete_tree = False
             cleanup_state = "unverified"
         raw_stop_reason = raw.get("stop_reason")
         if not isinstance(raw_stop_reason, str) or not raw_stop_reason:
             raw_stop_reason = raw_exec.get("reason")
+        raw_stop_reason_norm = raw_stop_reason.lower() if isinstance(raw_stop_reason, str) else None
         raw_files = raw.get("files_modified")
         files_modified = (
             [str(f) for f in raw_files if isinstance(f, str) and f.strip()][:64]
@@ -592,13 +594,20 @@ class AcpDispatchMixin:
             "cleanup_state": cleanup_state,
             "outcome": outcome,
         }
-        turn_unconfirmed = (
-            raw_cleanup in {"unknown", "quarantined"}
-            or raw_stop_reason == "cancel_unconfirmed"
-            or stop_confirmed is False
-            or (raw_complete is False and raw_cleanup not in {"session_open", "not_applicable", None})
+        already_verified = (
+            complete_tree is True and cleanup_state == "verified" and stop_confirmed is True
         )
-        if eviction_result is not None and eviction_result.get("evicted_count", 0) > 0:
+        turn_unconfirmed = (
+            raw_cleanup_norm in {"unknown", "quarantined", "unverified", "pending"}
+            or raw_stop_reason_norm == "cancel_unconfirmed"
+            or (raw_stop_reason_norm in {"canceled", "cancelled", "timeout"} and not already_verified)
+            or stop_confirmed is False
+            or (raw_complete is False and raw_cleanup_norm not in {"session_open", "not_applicable", None})
+        )
+        if eviction_result is not None and (
+            eviction_result.get("evicted_count", 0) > 0
+            or eviction_result.get("quarantined_count", 0) > 0
+        ):
             if (
                 not turn_unconfirmed
                 and eviction_result.get("all_closed") is True
@@ -622,7 +631,9 @@ class AcpDispatchMixin:
             ):
                 complete_tree = False
                 cleanup_state = (
-                    "quarantined" if eviction_result.get("quarantined_count", 0) > 0 else "unknown"
+                    "quarantined"
+                    if (eviction_result.get("quarantined_count", 0) > 0 or raw_cleanup_norm == "quarantined")
+                    else "unknown"
                 )
                 stop_confirmed = False
                 exec_block.update(
@@ -631,14 +642,17 @@ class AcpDispatchMixin:
                     stop_confirmed=False,
                     session_released=False,
                 )
-        if (not norm["read_only"] or norm.get("release_after_turn") is True) and raw_stop_reason in {
+        if (not norm["read_only"] or norm.get("release_after_turn") is True) and raw_stop_reason_norm in {
             "canceled", "cancelled", "cancel_unconfirmed"
         }:
             if not (complete_tree is True and cleanup_state == "verified" and stop_confirmed is True):
                 stop_confirmed = False
-                exec_block.update(stop_confirmed=False, complete_tree=False, cleanup_state="unknown",
+                final_cleanup = "quarantined" if cleanup_state == "quarantined" else "unknown"
+                cleanup_state = final_cleanup
+                complete_tree = False
+                exec_block.update(stop_confirmed=False, complete_tree=False, cleanup_state=final_cleanup,
                                   reason="cancel_unconfirmed", outcome="canceled")
-        if stop_confirmed is True and raw_stop_reason in {"canceled", "cancelled"}:
+        if stop_confirmed is True and raw_stop_reason_norm in {"canceled", "cancelled"}:
             exec_block["stop_confirmed"] = True
             exec_block["reason"] = raw_stop_reason
             exec_block["outcome"] = "canceled"
