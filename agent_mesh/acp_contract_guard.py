@@ -1191,6 +1191,7 @@ class AcpTurnRequest:
     allowed_mcp_tools: tuple[str, ...] = ()
     allow_fs_read: bool = True
     fork_message_id: str | None = None
+    retire_on_cancel: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1845,7 +1846,8 @@ class AcpContractGuard:
         active_sid: str | None = None
         restore_method: str | None = None
         pre_cancelled = False
-        write_tree_verified = False
+        retire_on_cancel = allow_worktree_write or req.retire_on_cancel
+        retired_tree_verified = False
         stop_reason = "cancel_unconfirmed"
         prompt_res: dict[str, Any] = {}
         active_turn_cleared = False
@@ -2201,7 +2203,7 @@ class AcpContractGuard:
                     stop_reason not in {"end_turn", "canceled", "cancelled"}
                     or not active_turn_cleared
                 )
-                if allow_worktree_write and (
+                if retire_on_cancel and (
                     breach or stop_reason in {"canceled", "cancelled", "cancel_unconfirmed", "timeout"}
                     or (cancel_event is not None and cancel_event.is_set())
                 ):
@@ -2214,7 +2216,7 @@ class AcpContractGuard:
                 ):
                     raise UnconfirmedTurnError()
         except UnconfirmedTurnError as exc:
-            write_tree_verified = allow_worktree_write and exc.tree_verified
+            retired_tree_verified = retire_on_cancel and exc.tree_verified
             # The pool has handled teardown. Preserve the structured turn receipt.
             if breach:
                 stop_reason = "cancel_unconfirmed"
@@ -2240,7 +2242,7 @@ class AcpContractGuard:
         # Contour 2 (Post-run Egress): STRICTLY OUTSIDE AcpSessionPool locks
         # ------------------------------------------------------------------
         if breach:
-            confirmed = (write_tree_verified if allow_worktree_write
+            confirmed = (retired_tree_verified if retire_on_cancel
                          else stop_reason in {"canceled", "cancelled", "end_turn"})
             with self._lock:
                 self._trace_entries.append({"ok": False, "session_id": active_sid,
@@ -2351,11 +2353,11 @@ class AcpContractGuard:
                 cleanup_state = "NOT_APPLICABLE"
                 complete_tree = True
                 stop_confirmed = True
-        elif allow_worktree_write and stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}:
+        elif retire_on_cancel and stop_reason in {"canceled", "cancelled", "cancel_unconfirmed"}:
             ok = False
-            complete_tree = stop_confirmed = write_tree_verified
-            cleanup_state = "verified" if write_tree_verified else "unknown"
-            stop_reason = "cancelled" if write_tree_verified else "cancel_unconfirmed"
+            complete_tree = stop_confirmed = retired_tree_verified
+            cleanup_state = "verified" if retired_tree_verified else "unknown"
+            stop_reason = "cancelled" if retired_tree_verified else "cancel_unconfirmed"
         elif stop_reason in {"canceled", "cancelled"}:
             ok = False
             cleanup_state = "NOT_APPLICABLE" if pre_cancelled else "PENDING"

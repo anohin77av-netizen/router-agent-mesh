@@ -35,6 +35,48 @@ class MockAcpClient:
         return {"cleanup_state": "verified", "complete_tree": True}
 
 
+@pytest.mark.parametrize("verified", [True, False])
+def test_queued_turn_after_failed_owner(tmp_path: Path, verified: bool):
+    from concurrent.futures import ThreadPoolExecutor
+
+    spawns = []
+
+    class Client(MockAcpClient):
+        def close(self):
+            super().close()
+            return {"cleanup_state": "verified" if verified else "unknown", "complete_tree": verified}
+
+    pool = AcpSessionPool(state_dir=tmp_path, client_factory=lambda k: Client(k, spawns))
+    key = SessionPoolKey("owner", "worker", "codex_acp", "v1", str(tmp_path), "cfg", "ro")
+    turns = []
+
+    def waiter():
+        with pool.acquire(key, timeout_s=5) as client:
+            turns.append(client)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pytest.raises(ValueError, match="owner canceled"):
+                with pool.acquire(key) as first:
+                    old = pool._slots[key]
+                    queued = executor.submit(waiter)
+                    limit = time.monotonic() + 3
+                    while not old.queue_size and time.monotonic() < limit:
+                        time.sleep(0.005)
+                    assert old.queue_size == 1
+                    raise ValueError("owner canceled")
+            if verified:
+                queued.result(timeout=6)
+                assert len(turns) == 1 and turns[0] is not first
+            else:
+                with pytest.raises(RuntimeError, match="QUARANTINED"):
+                    queued.result(timeout=6)
+                assert not turns
+            assert first.closed and old.queue_size == 0 and not old.turn_lock.locked()
+    finally:
+        pool.shutdown()
+
+
 def test_session_pool_single_flight_concurrent_acquire(tmp_path: Path):
     spawns: list[SessionPoolKey] = []
     pool = AcpSessionPool(

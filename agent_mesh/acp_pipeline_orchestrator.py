@@ -177,6 +177,7 @@ class WarmAcpDispatcher:
             prompt=str(request.get("prompt") or ""),
             profile=str(request.get("profile_id") or request.get("profile") or ""),
             read_only=bool(request.get("read_only", True)),
+            retire_on_cancel=request.get("retire_on_cancel") is True,
             operation=request.get("operation"),
             session_id=request.get("session_id"),
             fallback_profiles=request.get("fallback_profiles"),
@@ -210,7 +211,7 @@ class WarmAcpDispatcher:
             "outcome": "canceled" if is_canceled else ("completed" if env_status == "ok" else "failed"),
         }
         if is_canceled:
-            if not request.get("read_only", True):
+            if not request.get("read_only", True) or request.get("retire_on_cancel") is True:
                 verified = (raw_stop_confirmed is True and env.get("complete_tree") is True
                             and env.get("cleanup_state") == "verified")
                 exec_block.update(complete_tree=verified, cleanup_state="verified" if verified else "unknown")
@@ -252,6 +253,7 @@ class WarmAcpDispatcher:
         allowed_mcp_tools: Sequence[str] | None = None,
         worker_owner_id: str | None = None,
         allow_fs_read: bool = True,
+        retire_on_cancel: bool = False,
         fork_message_id: str | None = None,
         cancel_event: threading.Event | None = None,
         on_process_started: Callable[[int, int], None] | None = None,
@@ -342,6 +344,7 @@ class WarmAcpDispatcher:
                 workspace=eff_workspace, pool_key=pool_key,
                 target_session_id=sid, correlation_id=task_id, deadline_s=deadline_s,
                 idempotency_key=f"{task_id}-{attempt}", read_only=read_only,
+                retire_on_cancel=retire_on_cancel,
                 requested_mode=requested_mode,
                 capability_module="code_read" if read_only else "code_edit", watchdog=eff_watchdog,
                 model_id=model_id, reasoning_effort=reasoning_effort,
@@ -370,12 +373,13 @@ class WarmAcpDispatcher:
                 and (not read_only or (cancel_event is not None and cancel_event.is_set()))
             ):
                 confirmed = result.stop_confirmed is True
-                if not read_only:
+                require_close = not read_only or retire_on_cancel
+                if require_close:
                     confirmed = (confirmed and result.complete_tree is True
                                  and str(result.cleanup_state).lower() == "verified")
                 return {
-                    "complete_tree": confirmed and not read_only,
-                    "cleanup_state": "verified" if confirmed and not read_only else "unknown",
+                    "complete_tree": confirmed and require_close,
+                    "cleanup_state": "verified" if confirmed and require_close else "unknown",
                     "status": "canceled",
                     "summary": "ACP turn canceled",
                     "files_modified": [],

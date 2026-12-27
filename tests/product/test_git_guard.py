@@ -338,9 +338,6 @@ def test_user_flags_cold_start_uses_clean_env(tmp_path, monkeypatch):
         f"[core]\n\texcludesFile = {(home / 'global_ignore').as_posix()}\n\tautocrlf = true\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     decoy = {
         "GUARD_TEST_SECRET": "fixture",
         "OPENAI_API_KEY": "sk-test-never-leak",
@@ -349,8 +346,11 @@ def test_user_flags_cold_start_uses_clean_env(tmp_path, monkeypatch):
         "GIT_CONFIG_VALUE_0": "false",
         "GIT_DIR": str(tmp_path / "poison"),
     }
-    for k, v in decoy.items():
-        monkeypatch.setenv(k, v)
+    # Restoring an empty GIT_CONFIG_VALUE_0 via putenv can remove it from
+    # the native Windows environment inherited by later Git subprocesses.
+    ambient = dict(os.environ, HOME=str(home), USERPROFILE=str(home), **decoy)
+    ambient.pop("XDG_CONFIG_HOME", None)
+    monkeypatch.setattr(safe_git, "os", SimpleNamespace(**{**vars(os), "environ": ambient}))
     allowed = {
         "PATH", "SYSTEMROOT", "WINDIR", "PROGRAMDATA", "HOMEDRIVE", "HOMEPATH",
         "HOME", "USERPROFILE", "XDG_CONFIG_HOME",

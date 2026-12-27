@@ -371,6 +371,7 @@ class AcpSessionPool:
         if not math.isfinite(timeout_s):
             raise ValueError("Session acquisition timeout must be finite")
         deadline = time.monotonic() + timeout_s
+        retried_retired_slot = False
         while True:
             slot: PooledSessionSlot
             rec: OwnedClientRecord | None = None
@@ -579,6 +580,20 @@ class AcpSessionPool:
                             slot.queue_size = max(0, slot.queue_size - 1)
                             queue_held = False
                         raise TimeoutError("Session acquisition deadline expired before entering turn")
+                    # The prior owner may have failed while we waited on turn_lock.
+                    # No prompt has been dispatched for this waiter. The finally
+                    # block releases its queue entry and lock before re-selection.
+                    if (
+                        not self._closed
+                        and not should_start
+                        and not retried_retired_slot
+                        and slot.state == PooledSessionState.DEAD
+                        and self._slots.get(key) is not slot
+                        and slot.ownership_record is not None
+                        and slot.ownership_record.state == ClientOwnershipState.CLOSED
+                    ):
+                        retried_retired_slot = True
+                        continue
                     if self._closed or slot.state in (
                         PooledSessionState.DEAD,
                         PooledSessionState.QUARANTINED,

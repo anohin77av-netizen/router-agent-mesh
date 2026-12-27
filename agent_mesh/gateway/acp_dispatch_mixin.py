@@ -417,6 +417,7 @@ class AcpDispatchMixin:
         request: dict[str, Any] = {
             "task_id": task_id,
             "profile_id": norm["profile_id"],
+            "retire_on_cancel": norm.get("release_after_turn") is True,
             "prompt": norm["prompt"],
             "read_only": norm["read_only"],
             "allow_fs_read": norm["allow_fs_read"],

@@ -468,7 +468,8 @@ def test_async_acp_cooperative_cancel_settles_cleanly_without_kill(
         dispatcher.shutdown(grace_s=0.5)
 
 
-def test_guard_skips_prompt_when_cancel_event_is_already_set(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retire", [False, True])
+def test_guard_skips_prompt_when_cancel_event_is_already_set(tmp_path: Path, retire: bool) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     state_dir = tmp_path / "state"
@@ -499,6 +500,7 @@ def test_guard_skips_prompt_when_cancel_event_is_already_set(tmp_path: Path) -> 
         workspace=ws,
         idempotency_key="pre-cancel-1",
         correlation_id="pre-cancel-1",
+        retire_on_cancel=retire,
         cancel_event=cancel_ev,
     )
     try:
@@ -507,7 +509,8 @@ def test_guard_skips_prompt_when_cancel_event_is_already_set(tmp_path: Path) -> 
         assert res.ok is False
         assert res.stop_reason == "cancelled"
         assert res.stop_confirmed is True
-        assert res.cleanup_state == "NOT_APPLICABLE"
+        assert res.cleanup_state == ("verified" if retire else "NOT_APPLICABLE")
+        assert res.complete_tree is retire
         assert published == [(client.server.child_pid, client.server.child_create_time)]
     finally:
         guard.shutdown(grace_s=0.5)
