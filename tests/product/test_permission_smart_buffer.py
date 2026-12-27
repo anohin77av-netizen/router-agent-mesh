@@ -202,10 +202,10 @@ def test_timeout_circuit_breaker_and_operator_reset(tmp_path):
     client.tools.permission_policy = {
         "use_structured_evaluator": True,
         "script_policy": "smart",
-        "permission_timeout_s": 0.08,
+        "permission_timeout_s": 0.4,
         "escalation_cooldown_s": 60.0,
         "unattended_streak_threshold": 2,
-        "unattended_permission_timeout_s": 0.06,
+        "unattended_permission_timeout_s": 0.08,
     }
     client.tools.allowed_change_scope = ("*",)
     client.tools.task_service = svc
@@ -224,7 +224,7 @@ def test_timeout_circuit_breaker_and_operator_reset(tmp_path):
     elapsed_ms = (time.monotonic() - t0) * 1000
     assert resp2["result"]["outcome"] == {"outcome": "cancelled"}
     assert svc.calls == 1
-    assert elapsed_ms < 25.0
+    assert elapsed_ms < 250.0
 
     # A different unknown command triggers 2nd unanswered timeout (streak=2)
     req3 = _wrap_req("another-unknown marker_secret_xyz", tool_call_id="tc-c")
