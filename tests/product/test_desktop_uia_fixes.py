@@ -18,7 +18,7 @@ def test_chatgpt_attach_file_activates_retries_and_matches_new_menu_label(
     sample = tmp_path / "bundle.zip"
     sample.write_bytes(b"PK")
 
-    drv = Win32ChatGptDriver()
+    drv = Win32ChatGptDriver.__new__(Win32ChatGptDriver)
     states = [
         {"buttons": [{"n": "Добавить файлы и другое", "x": 100, "y": 200, "w": 20, "h": 20}]},
         {"buttons": [{"n": "Добавить файлы и другое", "x": 100, "y": 200, "w": 20, "h": 20}]},
