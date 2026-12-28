@@ -7,6 +7,7 @@ over standard input/output and dispatch tasks to Grok, Cursor, DSH, Qwen, or MK4
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -16,6 +17,8 @@ import urllib.request
 
 from .http_loopback import open_loopback_safe
 from .runtime_config import is_leaf_context
+
+log = logging.getLogger(__name__)
 
 
 class AcpToA2ABridge:
@@ -254,9 +257,16 @@ def main(argv: list[str] | None = None) -> None:
         hop = config.hop_token or os.environ.get("ROUTER_BUS_HOP")
         try:
             token = config.read_token()
-            auth = f"Bearer {token}"
-        except Exception:
-            pass
+            auth = f"Bearer {token}" if token else None
+        except FileNotFoundError:
+            auth = None
+            log.debug("Legacy ACP-A2A bridge token file not found; continuing without Authorization header")
+        except (OSError, ValueError, RuntimeError) as exc:
+            auth = None
+            log.warning(
+                "Legacy ACP-A2A bridge failed to read gateway token (%s); continuing without Authorization header",
+                type(exc).__name__,
+            )
         bridge = AcpToA2ABridge(a2a_url=url, authorization=auth, hop_token=hop)
         bridge.serve_stdio()
         return

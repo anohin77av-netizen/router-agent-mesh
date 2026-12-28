@@ -19,9 +19,13 @@ Router Agent Mesh is a local service for developer tools teams. It connects CLI 
 | Did a reconnect repeat an operation? | Operation IDs and replay handling in Guardian Control |
 | Is the change ready to merge? | Worktree changes, assigned tests and independent review |
 
-**Status.** The source tree targets 0.4.11 (alpha). Windows 10/11 is the primary platform. POSIX containment is experimental. CI covers scripted fixtures on Windows and Linux. Verify each live client and version in your environment.
+**Status.** The source tree targets 0.4.12 (alpha). Windows 10/11 is the primary platform. POSIX containment is experimental. CI covers scripted fixtures on Windows and Linux. Verify each live client and version in your environment.
 
 **Scope.** The Apache-2.0 core runs locally. External agents may send data to their providers. Same-user process management does not isolate hostile code. Router v6, the workstation tool catalog, CAD and GPU services require separate installation. See [distribution and services](docs/agent_mesh/commercial.md).
+
+## MCP results
+
+Use `--mcp-view adaptive --core-tool code_slicer --compact-results` on the Router Bus bridge to shorten accepted task records while retaining the selected tool list. The server equivalent is `MESH_MCP_COMPACT_RESULTS=1`. The legacy `--mcp-view compact` lists all visible tools and sends compact text. With `full` the flag preserves both channels, with `structured` it preserves structured output. Use `get_task` with the task ID to inspect the full authorized record. Compression never grants access to a tool.
 
 ## Supported clients and interfaces
 

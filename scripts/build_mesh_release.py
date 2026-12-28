@@ -1,9 +1,9 @@
 """Build script for Router Agent Mesh standalone release.
 
 Builds:
-1. Pure Python wheel (`router_agent_mesh-0.4.11-py3-none-any.whl`)
-2. Source distribution (`router_agent_mesh-0.4.11.tar.gz`)
-3. Allowlisted standalone source archive (`router-agent-mesh-0.4.11-source.zip`)
+1. Pure Python wheel (`router_agent_mesh-0.4.12-py3-none-any.whl`)
+2. Source distribution (`router_agent_mesh-0.4.12.tar.gz`)
+3. Allowlisted standalone source archive (`router-agent-mesh-0.4.12-source.zip`)
 
 Verifies:
 - Wheel contains ONLY `agent_mesh` files and `.dist-info` metadata.
@@ -94,6 +94,7 @@ REQUIRED_WHEEL_MODULES = (
     "agent_mesh/gateway_contract_hook.py",
     "agent_mesh/mcp_stdio_base.py",
     "agent_mesh/redaction.py",
+    "agent_mesh/rejection.py",
     "agent_mesh/router_bus_mcp.py",
     "agent_mesh/router_bus_mcp_bridge.py",
     "agent_mesh/unified_telemetry.py",

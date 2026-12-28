@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import sys
@@ -17,6 +16,15 @@ from .codex_message_board_mcp import CodexMessageBoard
 from .mcp_protocol import LATEST_MCP_PROTOCOL_VERSION, negotiate_mcp_protocol_version
 from . import mcp_view
 from .events import redact_secrets
+from .rejection import (
+    _MAX_REJECTION_DETAILS_CHARS as _MAX_REJECTION_DETAILS_CHARS,
+    _MAX_REJECTION_FINDINGS as _MAX_REJECTION_FINDINGS,
+    _MAX_REJECTION_JSON_CHARS,
+    _format_rejection_finding as _format_rejection_finding,
+    one_line,
+    rejection_preview,
+    test_preview,
+)
 from .http_loopback import open_loopback_safe
 from .mcp_stdio_base import extract_bearer as _extract_bearer
 from .runtime_config import is_leaf_context, RuntimeConfig, add_runtime_arguments, config_from_namespace
@@ -314,26 +322,38 @@ def _first_nonempty_str(*values: Any) -> str:
 
 
 def _nested_tool_result(failure_data: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    raw = failure_data.get("tool_result")
-    if isinstance(raw, Mapping):
-        return raw
+    candidates = [failure_data.get("tool_result")]
     artifacts = failure_data.get("artifacts")
     if isinstance(artifacts, list):
         for art in artifacts:
-            if not isinstance(art, Mapping):
+            if not isinstance(art, Mapping) or art.get("name") not in (None, "mk4_bus_artifact"):
                 continue
             parts = art.get("parts")
             if not isinstance(parts, list):
                 continue
             for part in parts:
-                if not isinstance(part, Mapping):
+                if not isinstance(part, Mapping) or part.get("kind") not in (None, "data"):
                     continue
-                pdata = part.get("data")
-                if not isinstance(pdata, Mapping):
-                    continue
-                nested = pdata.get("tool_result")
-                return nested if isinstance(nested, Mapping) else pdata
-    return None
+                data = part.get("data")
+                if isinstance(data, Mapping):
+                    if "tool_result" in data:
+                        candidates.append(data["tool_result"])
+                    if "tool_result" not in data or data.get("findings") or data.get("failures"):
+                        candidates.append(data)
+    fallback = None
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping) or not candidate:
+            continue
+        if not candidate.keys() - {"$ref", "artifact_ref"}:
+            continue
+        if candidate.get("findings") or candidate.get("failures"):
+            if fallback is not None and "verification_result" in fallback:
+                return {**candidate, "verification_result": fallback["verification_result"]}
+            return candidate
+        if fallback is None or (fallback.get("status") == "stored_as_artifact"
+                                and candidate.get("status") != "stored_as_artifact"):
+            fallback = candidate
+    return fallback
 
 
 def _extract_task_failure_detail(failure_data: Mapping[str, Any], state: Any) -> tuple[str, str]:
@@ -352,12 +372,15 @@ def _extract_task_failure_detail(failure_data: Mapping[str, Any], state: Any) ->
         "TASK_FAILED",
     )
 
+    health = tool_res.get("health") if isinstance(tool_res, Mapping) else None
+    cause = _first_nonempty_str(failure_data.get("error_cause"))
     message = _first_nonempty_str(
-        failure_data.get("error_cause"),
+        cause if cause != "verification_rejected:REJECTED_VERIFICATION" else "",
         failure_data.get("error"),
         tool_res.get("error") if isinstance(tool_res, Mapping) else None,
         tool_res.get("message") if isinstance(tool_res, Mapping) else None,
         tool_res.get("reason") if isinstance(tool_res, Mapping) else None,
+        health.get("reason") if isinstance(health, Mapping) else None,
     )
     if not message and isinstance(tool_res, Mapping):
         diag_parts: list[str] = []
@@ -385,178 +408,48 @@ def _extract_task_failure_detail(failure_data: Mapping[str, Any], state: Any) ->
         for snippet_key in ("stderr", "logs"):
             raw_snippet = _first_nonempty_str(tool_res.get(snippet_key))
             if raw_snippet:
-                collapsed = " ".join(raw_snippet.split())
-                if len(collapsed) > 240:
-                    collapsed = collapsed[:237] + "..."
+                collapsed = one_line(raw_snippet, 240)
                 diag_parts.append(f"{snippet_key}={collapsed}")
                 break
         if diag_parts:
             message = "; ".join(diag_parts)
 
-    if not message:
-        message = f"Task ended in state '{state}'"
-
-    message = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._-]+", r"\1[REDACTED]", message)
-    if len(message) > 400:
-        message = message[:397] + "..."
-    return code_str, message
+    message = message or cause or f"Task ended in state '{state}'"
+    return one_line(code_str, 128), one_line(message, 400)
 
 
-_REJECTION_FINDING_FIELDS: tuple[str, ...] = (
-    "anomaly_type",
-    "severity",
-    "symbol_name",
-    "target_location",
-    "details",
-)
-_REJECTION_FINDING_SOURCES: dict[str, tuple[str, ...]] = {
-    "anomaly_type": ("anomaly_type", "finding_type", "type", "rule_id"),
-    "target_location": ("target_location", "location"),
-    "details": ("details", "message"),
-}
-_MAX_REJECTION_FINDINGS = 5
-_MAX_REJECTION_DETAILS_CHARS = 200
-_MAX_REJECTION_JSON_CHARS = 2000
+def _format_test_failures(failure_data: Mapping[str, Any], *, limit: int = _MAX_REJECTION_JSON_CHARS) -> str:
+    tests = test_preview(_nested_tool_result(failure_data) or {})
+    if not tests:
+        return ""
+    counts = [f"{key}={value}" for key, value in tests["summary"].items()]
+    lines = ["tests: " + " ".join(counts)] if counts else []
+    rows = tests["failures"]
+    total = len(rows) + tests["omitted_failures"]
+    for row in rows:
+        number = f" (line {row['line']})" if "line" in row else ""
+        reason = ": " + row["message"] if row["message"] else ""
+        lines.append(f"FAIL {row['test_id']}{number}{reason}")
+    header = 1 if counts else 0
+    for shown in range(len(rows), -1, -1):
+        more = [f"... and {total - shown} more"] if total > shown else []
+        text = "\n".join(lines[:header + shown] + more)
+        if len(text) <= limit:
+            return text
+    return ""
 
 
-def _first_finding_value(raw: Mapping[str, Any], sources: tuple[str, ...]) -> tuple[bool, Any]:
-    for src in sources:
-        if src not in raw:
-            continue
-        candidate = raw[src]
-        if candidate is None or (isinstance(candidate, str) and not candidate.strip()):
-            continue
-        return True, candidate
-    return False, None
-
-
-def _to_json_safe(value: Any, *, max_depth: int = 8) -> Any:
-    if max_depth <= 0:
-        return "<truncated>"
-    if value is None or isinstance(value, (bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, str):
-        return value
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            safe_k = redact_secrets(k if isinstance(k, str) else str(k))
-            out[str(safe_k)] = _to_json_safe(v, max_depth=max_depth - 1)
-        return out
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [_to_json_safe(item, max_depth=max_depth - 1) for item in value]
-    return str(value)
-
-
-def _format_rejection_finding(raw: Mapping[str, Any]) -> dict[str, Any]:
-    entry: dict[str, Any] = {}
-    for key in _REJECTION_FINDING_FIELDS:
-        sources = _REJECTION_FINDING_SOURCES.get(key)
-        if sources is not None:
-            found, raw_val = _first_finding_value(raw, sources)
-            if not found:
-                continue
-        else:
-            if key not in raw or raw[key] is None:
-                continue
-            raw_val = raw[key]
-        val = redact_secrets(_to_json_safe(raw_val))
-        if key == "details":
-            if isinstance(val, str):
-                text_val = val
-            elif isinstance(val, (dict, list)):
-                text_val = redact_secrets(json.dumps(val, ensure_ascii=False, separators=(",", ":"), default=str))
-            else:
-                text_val = redact_secrets(str(val))
-            if len(text_val) > _MAX_REJECTION_DETAILS_CHARS:
-                text_val = text_val[: _MAX_REJECTION_DETAILS_CHARS - 3] + "..."
-            entry[key] = text_val
-        else:
-            entry[key] = val
-    return entry
-
-
-def _format_rejection_details_json(failure_data: Mapping[str, Any]) -> str:
+def _format_rejection_details_json(failure_data: Mapping[str, Any], *, limit: int = _MAX_REJECTION_JSON_CHARS) -> str:
     tool_res = _nested_tool_result(failure_data)
-    if not isinstance(tool_res, Mapping):
+    if not tool_res:
         return ""
-
-    raw_counts = tool_res.get("counts")
-    safe_counts = redact_secrets(_to_json_safe(raw_counts)) if isinstance(raw_counts, Mapping) else {}
-    if not isinstance(safe_counts, dict):
-        safe_counts = {}
-
-    raw_sev = tool_res.get("severity_counts")
-    safe_severity_counts = redact_secrets(_to_json_safe(raw_sev)) if isinstance(raw_sev, Mapping) else {}
-    if not isinstance(safe_severity_counts, dict):
-        safe_severity_counts = {}
-
-    raw_findings = tool_res.get("findings")
-    if isinstance(raw_findings, (list, tuple)):
-        mapping_findings = [item for item in raw_findings if isinstance(item, Mapping)]
-    else:
-        mapping_findings = []
-    findings_total = len(mapping_findings)
-    reported = tool_res.get("total_anomalies")
-    if type(reported) is int and findings_total < reported <= 2**63 - 1:
-        findings_total = reported
-
-    if not (findings_total or safe_counts or safe_severity_counts):
-        return ""
-
-    receipt_obj = tool_res.get("receipt")
     wp1 = failure_data.get("wp1_contract")
-    raw_receipt_id = _first_nonempty_str(
-        tool_res.get("receipt_id"),
-        receipt_obj.get("receipt_id") if isinstance(receipt_obj, Mapping) else None,
+    receipt_id = _first_nonempty_str(
         failure_data.get("receipt_id"),
         wp1.get("receipt_id") if isinstance(wp1, Mapping) else None,
     )
-    receipt_id = redact_secrets(raw_receipt_id) if raw_receipt_id else ""
-
-    payload: dict[str, Any] = {
-        "counts": safe_counts,
-        "severity_counts": safe_severity_counts,
-    }
-    if receipt_id:
-        payload["receipt_id"] = receipt_id
-    payload["findings"] = [
-        _format_rejection_finding(item) for item in mapping_findings[:_MAX_REJECTION_FINDINGS]
-    ]
-    payload["findings_total"] = findings_total
-    if tool_res.get("findings_truncated") is True or findings_total > len(payload["findings"]):
-        payload["findings_truncated"] = True
-
-    def _dump(obj: Mapping[str, Any]) -> str:
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
-
-    encoded = _dump(payload)
-    while len(encoded) > _MAX_REJECTION_JSON_CHARS and payload["findings"]:
-        payload["findings"].pop()
-        payload["findings_truncated"] = True
-        encoded = _dump(payload)
-
-    if len(encoded) > _MAX_REJECTION_JSON_CHARS:
-        if "receipt_id" in payload and len(str(payload["receipt_id"])) > 128:
-            payload["receipt_id"] = str(payload["receipt_id"])[:128]
-            encoded = _dump(payload)
-        while len(encoded) > _MAX_REJECTION_JSON_CHARS and payload["severity_counts"]:
-            last_key = next(reversed(payload["severity_counts"]))
-            del payload["severity_counts"][last_key]
-            encoded = _dump(payload)
-        while len(encoded) > _MAX_REJECTION_JSON_CHARS and payload["counts"]:
-            last_key = next(reversed(payload["counts"]))
-            del payload["counts"][last_key]
-            encoded = _dump(payload)
-        if len(encoded) > _MAX_REJECTION_JSON_CHARS and "receipt_id" in payload:
-            del payload["receipt_id"]
-            encoded = _dump(payload)
-
-    return encoded
+    preview = rejection_preview(tool_res, receipt_id=receipt_id, limit=limit)
+    return json.dumps(preview, ensure_ascii=False, separators=(",", ":")) if preview else ""
 
 
 class RouterBusMcpServer:
@@ -731,6 +624,9 @@ class RouterBusMcpServer:
         self._view = os.getenv("MESH_MCP_VIEW", "full").strip().lower()
         if self._view not in mcp_view.VALID_VIEWS and self._view != "virtual":
             raise ValueError("invalid MESH_MCP_VIEW")
+        self._compact_results = self._view == "compact" or os.getenv("MESH_MCP_COMPACT_RESULTS", "").strip().lower() in {
+            "1", "true", "yes",
+        }
         self._hide_operator_only = os.getenv("MESH_MCP_HIDE_OPERATOR_ONLY", "").strip().lower() in {
             "1",
             "true",
@@ -1706,7 +1602,9 @@ class RouterBusMcpServer:
                 visible = [forum.review_tool(t) if t["name"] == "forum_write" else t for t in visible]
             if not self.modular_mcp_tools:
                 response = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": visible}}
-                return mcp_view.bridge_response("tools/list", response, self._view, self._pins)
+                return mcp_view.bridge_response(
+                    "tools/list", response, self._view, self._pins, hide_operator_only=self._hide_operator_only,
+                )
             if self.current_depth > 0 and not (hop_token or os.environ.get("ROUTER_BUS_HOP")
                                                or (self.config and self.config.hop_token)):
                 return {"jsonrpc": "2.0", "id": req_id, "error": {
@@ -1814,7 +1712,8 @@ class RouterBusMcpServer:
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": mcp_view.success(payload, self._view),
+                        "result": mcp_view.success(payload, self._view, compact_results=self._compact_results,
+                                                   tool_name=params.get("name")),
                     }
                 if "gateway_response" in out:
                     gateway = out["gateway_response"]
@@ -1827,7 +1726,8 @@ class RouterBusMcpServer:
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": mcp_view.success(payload, self._view),
+                        "result": mcp_view.success(payload, self._view, compact_results=self._compact_results,
+                                                   tool_name=params.get("name")),
                     }
 
                 if not isinstance(gateway, dict):
@@ -1845,14 +1745,15 @@ class RouterBusMcpServer:
                     and (self.modular_mcp_tools or name in {"delegate_cli_agent", "isolated_worktree_task"})
                 )
 
+                secrets = (self.bearer_token, self._resolve_auth_token(authorization, meta), hop_token or "")
                 if error_obj is not None:
                     data_dict = error_obj.get("data") if isinstance(error_obj.get("data"), dict) else {}
                     raw_code = data_dict.get("error_code") or data_dict.get("code")
                     if raw_code is None or raw_code == "":
                         raw_code = error_obj.get("code") if error_obj.get("code") is not None else "ERROR"
-                    code_str = str(raw_code)
-                    message = redact_secrets(str(error_obj.get("message") or "Gateway error"))
-                    safe_data = redact_secrets(data_dict)
+                    code_str = redact_secrets(str(raw_code), extra_secrets=secrets)
+                    message = redact_secrets(str(error_obj.get("message") or "Gateway error"), extra_secrets=secrets)
+                    safe_data = redact_secrets(data_dict, extra_secrets=secrets)
                     structured = {"code": code_str, "message": message, "data": safe_data}
                     text = f"{code_str}: {message}"
                     return {
@@ -1866,7 +1767,7 @@ class RouterBusMcpServer:
                     }
                 if execution_failed:
                     if isinstance(task_result, dict):
-                        failure_data = dict(task_result)
+                        failure_data = redact_secrets(task_result, extra_secrets=secrets)
                         if untrusted:
                             failure_data.setdefault("untrusted_subagent_output", True)
                         code_str, message = _extract_task_failure_detail(failure_data, state)
@@ -1878,9 +1779,13 @@ class RouterBusMcpServer:
                         message = f"Task ended in state '{state}'"
                     structured = {"code": code_str, "message": message, "data": failure_data}
                     text = f"{code_str}: {message}"
-                    details_json = _format_rejection_details_json(failure_data)
-                    if details_json:
-                        text = f"{text}\n{details_json}"
+                    details_json = _format_rejection_details_json(
+                        failure_data, limit=_MAX_REJECTION_JSON_CHARS - len(text) - 1,
+                    )
+                    tests = _format_test_failures(
+                        failure_data, limit=_MAX_REJECTION_JSON_CHARS - len(text) - len(details_json) - 2,
+                    )
+                    text = "\n".join(part for part in (text, tests, details_json) if part)
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -1897,7 +1802,8 @@ class RouterBusMcpServer:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": mcp_view.success(payload, self._view, task=True),
+                    "result": mcp_view.success(payload, self._view, task=True, compact_results=self._compact_results,
+                                               tool_name=name),
                 }
             except Exception as exc:
                 safe_msg = redact_secrets(str(exc))

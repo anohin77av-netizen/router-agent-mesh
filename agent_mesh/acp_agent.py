@@ -7,6 +7,7 @@ within TaskService lifecycle & MK4 leaf constraints.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import secrets
 import sys
@@ -19,6 +20,8 @@ from .agent_profiles import AgentProfile, AgentProfileRegistry
 from .bus_clocks import validate_budget
 from .runtime_config import RuntimeConfig, is_leaf_context
 from .task_service import TaskService
+
+log = logging.getLogger(__name__)
 
 _DEFAULT_NATIVE_MODES: list[dict[str, str]] = [
     {"id": "default", "name": "Default"},
@@ -150,14 +153,35 @@ class AcpAgentServer:
             with self._lock:
                 task_id = self._active_turns.get(session_id)
                 cancel_ev = self._cancel_events.get(session_id)
+            if cancel_ev is not None:
+                cancel_ev.set()
             if task_id:
                 try:
+                    try:
+                        self.task_service._book.request_cancel(task_id)
+                    except Exception as exc:
+                        log.warning(
+                            "ACP session/cancel request_cancel failed for %s: %s",
+                            task_id,
+                            type(exc).__name__,
+                        )
+                        sys.stderr.write(
+                            f"[acp_agent] cancel request error for {task_id}: {type(exc).__name__}\n"
+                        )
+                    try:
+                        self.task_service.cancel_permissions_for_task(task_id)
+                    except Exception as exc:
+                        log.warning(
+                            "ACP session/cancel cancel_permissions failed for %s: %s",
+                            task_id,
+                            type(exc).__name__,
+                        )
+                        sys.stderr.write(
+                            f"[acp_agent] cancel permissions error for {task_id}: {type(exc).__name__}\n"
+                        )
+                finally:
                     if cancel_ev is not None:
                         cancel_ev.set()
-                    self.task_service._book.request_cancel(task_id)
-                    self.task_service.cancel_permissions_for_task(task_id)
-                except Exception as exc:
-                    sys.stderr.write(f"[acp_agent] cancel error for {task_id}: {exc}\n")
 
     def handle_request(self, msg: dict[str, Any]) -> Any:
         method = msg.get("method")

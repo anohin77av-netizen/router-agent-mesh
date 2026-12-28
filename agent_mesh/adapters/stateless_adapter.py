@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 from agent_mesh.gateway_contract_hook import ContractHookRejection
+from agent_mesh.rejection import with_rejection_preview
 
 if TYPE_CHECKING:
     from agent_mesh.contracts.capability_catalog import CapabilityRecord
@@ -438,7 +439,8 @@ def publish_result(
         result, capability.max_inline_bytes
     )
     if shaped.get("status") == "stored_as_artifact":
-        return {**shaped, **{field: result[field] for field in _RECEIPT_FIELDS if field in result}}
+        stub = {**shaped, **{field: result[field] for field in _RECEIPT_FIELDS if field in result}}
+        return with_rejection_preview(stub, result, capability.max_inline_bytes)
     return shaped
 
 

@@ -133,6 +133,7 @@ class RouterBusMcpStdioBridge:
         board_only: bool = False,
         read_tools: bool = False,
         mcp_view: str = "full",
+        compact_results: bool = False,
         pins: tuple[str, ...] = (),
         core_tools: tuple[str, ...] = (),
         only_tools: tuple[str, ...] = (),
@@ -154,6 +155,7 @@ class RouterBusMcpStdioBridge:
         if mcp_view not in VALID_VIEWS:
             raise ValueError("invalid MCP view")
         self.mcp_view = mcp_view
+        self.compact_results = compact_results or mcp_view == "compact"
         self.pins = set(pins)
         self.core_tools: tuple[str, ...] = tuple(
             c for c in core_tools if isinstance(c, str) and c.strip()
@@ -458,6 +460,7 @@ class RouterBusMcpStdioBridge:
             if not isinstance(resp, dict):
                 return resp
             eff_view = "full" if self.read_tools else self.mcp_view
+            params = frame.get("params")
             resp = bridge_response(
                 method,
                 resp,
@@ -465,6 +468,8 @@ class RouterBusMcpStdioBridge:
                 self.pins,
                 hide_operator_only=self.hide_operator_only,
                 core_tools=self.core_tools,
+                compact_results=self.compact_results,
+                tool_name=params.get("name") if isinstance(params, dict) else None,
             )
             result = resp.get("result")
             if (allowlist is not None and method == "tools/list" and "error" not in resp
@@ -579,6 +584,7 @@ def _bridge_parser(*, migration: bool = False) -> argparse.ArgumentParser:
         choices=sorted(VALID_VIEWS),
         default="full",
     )
+    parser.add_argument("--compact-results", action="store_true", help="Shorten accepted results except get_task")
     parser.add_argument("--only-tool", action="append", default=[], help="Narrow worker transport")
     parser.add_argument("--core-tool", action="append", default=[], help="Locally selected adaptive tool")
     parser.add_argument("--pin", action="append", default=[], help="Keep a canonical capability in tools/list")
@@ -638,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
         board_only=bool(args.board_only),
         read_tools=bool(args.read_tools),
         mcp_view=args.mcp_view,
+        compact_results=args.compact_results,
         pins=tuple(args.pin),
         core_tools=tuple(args.core_tool),
         only_tools=tuple(args.only_tool),

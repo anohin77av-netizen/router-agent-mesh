@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -33,6 +34,53 @@ from .permission_buffer import (
     classify_reason_code,
     compute_effect_digest,
 )
+
+log = logging.getLogger(__name__)
+
+
+def _close_proc_pipes(proc: Any, term_id: str) -> None:
+    """Best-effort close of child stdio pipes without hiding unexpected pipe errors."""
+    for attr in ("stdin", "stdout", "stderr"):
+        stream = getattr(proc, attr, None)
+        if stream is None:
+            continue
+        close_fn = getattr(stream, "close", None)
+        if not callable(close_fn):
+            continue
+        try:
+            close_fn()
+        except (OSError, ValueError) as exc:
+            log.debug("terminal %s %s pipe close ignored: %s", term_id, attr, type(exc).__name__)
+
+
+def _terminate_terminal_process(
+    proc: Any,
+    term_id: str,
+    *,
+    wait_timeout_s: float = 2.0,
+) -> tuple[bool, str | None]:
+    """Terminate and reap a terminal child process; report unconfirmed shutdown honestly."""
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        return True, None
+    except OSError as exc:
+        if proc.poll() is not None:
+            return True, None
+        log.warning("terminal %s kill failed: %s", term_id, type(exc).__name__)
+        return False, type(exc).__name__
+
+    try:
+        proc.wait(timeout=wait_timeout_s)
+    except subprocess.TimeoutExpired:
+        log.warning("terminal %s did not exit within %.1fs after kill", term_id, wait_timeout_s)
+        return False, "TimeoutExpired"
+    except OSError as exc:
+        if proc.poll() is not None:
+            return True, None
+        log.warning("terminal %s wait failed: %s", term_id, type(exc).__name__)
+        return False, type(exc).__name__
+    return True, None
 
 
 def _extract_auto_review(params: dict[str, Any]) -> dict[str, Any] | None:
@@ -834,7 +882,7 @@ class AcpClientTools:
             if not proc:
                 raise KeyError(f"Terminal not found: {term_id}")
 
-        out_chunks = []
+        out_chunks: list[str] = []
         if proc.stdout:
             try:
                 # non-blocking read
@@ -843,8 +891,10 @@ class AcpClientTools:
                     out, _ = proc.communicate(timeout=0.1)
                     if out:
                         out_chunks.append(out.decode("utf-8", errors="replace"))
-            except Exception:
-                pass
+            except (subprocess.TimeoutExpired, ValueError) as exc:
+                log.debug("terminal_output(%s) read skipped: %s", term_id, type(exc).__name__)
+            except OSError as exc:
+                log.warning("terminal_output(%s) pipe read failed: %s", term_id, type(exc).__name__)
 
         return {"output": "".join(out_chunks)}
 
@@ -852,8 +902,8 @@ class AcpClientTools:
         term_id = str(params.get("terminalId") or "")
         with self._lock:
             proc = self.terminals.get(term_id)
-            if not proc:
-                raise KeyError(f"Terminal not found: {term_id}")
+        if not proc:
+            raise KeyError(f"Terminal not found: {term_id}")
 
         code = proc.wait(timeout=10.0)
         return {"exitCode": code}
@@ -862,21 +912,28 @@ class AcpClientTools:
         term_id = str(params.get("terminalId") or "")
         with self._lock:
             proc = self.terminals.get(term_id)
-            if proc:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+        if proc is None:
+            return {"killed": True}
+        terminated, error_name = _terminate_terminal_process(proc, term_id, wait_timeout_s=2.0)
+        if not terminated:
+            return {"killed": False, "error": error_name}
         return {"killed": True}
 
     def terminal_release(self, params: dict[str, Any]) -> dict[str, Any]:
         term_id = str(params.get("terminalId") or "")
         with self._lock:
-            proc = self.terminals.pop(term_id, None)
-            if proc:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        return {"released": True}
+            proc = self.terminals.get(term_id)
+        if proc is None:
+            return {"released": True}
+        terminated = False
+        error_name: str | None = None
+        try:
+            terminated, error_name = _terminate_terminal_process(proc, term_id, wait_timeout_s=2.0)
+        finally:
+            _close_proc_pipes(proc, term_id)
+        if terminated:
+            with self._lock:
+                if self.terminals.get(term_id) is proc:
+                    self.terminals.pop(term_id, None)
+            return {"released": True}
+        return {"released": False, "error": error_name}

@@ -96,6 +96,7 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
         call_timeout_s: float = 300.0,
         control_timeout_s: float = 5.0,
         mcp_view: str = "full",
+        compact_results: bool = False,
     ) -> None:
         super().__init__(
             runtime_config=runtime_config,
@@ -107,6 +108,7 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
         if mcp_view not in VALID_VIEWS:
             raise ValueError("invalid MCP view")
         self.mcp_view = mcp_view
+        self.compact_results = compact_results or mcp_view == "compact"
         self._tools_lock = threading.Lock()
         self._tools_generation = 0
         self._tools_cache: tuple[bytes, float, dict[str, Any]] | None = None
@@ -127,8 +129,10 @@ class GeminiMcpStdioBridge(StdioHttpMcpBridge):
         method = str(frame.get("method") or "")
         if method == "tools/list":
             return _filter_stdio_tools_list(resp)
-        if method == "tools/call" and self.mcp_view != "full" and isinstance(resp, dict):
-            return bridge_response("tools/call", resp, self.mcp_view, set())
+        if method == "tools/call" and isinstance(resp, dict):
+            params = frame.get("params")
+            return bridge_response(method, resp, self.mcp_view, set(), compact_results=self.compact_results,
+                                   tool_name=params.get("name") if isinstance(params, dict) else None)
         return resp
 
     def handle_frame(self, frame: dict[str, Any]) -> dict[str, Any] | None:
@@ -230,16 +234,17 @@ def main(argv: list[str] | None = None) -> int:
     default_view = os.getenv("GEMINI_MESH_MCP_VIEW", "full").strip().lower() or "full"
     parser.add_argument(
         "--mcp-view",
-        choices=("agent", "minimal", "structured", "full"),
+        choices=("agent", "minimal", "structured", "full", "compact"),
         default=default_view,
     )
+    parser.add_argument("--compact-results", action="store_true")
     args, _ = parser.parse_known_args(argv)
     if getattr(args, "workspace", None) is None:
         args.workspace = str(Path(__file__).resolve().parent.parent)
     if getattr(args, "role", None) is None:
         args.role = "operator"
     cfg = config_from_namespace(args)
-    bridge = GeminiMcpStdioBridge(runtime_config=cfg, mcp_view=args.mcp_view)
+    bridge = GeminiMcpStdioBridge(runtime_config=cfg, mcp_view=args.mcp_view, compact_results=args.compact_results)
     serve_stdio_stream(bridge, sys.stdin, sys.stdout)
     return 0
 

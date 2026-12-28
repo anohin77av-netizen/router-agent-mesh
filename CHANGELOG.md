@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.4.12]
+
+- Combine `--compact-results` with MCP discovery profiles, support the `compact` alias and retain full `get_task` evidence.
+- Preserve bounded rejection findings and failed test summaries across artifact publication. Redact diagnostic text before clipping.
+- Pin source line endings across platforms.
+
 ## 0.4.9
 
 - Load a local adaptive core and narrow ACP task tools and skill instructions per assignment.

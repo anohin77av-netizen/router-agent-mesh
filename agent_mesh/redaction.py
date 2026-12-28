@@ -107,6 +107,14 @@ _NAMED_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], int], ...] = (
         0,
     ),
     (
+        "authorization_header",
+        re.compile(
+            r"""(?i)(\bauthorization["']?\s*[:=]\s*+(?:(?:bearer|basic|token)\s+)?+["']?+)"""
+            r"""(?!<redacted>|\[REDACTED\])((?<=")(?:\\.|[^"\\])+|(?<=')(?:\\.|[^'\\])+|[^\s,;"'}]+)"""
+        ),
+        1,
+    ),
+    (
         "auth_scheme_value",
         re.compile(r"""(?i)\b((?:Bearer|Basic)\s+(?:\\["']|['"])?)(?!<redacted>|\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}"""),
         0,
