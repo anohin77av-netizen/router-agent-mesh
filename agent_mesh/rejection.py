@@ -172,7 +172,7 @@ def test_preview(result: Mapping[str, Any]) -> dict[str, Any]:
     if not counts and not named:
         return {}
     failures = []
-    for row in named[:_MAX_REJECTION_FINDINGS]:
+    for row in named:
         reason = ""
         for key in ("message", "error_class", "short_traceback"):
             value = row.get(key)
@@ -181,7 +181,7 @@ def test_preview(result: Mapping[str, Any]) -> dict[str, Any]:
                 if key == "short_traceback":
                     reason = reason.splitlines()[0]
                 break
-        item = {"test_id": one_line(row["test_id"]), "message": one_line(reason)}
+        item = {"test_id": redact_secrets(row["test_id"]), "message": one_line(reason)}
         if type(row.get("line")) is int and 0 <= row["line"] < 2**63:
             item["line"] = row["line"]
         failures.append(item)
@@ -201,6 +201,16 @@ def with_rejection_preview(stub: dict[str, Any], result: Mapping[str, Any], max_
         preview["total_anomalies"] = preview.pop("findings_total")
     else:
         preview = test_preview(result)
+    if preview.get("failures"):
+        rows = preview["failures"]
+        total = len(rows) + preview["omitted_failures"]
+        for compact in (False, True):
+            items = [{"test_id": r["test_id"]} for r in rows] if compact else rows
+            candidate = {**stub, **preview, "failures": items}
+            if len(_dump(candidate).encode("utf-8")) <= max_bytes:
+                return candidate
+        preview["failures"] = rows[:8]
+        preview["omitted_failures"] = total - len(preview["failures"])
     while preview:
         candidate = {**stub, **preview}
         if len(_dump(candidate).encode("utf-8")) <= max_bytes:

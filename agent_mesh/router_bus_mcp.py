@@ -419,24 +419,45 @@ def _extract_task_failure_detail(failure_data: Mapping[str, Any], state: Any) ->
 
 
 def _format_test_failures(failure_data: Mapping[str, Any], *, limit: int = _MAX_REJECTION_JSON_CHARS) -> str:
-    tests = test_preview(_nested_tool_result(failure_data) or {})
-    if not tests:
+    tool = _nested_tool_result(failure_data) or {}
+    tests = test_preview(tool)
+    ref = tool.get("failure_index")
+    if not tests and not isinstance(ref, Mapping):
         return ""
-    counts = [f"{key}={value}" for key, value in tests["summary"].items()]
-    lines = ["tests: " + " ".join(counts)] if counts else []
-    rows = tests["failures"]
-    total = len(rows) + tests["omitted_failures"]
+    rows = tests.get("failures", [])
+    counts = [f"{key}={value}" for key, value in tests.get("summary", {}).items()]
+    header = ["tests: " + " ".join(counts)] if counts else []
+    total = len(rows) + tests.get("omitted_failures", 0)
+    if isinstance(ref, Mapping) and type(ref.get("total")) is int:
+        total = max(total, ref["total"])
+    if total == len(rows):
+        for verbose in (True, False):
+            lines = header.copy()
+            for row in rows:
+                number = f" (line {row['line']})" if "line" in row else ""
+                reason = ": " + row["message"] if row["message"] else ""
+                ident = row["test_id"]
+                if ident != " ".join(ident.split()):
+                    ident = json.dumps(ident, ensure_ascii=False)
+                lines.append("FAIL " + ident + (number + reason if verbose else ""))
+            text = "\n".join(lines)
+            if len(text) <= limit:
+                return text
+    if isinstance(ref, Mapping) and ref.get("fetch") == "get_task":
+        hint = "get_task " + json.dumps({"task_id": failure_data.get("id"), "failure_offset": 0}, ensure_ascii=False)
+    elif tool.get("status") == "stored_as_artifact" or total > len(rows):
+        hint = "fetch full broker artifact via structuredContent.data (check digest)"
+    else:
+        hint = "full failures in structuredContent.data"
+    lines = header.copy()
     for row in rows:
-        number = f" (line {row['line']})" if "line" in row else ""
-        reason = ": " + row["message"] if row["message"] else ""
-        lines.append(f"FAIL {row['test_id']}{number}{reason}")
-    header = 1 if counts else 0
-    for shown in range(len(rows), -1, -1):
-        more = [f"... and {total - shown} more"] if total > shown else []
-        text = "\n".join(lines[:header + shown] + more)
-        if len(text) <= limit:
-            return text
-    return ""
+        line = "FAIL " + one_line(row["test_id"])
+        if len("\n".join([*lines, line, hint])) + 64 > limit:
+            break
+        lines.append(line)
+    tail = f"{total} failures: {hint}"
+    text = "\n".join([*lines, tail])
+    return text if len(text) <= limit else tail if len(tail) <= limit else ""
 
 
 def _format_rejection_details_json(failure_data: Mapping[str, Any], *, limit: int = _MAX_REJECTION_JSON_CHARS) -> str:
@@ -507,7 +528,9 @@ class RouterBusMcpServer:
             "description": "Fetch current status and artifacts of an A2A task.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"task_id": {"type": "string"}},
+                "properties": {"task_id": {"type": "string"},
+                               "failure_offset": {"type": "integer", "minimum": 0,
+                                                  "description": "Page a spilled test index. Start at 0, follow next_offset."}},
                 "required": ["task_id"],
             },
         },
@@ -1503,7 +1526,8 @@ class RouterBusMcpServer:
                 "jsonrpc": "2.0",
                 "id": uuid.uuid4().hex,
                 "method": "tasks/get",
-                "params": {"id": arguments["task_id"]},
+                "params": {"id": arguments["task_id"], **({"failure_offset": arguments["failure_offset"]}
+                                                        if "failure_offset" in arguments else {})},
             }
             return self._post_gateway(rpc, authorization_header=caller_auth_header, hop_header=hop_token)
 
@@ -1753,6 +1777,9 @@ class RouterBusMcpServer:
                         raw_code = error_obj.get("code") if error_obj.get("code") is not None else "ERROR"
                     code_str = redact_secrets(str(raw_code), extra_secrets=secrets)
                     message = redact_secrets(str(error_obj.get("message") or "Gateway error"), extra_secrets=secrets)
+                    if code_str == "WORKSPACE_NOT_GIT_WORKTREE" and "allow_non_git" not in message:
+                        message += (" Trusted copy: allow_non_git=true, operator/orchestrator hop_depth=0, "
+                                    "absolute metadata.worktree_path in allowed_roots.json, rerun_failed=false.")
                     safe_data = redact_secrets(data_dict, extra_secrets=secrets)
                     structured = {"code": code_str, "message": message, "data": safe_data}
                     text = f"{code_str}: {message}"
@@ -1797,6 +1824,8 @@ class RouterBusMcpServer:
                     }
 
                 payload = dict(task_result) if isinstance(task_result, dict) else {"value": task_result}
+                if name == "get_task" and "failure_offset" in arguments:
+                    payload = redact_secrets(payload, extra_secrets=secrets)
                 if untrusted:
                     payload.setdefault("untrusted_subagent_output", True)
                 return {

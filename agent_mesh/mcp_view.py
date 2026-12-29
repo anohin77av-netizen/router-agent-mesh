@@ -164,7 +164,9 @@ def compact_task(payload: dict[str, Any]) -> dict[str, Any]:
     for key, item in payload.items():
         if key in _COMPACT_DROP:
             continue
-        if key in _COMPACT_DEFAULTS:
+        if key in _COMPACT_DEFAULTS and not (
+            "verification_result" in value and key in {"complete_tree", "stop_confirmed", "cleanup_state", "cli_exit"}
+        ):
             default = _COMPACT_DEFAULTS[key]
             if type(item) is type(default) and item == default:
                 continue

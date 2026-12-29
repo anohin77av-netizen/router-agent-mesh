@@ -46,7 +46,7 @@ def test_failed_tests_reasons_and_counts():
     assert lines == [
         "tests: passed=3 failed=5 errors=1 skipped=2 xpassed=1 collection_error=1",
         "FAIL t::case_0 (line 0)", "FAIL t::case_1 (line 7): first line", "FAIL t::case_2: boom detail",
-        "FAIL t::case_3: Class", "FAIL t::case_4: api_key=<redacted>", "... and 2 more",
+        "FAIL t::case_3: Class", "FAIL t::case_4: api_key=<redacted>", "FAIL t::case_5", "FAIL t::case_6",
     ]
     assert _format_test_failures({"tool_result": {"status": "error"}}) == ""
     assert _format_test_failures({"tool_result": {"summary": {"errors": 1}, "failures": None}}) == "tests: errors=1"
@@ -58,7 +58,7 @@ def test_failed_tests_limits_and_secrets(key):
     result = {"summary": {"failed": 12}, "failures": [{"test_id": value, key: value}] * 12}
     text = _format_test_failures({"tool_result": result})
     assert "SYNTH" not in text and "None" not in text and len(text) <= 2000
-    assert text.splitlines()[1].startswith("FAIL t x") and text.endswith("more")
+    assert text.splitlines()[1].startswith("FAIL t x") and "structuredContent.data" in text
     assert all(len(line) <= 407 and not line.endswith(": ") for line in text.splitlines())
 
 

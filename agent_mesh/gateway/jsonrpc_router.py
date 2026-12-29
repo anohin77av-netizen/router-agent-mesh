@@ -228,6 +228,14 @@ class JsonRpcRouterMixin:
             from agent_mesh import acp_activity
 
             task = gate_of(self).mask(task, task_id)
+            if "failure_offset" in params:
+                from agent_mesh.failure_index import page
+
+                try:
+                    result = page(task_id, task, params["failure_offset"])
+                except ValueError as exc:
+                    return _rpc_error(req_id, -32602, str(exc))
+                return {"jsonrpc": "2.0", "id": req_id, "result": result}
             activity = acp_activity.get(task_id)
             if activity is not None:
                 task = {**task, "activity": activity}

@@ -176,12 +176,17 @@ def _bind_workspace_fact_probe_args(
     """Fail-closed binding of plan.worktree_path into workspace_fact_probe arguments."""
     out = dict(arguments)
     if not plan.worktree_path:
+        if arguments.get("target") == "topology":
+            raise ContractHookRejection(-32002, "WORKTREE_REQUIRED",
+                                        "topology requires absolute metadata.worktree_path in allowed_roots.json")
         return out
     expected_wt = _verify_worktree_root(plan.worktree_path)
     target = str(out.get("target") or "").strip()
     raw_params = out.get("params")
     params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
 
+    if target == "topology" and raw_params is not None and not isinstance(raw_params, Mapping):
+        raise ContractHookRejection(-32602, "INVALID_ARGUMENTS", "topology params must be an object")
     if target in {"git", "tests", "snapshot"}:
         req_ws = out.get("workspace")
         if req_ws is not None:
@@ -203,21 +208,19 @@ def _bind_workspace_fact_probe_args(
             out["params"] = params
         out["workspace"] = str(expected_wt)
     elif target == "topology":
-        if "workspace" in out and out["workspace"] is not None:
-            raise ContractHookRejection(
-                -32602,
-                "INVALID_WORKSPACE_TARGET",
-                "workspace is only supported for target='git', target='tests', or target='snapshot'",
-            )
-        req_root = params.get("workspace_root")
-        if req_root is not None:
-            if not isinstance(req_root, str) or _normalize_win_path(req_root) != expected_wt:
+        for raw in (plan.worktree_path, out.get("workspace"), params.get("workspace"), params.get("workspace_root")):
+            if raw is not None and (
+                not isinstance(raw, (str, Path)) or not Path(raw).is_absolute()
+                or ".." in _PATH_SPLIT_RE.split(str(raw)) or _verify_worktree_root(raw) != expected_wt
+                or not expected_wt.is_dir()
+            ):
                 raise ContractHookRejection(
-                    -32002,
-                    "WORKTREE_SCOPE_VIOLATION",
-                    "workspace_fact_probe params.workspace_root must match assigned worktree_path",
+                    -32002, "WORKTREE_SCOPE_VIOLATION",
+                    "topology workspace and params.workspace_root must match absolute metadata.worktree_path",
                 )
-        params["workspace_root"] = str(expected_wt)
+        out["workspace"] = str(expected_wt)
+        params.pop("workspace", None)
+        params.pop("workspace_root", None)
         out["params"] = params
     return out
 
@@ -447,7 +450,8 @@ def publish_result(
 class StatelessReadOnlyAdapter:
     """Give each read-only capability its own concurrency budget."""
 
-    def __init__(self, client: BrokerClient) -> None:
+    def __init__(self, client: BrokerClient, allowed_root: Path | None = None) -> None:
+        self._root = allowed_root.resolve() if allowed_root else None
         self.client = client
         self._lock = threading.Lock()
         self._limits: dict[str, threading.BoundedSemaphore] = {}
@@ -468,6 +472,12 @@ class StatelessReadOnlyAdapter:
 
         if name == "workspace_fact_probe":
             outgoing: Mapping[str, Any] = _bind_workspace_fact_probe_args(plan, arguments)
+            if outgoing.get("target") == "topology" and self._root is not None:
+                from agent_mesh.allowed_roots import resolve_extra_allowed_roots
+
+                roots = (self._root, *resolve_extra_allowed_roots(self._root))
+                if not any(Path(outgoing["workspace"]).is_relative_to(root) for root in roots):
+                    raise ContractHookRejection(-32002, "WORKTREE_SCOPE_DENIED", "Check allowed_roots.json for topology")
         elif name in {"universal_code_search", "code_slicer", "router_ast_search"}:
             outgoing = _bind_worktree_read_args(name, plan, arguments)
         else:
@@ -491,6 +501,10 @@ class StatelessReadOnlyAdapter:
             payload = self.client.artifact_payload(source)
         if name in {"workspace_fact_probe", "universal_code_search", "code_slicer"}:
             _verify_worktree_response(name, plan, payload)
+            if name == "workspace_fact_probe" and outgoing.get("target") == "topology" and payload.get("status") == "success":
+                facts = payload.get("result")
+                if not isinstance(facts, Mapping) or facts.get("workspace") != outgoing["workspace"]:
+                    raise ContractHookRejection(-32002, "WORKTREE_SPOOF_DETECTED", "Missing or mismatched topology root")
         result = nonprocess_result(payload)
         if name == "workspace_fact_probe" and str(payload.get("status", "")).lower() == "unavailable":
             result["verification_result"] = {"disposition": "INCOMPLETE", "reason": "TESTS_CACHE_UNAVAILABLE"}

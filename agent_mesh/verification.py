@@ -234,7 +234,7 @@ def _attest_router_receipt(
         return "INCOMPLETE", "trusted_test_attestation_unavailable"
     verifier = verify_receipt_fn
     if verifier is None:
-        from tool_broker.gate_receipts import verify_receipt as verifier
+        return "INCOMPLETE", "receipt_verifier_unavailable"
     try:
         errors = verifier(
             payload,
@@ -247,7 +247,7 @@ def _attest_router_receipt(
     inputs = receipt.get("inputs")
     ws_digest = _as_digest(inputs.get("workspace")) if isinstance(inputs, Mapping) else None
     receipt_id = receipt.get("receipt_id")
-    if errors or ws_digest is None or not isinstance(receipt_id, str) or not receipt_id:
+    if not isinstance(errors, list) or errors or ws_digest is None or not isinstance(receipt_id, str) or not receipt_id:
         return "INCOMPLETE", "trusted_test_attestation_unavailable"
     result["receipt_id"] = receipt_id
     result["attestation"] = "router_signed_receipt"
