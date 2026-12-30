@@ -127,6 +127,7 @@ class AcpClientTools:
         owner_key: str = "default_owner",
         permission_evaluator: Callable[[dict[str, Any]], Any] | None = None,
         allowed_change_scope: Sequence[str] = (),
+        readonly_roots: Sequence[Path] = (),
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.permission_policy = dict(permission_policy or {"auto_approve": []})
@@ -136,6 +137,7 @@ class AcpClientTools:
         self.owner_key = owner_key
         self.permission_evaluator = permission_evaluator
         self.allowed_change_scope = tuple(allowed_change_scope)
+        self.readonly_roots = tuple(Path(p) for p in readonly_roots)
 
         self.active_task_id: str | None = None
         self.active_session_id: str | None = None
@@ -422,6 +424,72 @@ class AcpClientTools:
 
         return target
 
+    def _effective_readonly_roots(self) -> tuple[Path, ...]:
+        with self._lock:
+            allow_read = self.allow_fs_read
+        if not allow_read:
+            return ()
+        items: list[Path] = list(self.readonly_roots)
+        policy_roots = self.permission_policy.get("readonly_roots")
+        if isinstance(policy_roots, (list, tuple)):
+            for raw_ro in policy_roots:
+                if isinstance(raw_ro, (str, Path)) and str(raw_ro).strip():
+                    items.append(Path(raw_ro))
+        if self.permission_policy.get("allow_package_readonly", True) is not False:
+            items.append(Path(__file__).resolve().parent)
+        home_resolved = Path.home().resolve()
+        out: list[Path] = []
+        for item in items:
+            try:
+                if os.name == "nt" and str(item).startswith(("\\\\?\\", "\\\\.\\")):
+                    continue
+                res = Path(item).resolve()
+                if res.is_dir() and res != res.parent and res != home_resolved and res not in out:
+                    out.append(res)
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return tuple(out)
+
+    def _resolve_safe_read_path(self, raw_path: str) -> tuple[Path, bool]:
+        """Resolve read target inside workspace, or strictly inside configured readonly_roots."""
+        try:
+            return self._resolve_safe_path(raw_path), True
+        except PermissionError as ws_exc:
+            ro_roots = self._effective_readonly_roots()
+            if not ro_roots:
+                raise ws_exc
+            if os.name == "nt" and raw_path.startswith(("\\\\?\\", "\\\\.\\")):
+                raise ws_exc
+            p = Path(raw_path)
+            target = ((self.workspace / p) if not p.is_absolute() else p).resolve()
+            if any(part.lower() in {"tokens.json", "gateway_tokens.json", ".env"} or
+                   part.lower().startswith(".env.") for part in target.parts):
+                raise PermissionError(f"Access denied: protected credential path '{raw_path}'") from ws_exc
+            target_real = os.path.realpath(target)
+            for ro_root in ro_roots:
+                try:
+                    target.relative_to(ro_root)
+                except ValueError:
+                    continue
+                ro_real = os.path.realpath(ro_root)
+                if not (target_real == ro_real or target_real.startswith(ro_real + os.sep)):
+                    continue
+                curr = target
+                escaped = False
+                while True:
+                    if curr.exists():
+                        curr_real = os.path.realpath(curr)
+                        if not (curr_real == ro_real or curr_real.startswith(ro_real + os.sep)):
+                            escaped = True
+                        break
+                    parent = curr.parent
+                    if parent == curr:
+                        break
+                    curr = parent
+                if not escaped:
+                    return target, False
+            raise ws_exc
+
     def handle_request(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Dispatches an incoming ACP JSON-RPC request from an external agent."""
         req_id = msg.get("id")
@@ -498,15 +566,15 @@ class AcpClientTools:
         if not raw_path:
             raise ValueError("Parameter 'path' is required")
 
-        safe_path = self._resolve_safe_path(str(raw_path))
+        safe_path, in_workspace = self._resolve_safe_read_path(str(raw_path))
         if not safe_path.exists():
             raise FileNotFoundError(f"File not found: {raw_path}")
 
         data = safe_path.read_text(encoding="utf-8", errors="replace")
-        h = hashlib.sha256(data.encode("utf-8")).hexdigest()
-
-        with self._lock:
-            self.read_snapshots[safe_path] = h
+        if in_workspace:
+            h = hashlib.sha256(data.encode("utf-8")).hexdigest()
+            with self._lock:
+                self.read_snapshots[safe_path] = h
 
         return {"content": data}
 
@@ -652,6 +720,7 @@ class AcpClientTools:
                         req, workspace=self.workspace, allowed_change_scope=self.allowed_change_scope,
                         script_policy=self.permission_policy.get("script_policy", "balanced"),
                         allow_empty_addopts=self.permission_policy.get("allow_empty_addopts") is True,
+                        readonly_roots=self._effective_readonly_roots(),
                     )
 
                 evaluator = _structured_eval

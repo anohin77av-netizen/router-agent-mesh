@@ -453,3 +453,99 @@ def test_host_symlink_sys_executable_allowed_but_other_symlink_rejected(tmp_path
     assert res_evil.action != "allow_once"
     if use_real_symlinks:
         assert host_link.is_symlink() and evil_link.is_symlink()
+
+
+def test_real_qwen_read_file_and_readonly_roots(tmp_path):
+    from agent_mesh import acp_client_tools as act
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ro = tmp_path / "pkg_ro"
+    ro.mkdir()
+    ro_file = ro / "runtime_config.py"
+    ro_file.write_text("# ok\n", encoding="utf-8")
+    (ro / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    other_file = other / "secret.txt"
+    other_file.write_text("no\n", encoding="utf-8")
+
+    # Exact live qwen_acp read_file frame shape (rawInput.file_path + locations).
+    def read_req(target, *, kind="read"):
+        return {
+            "toolCall": {
+                "kind": kind,
+                "locations": [{"path": str(target)}],
+                "rawInput": {"file_path": str(target)},
+                "_meta": {"toolName": "read_file"},
+            },
+            "options": [
+                {"kind": "allow_once", "optionId": "yes"},
+                {"kind": "reject_once", "optionId": "no"},
+            ],
+        }
+
+    # Allowed inside readonly_roots for read and search.
+    assert evaluate_acp_permission(
+        read_req(ro_file), workspace=ws, readonly_roots=(ro,), script_policy="smart",
+    ).action == "allow_once"
+    assert evaluate_acp_permission(
+        {"toolCall": {"kind": "search", "locations": [], "rawInput": {"path": str(ro), "pattern": "*.py"}}},
+        workspace=ws, readonly_roots=(ro,), script_policy="smart",
+    ).action == "allow_once"
+
+    # Strictly denied for write/edit, outside dir, .env, traversal, and mismatched locations.
+    assert evaluate_acp_permission(
+        read_req(ro_file, kind="write"), workspace=ws, allowed_change_scope=("*",),
+        readonly_roots=(ro,), script_policy="smart",
+    ).action == "reject_once"
+    assert evaluate_acp_permission(
+        read_req(other_file), workspace=ws, readonly_roots=(ro,), script_policy="smart",
+    ).action == "reject_once"
+    assert evaluate_acp_permission(
+        read_req(ro / ".env"), workspace=ws, readonly_roots=(ro,), script_policy="smart",
+    ).action == "reject_once"
+    assert evaluate_acp_permission(
+        read_req(str(ro) + "/../other/secret.txt"), workspace=ws, readonly_roots=(ro,), script_policy="smart",
+    ).action == "reject_once"
+    assert evaluate_acp_permission(
+        {
+            "toolCall": {
+                "kind": "read",
+                "locations": [{"path": str(ws / "a.py")}],
+                "rawInput": {"file_path": str(ro_file)},
+            }
+        },
+        workspace=ws, readonly_roots=(ro,), script_policy="smart",
+    ).action == "escalate"
+
+    # AcpClientTools automatically permits reading the agent_mesh package when allow_fs_read=True,
+    # and strictly denies it when allow_fs_read=False.
+    pkg_file = act.Path(act.__file__).resolve().parent / "runtime_config.py"
+    tools_rw = AcpClientTools(
+        ws, permission_policy={"use_structured_evaluator": True, "script_policy": "smart"},
+        allow_fs_read=True, allowed_change_scope=("*",),
+    )
+    tools_rw.set_turn_context("t1", "task1", "s1")
+    assert tools_rw.session_request_permission(read_req(pkg_file))["outcome"]["optionId"] == "yes"
+    read_res = tools_rw.fs_read_text_file({"path": str(pkg_file)})
+    assert "def " in read_res["content"]
+    assert pkg_file not in tools_rw.read_snapshots
+    with pytest.raises(PermissionError):
+        tools_rw.fs_write_text_file({"path": str(pkg_file), "content": "nope"})
+
+    tools_ro_custom = AcpClientTools(ws, allow_fs_read=True, readonly_roots=(ro,))
+    assert tools_ro_custom.fs_read_text_file({"path": str(ro_file)})["content"] == "# ok\n"
+    with pytest.raises(PermissionError):
+        tools_ro_custom.fs_read_text_file({"path": str(ro / ".env")})
+    with pytest.raises(PermissionError):
+        tools_ro_custom.fs_read_text_file({"path": str(other_file)})
+
+    tools_no_fs = AcpClientTools(
+        ws, permission_policy={"use_structured_evaluator": True, "script_policy": "smart"},
+        allow_fs_read=False,
+    )
+    tools_no_fs.set_turn_context("t2", "task2", "s2")
+    assert tools_no_fs.session_request_permission(read_req(pkg_file))["outcome"]["optionId"] == "no"
+    with pytest.raises(PermissionError):
+        tools_no_fs.fs_read_text_file({"path": str(pkg_file)})

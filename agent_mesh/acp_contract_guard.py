@@ -898,6 +898,7 @@ def evaluate_acp_permission(
     request: dict[str, Any], *, workspace: Path, allowed_change_scope: Sequence[str] = (),
     forbidden_change_scope: Sequence[str] = (".agents/CORE.md",),
     script_policy: str = "balanced", allow_empty_addopts: bool = False,
+    readonly_roots: Sequence[Path] = (),
 ) -> PermissionDecision:
     """Classify structured tool effects. Only simple, explicit targets can receive a grant."""
     unknown = PermissionDecision("escalate", "Effect requires review")
@@ -912,6 +913,21 @@ def evaluate_acp_permission(
     if any(label != kind for label in labels):
         return unknown
     root = workspace.resolve()
+    home_resolved = Path.home().resolve()
+    resolved_ro_roots: list[tuple[Path, str]] = []
+    for ro_item in readonly_roots:
+        try:
+            ro_raw = str(ro_item)
+            if os.name == "nt" and ro_raw.startswith(("\\\\?\\", "\\\\.\\")):
+                continue
+            ro_res = Path(ro_item).resolve()
+            if not ro_res.is_dir() or ro_res == ro_res.parent or ro_res == home_resolved:
+                continue
+            ro_real = os.path.realpath(ro_res)
+            if (ro_res, ro_real) not in resolved_ro_roots:
+                resolved_ro_roots.append((ro_res, ro_real))
+        except (ValueError, OSError, RuntimeError):
+            continue
 
     def in_scope(relative: str, scope: Sequence[str]) -> bool:
         from fnmatch import fnmatchcase
@@ -943,6 +959,33 @@ def evaluate_acp_permission(
         if in_scope(rel, forbidden_change_scope):
             return "", PermissionDecision("reject_once", "Forbidden scope")
         return rel, None
+
+    def validate_readonly_path(value: str, base: Path = root) -> tuple[str, bool, PermissionDecision | None]:
+        rel, denied = validate_path(value, base)
+        if denied is None:
+            return rel, True, None
+        if denied.reason != "Outside workspace" or not resolved_ro_roots:
+            return "", False, denied
+        path = value.replace("\\", "/")
+        if os.name == "nt" and path.startswith(("//?/", "//./")):
+            return "", False, PermissionDecision("reject_once", "Invalid path")
+        if ".." in path.split("/"):
+            return "", False, PermissionDecision("reject_once", "Outside workspace")
+        try:
+            resolved = (base / path).resolve()
+            target_real = os.path.realpath(resolved)
+        except (ValueError, OSError, RuntimeError):
+            return "", False, PermissionDecision("reject_once", "Invalid path")
+        if any(part.lower() in {"tokens.json", "gateway_tokens.json", ".env"} or
+               part.lower().startswith(".env.") for part in resolved.parts):
+            return "", False, PermissionDecision("reject_once", "Protected credential path")
+        for ro_res, ro_real in resolved_ro_roots:
+            if not resolved.is_relative_to(ro_res):
+                continue
+            if not (target_real == ro_real or target_real.startswith(ro_real + os.sep)):
+                continue
+            return resolved.relative_to(ro_res).as_posix(), False, None
+        return "", False, PermissionDecision("reject_once", "Outside workspace")
 
     def validate_temp(value: str, base: Path) -> tuple[str, PermissionDecision | None]:
         # A temporary name is an additional constraint, never an implicit grant.
@@ -985,16 +1028,23 @@ def evaluate_acp_permission(
     locations = tool.get("locations", [])
     if not isinstance(locations, list):
         return unknown
-    location_paths = []
+    command = inputs.get("command")
+    is_readonly_kind = command is None and kind in ("read", "fs/read_text_file", "search", "glob", "grep", "list")
+    location_paths: list[str] = []
+    location_entries: list[tuple[str, bool]] = []
     for location in locations:
         if not isinstance(location, dict) or not isinstance(location.get("path"), str):
             return unknown
-        location_path, denied = validate_path(location["path"])
+        if is_readonly_kind and resolved_ro_roots:
+            location_path, loc_in_ws, denied = validate_readonly_path(location["path"])
+        else:
+            location_path, denied = validate_path(location["path"])
+            loc_in_ws = True
         if denied:
             return denied
         location_paths.append(location_path)
+        location_entries.append((location_path, loc_in_ws))
 
-    command = inputs.get("command")
     if command is not None:
         if isinstance(command, list) and all(isinstance(arg, str) for arg in command):
             tokens = command
@@ -1185,15 +1235,22 @@ def evaluate_acp_permission(
             search_target = "."
         if not isinstance(search_target, str) or not search_target.strip():
             return unknown
-        relative_dir, denied = validate_path(search_target)
+        if resolved_ro_roots:
+            relative_dir, in_ws, denied = validate_readonly_path(search_target)
+        else:
+            relative_dir, denied = validate_path(search_target)
+            in_ws = True
         if denied:
             return denied
-        if location_paths and any(item != relative_dir and not item.startswith(relative_dir + "/") for item in location_paths if relative_dir != "."):
+        if location_entries and any(
+            (loc_in_ws != in_ws) or (relative_dir != "." and item != relative_dir and not item.startswith(relative_dir + "/"))
+            for item, loc_in_ws in location_entries
+        ):
             return unknown
-        return PermissionDecision("allow_once", "Workspace search")
+        return PermissionDecision("allow_once", "Workspace search" if in_ws else "Read-only allowed root search")
 
     raw_path = inputs.get("path")
-    if raw_path is None and kind in ("write", "edit", "fs/write_text_file"):
+    if raw_path is None and kind in ("read", "fs/read_text_file", "write", "edit", "fs/write_text_file"):
         raw_path = inputs.get("file_path") or inputs.get("filePath") or inputs.get("target_file")
     if raw_path is None and kind in ("write", "edit", "fs/write_text_file") and "rawInput" not in tool and location_paths:
         allowed_envelope_keys = {
@@ -1207,12 +1264,18 @@ def evaluate_acp_permission(
         return unknown
     if not isinstance(raw_path, str) or not raw_path:
         return unknown
-    relative, denied = validate_path(raw_path)
+    if kind in ("read", "fs/read_text_file") and resolved_ro_roots:
+        relative, in_ws, denied = validate_readonly_path(raw_path)
+    else:
+        relative, denied = validate_path(raw_path)
+        in_ws = True
     if denied:
         return denied
-    if any(item != relative for item in location_paths):
+    if any(item != relative or loc_in_ws != in_ws for item, loc_in_ws in location_entries):
         return unknown
     allowed_io_keys = {"kind", "operation", "method", "path", "content", "line", "limit"}
+    if kind in ("read", "fs/read_text_file"):
+        allowed_io_keys = allowed_io_keys | {"file_path", "filePath", "target_file", "offset"}
     if kind in ("write", "edit", "fs/write_text_file"):
         allowed_io_keys = allowed_io_keys | {
             "file_path", "filePath", "target_file",
@@ -1225,8 +1288,8 @@ def evaluate_acp_permission(
     if set(inputs) - allowed_io_keys:
         return unknown
     if kind in ("read", "fs/read_text_file") and relative != ".":
-        return PermissionDecision("allow_once", "Workspace read")
-    if kind in ("write", "edit", "fs/write_text_file") and relative != "." and in_scope(relative, allowed_change_scope):
+        return PermissionDecision("allow_once", "Workspace read" if in_ws else "Read-only allowed root")
+    if kind in ("write", "edit", "fs/write_text_file") and in_ws and relative != "." and in_scope(relative, allowed_change_scope):
         return PermissionDecision("allow_once", "Scoped write")
     return unknown
 
