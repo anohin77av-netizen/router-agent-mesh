@@ -229,3 +229,90 @@ def test_linked_worktree_stat_cache_refresh_allowed_real_staged_denied(tmp_path:
         error=None,
     )
     assert res is not None and res.acceptance_state == "ACCEPTED"
+
+
+def test_volatile_tool_caches_excluded_other_data_files_guarded(tmp_path: Path) -> None:
+    from agent_mesh.hooks.readonly_manifest import snapshot
+
+    repo = _init_repo(tmp_path, dirty=False)
+    data_dir = repo / "data"
+    data_dir.mkdir()
+    (data_dir / "code_index.db").write_bytes(b"v1")
+    (data_dir / "code_index.db-wal").write_bytes(b"wal1")
+    (data_dir / "code_index.db-shm").write_bytes(b"shm1")
+    (data_dir / "code_index.db-journal").write_bytes(b"j1")
+    (data_dir / "other.db").write_bytes(b"keep")
+    ruff_dir = repo / ".ruff_cache" / "0.15"
+    ruff_dir.mkdir(parents=True)
+    (ruff_dir / "abc").write_text("1", encoding="utf-8")
+
+    before = snapshot(str(repo))
+    assert before is not None and before[1] == "manifest-v1"
+
+    # Mutating semantic index SQLite files and .ruff_cache must not break read-only snapshot.
+    (data_dir / "code_index.db").write_bytes(b"v2-longer")
+    (data_dir / "code_index.db-wal").unlink()
+    (ruff_dir / "xyz").write_text("2", encoding="utf-8")
+    assert snapshot(str(repo)) == before
+
+    # Other files under data/ remain strictly hashed.
+    (data_dir / "other.db").write_bytes(b"tampered")
+    assert snapshot(str(repo)) != before
+
+
+def test_extract_task_failure_detail_surfaces_readonly_worktree_guard_over_pass() -> None:
+    from agent_mesh.router_bus_mcp import _extract_task_failure_detail
+
+    reason = "Worktree changed during READ_ONLY call code.tests.run (author unknown): foo.py"
+    failure_data = {
+        "error_cause": "verification_rejected:REJECTED_VERIFICATION",
+        "tool_result": {
+            "status": "success",
+            "verification_result": {"gate_outcome": "PASS", "disposition": "PASS"},
+        },
+        "wp1_contract": {
+            "shadow_diff": {
+                "anomaly_filter": {
+                    "verdict": "FAIL",
+                    "policy_denied": True,
+                    "checks": [
+                        {
+                            "gate": "readonly_worktree_guard",
+                            "verdict": "FAIL",
+                            "reasons": [reason],
+                        }
+                    ],
+                    "reasons": [reason],
+                }
+            }
+        },
+    }
+    code, msg = _extract_task_failure_detail(failure_data, "failed")
+    assert code == "READONLY_WORKTREE_GUARD"
+    assert "Worktree changed during READ_ONLY call" in msg
+    assert "foo.py" in msg
+
+
+def test_extract_task_failure_detail_preserves_inner_reject() -> None:
+    from agent_mesh.router_bus_mcp import _extract_task_failure_detail
+
+    failure_data = {
+        "error_cause": "verification_rejected:REJECTED_VERIFICATION",
+        "tool_result": {
+            "status": "failed",
+            "verification_result": {"gate_outcome": "REJECT", "disposition": "FAIL"},
+        },
+        "wp1_contract": {
+            "shadow_diff": {
+                "anomaly_filter": {
+                    "verdict": "FAIL",
+                    "policy_denied": False,
+                    "checks": [],
+                    "reasons": [],
+                }
+            }
+        },
+    }
+    code, msg = _extract_task_failure_detail(failure_data, "failed")
+    assert code == "REJECT"
+    assert "outcome=REJECT" in msg

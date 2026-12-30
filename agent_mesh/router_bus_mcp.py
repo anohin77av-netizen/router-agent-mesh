@@ -361,6 +361,45 @@ def _extract_task_failure_detail(failure_data: Mapping[str, Any], state: Any) ->
     tool_res = _nested_tool_result(failure_data)
     vr = tool_res.get("verification_result") if isinstance(tool_res, Mapping) else None
     vr_map = vr if isinstance(vr, Mapping) else {}
+    inner_outcome = _first_nonempty_str(vr_map.get("gate_outcome"))
+
+    # Surface outer guard/anomaly_filter rejections so an inner PASS never masks them.
+    wp1 = failure_data.get("wp1_contract")
+    shadow_diff = wp1.get("shadow_diff") if isinstance(wp1, Mapping) else None
+    af = shadow_diff.get("anomaly_filter") if isinstance(shadow_diff, Mapping) else None
+    if isinstance(af, Mapping) and af.get("verdict") in ("FAIL", "INCOMPLETE", "STALE"):
+        raw_checks = af.get("checks")
+        af_checks = [
+            c for c in (raw_checks if isinstance(raw_checks, (list, tuple)) else ())
+            if isinstance(c, Mapping) and c.get("verdict") in ("FAIL", "INCOMPLETE")
+        ]
+        af_gate = _first_nonempty_str(*(c.get("gate") for c in af_checks))
+        af_reasons = af.get("reasons")
+        top_reasons = (r for r in (af_reasons if isinstance(af_reasons, (list, tuple)) else ()) if isinstance(r, str))
+        check_reasons = (
+            r for c in af_checks
+            for r in (c.get("reasons") if isinstance(c.get("reasons"), (list, tuple)) else ())
+            if isinstance(r, str)
+        )
+        af_reason = _first_nonempty_str(*top_reasons, *check_reasons)
+        policy_denied = bool(af.get("policy_denied"))
+        guard_override = (
+            af_gate == "readonly_worktree_guard"
+            or (policy_denied and inner_outcome in ("", "PASS"))
+            or (bool(af_reason) and inner_outcome == "PASS")
+        )
+        if guard_override:
+            if af_gate == "readonly_worktree_guard":
+                code_str = "READONLY_WORKTREE_GUARD"
+            elif policy_denied:
+                code_str = "ANOMALY_FILTER_POLICY_DENIED"
+            else:
+                code_str = "ANOMALY_FILTER_FAILED"
+            if af_reason:
+                msg = af_reason if (not af_gate or af_gate in af_reason) else f"gate={af_gate}: {af_reason}"
+            else:
+                msg = f"gate={af_gate or 'anomaly_filter'} rejected task"
+            return one_line(code_str, 128), one_line(msg, 400)
 
     code_str = _first_nonempty_str(
         failure_data.get("error_code"),

@@ -31,6 +31,8 @@ _DEPENDENCY_DIRS = frozenset({"node_modules", ".venv", "venv", "__pypackages__"}
 MAX_DEPENDENCY_HASH_BYTES = 64 * 1024 * 1024
 # The router spills oversized tool answers here itself (TTL 30 min), also during read-only calls.
 _ANSWER_SPILL_RE = re.compile(r"scratch/artifacts/[0-9a-f]{32}(?:\.meta)?\.json")
+# Router semantic index SQLite files updated during read-only `sem:` searches.
+_SEMANTIC_INDEX_RE = re.compile(r"data/code_index\.db(?:-(?:wal|shm|journal))?")
 
 
 _INDEX_EXTENSIONS = frozenset({b"TREE", b"REUC", b"link", b"UNTR", b"FSMN", b"EOIE", b"IEOT", b"sdir"})
@@ -164,6 +166,23 @@ def _is_answer_spill(entry: os.DirEntry[str], rel: str) -> bool:
     return stat.S_ISREG(info.st_mode) and not _is_link_or_reparse_stat(info)
 
 
+def _is_volatile_tool_cache(entry: os.DirEntry[str], rel: str) -> bool:
+    """Exclude router-owned volatile read-only caches while keeping links/reparse points guarded."""
+    if rel == ".ruff_cache":
+        try:
+            info = Path(entry.path).lstat()
+        except FileNotFoundError:
+            return True
+        return stat.S_ISDIR(info.st_mode) and not _is_link_or_reparse_stat(info)
+    if _SEMANTIC_INDEX_RE.fullmatch(rel) is not None:
+        try:
+            info = Path(entry.path).lstat()
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(info.st_mode) and not _is_link_or_reparse_stat(info)
+    return False
+
+
 def _read_checked(path: Path, info: os.stat_result) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NONBLOCK", 0)
@@ -274,7 +293,7 @@ def snapshot(worktree_path: str) -> Snapshot | None:
                                 and not stat.S_ISLNK(entry_info.st_mode)
                             ):
                                 continue
-                        if _is_answer_spill(entry, child_rel):
+                        if _is_answer_spill(entry, child_rel) or _is_volatile_tool_cache(entry, child_rel):
                             continue
                         if len(stack) + len(rows) >= MAX_ENTRIES or time.monotonic() >= end:
                             return None
