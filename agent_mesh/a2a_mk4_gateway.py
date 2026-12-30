@@ -148,6 +148,7 @@ class MK4A2AGateway(SkillsExecutionMixin, AcpDispatchMixin, JsonRpcRouterMixin):
         test_runner_dispatch: Any = None,
         test_tree_observer: Any = None,
         test_backend_requires_attestation: bool = False,
+        test_receipt_verifier: Any = None,
         contract_hook: Any = None,
         acp_dispatcher: Any = None,
         acp_dispatcher_factory: Callable[[], Any] | None = None,
@@ -170,6 +171,7 @@ class MK4A2AGateway(SkillsExecutionMixin, AcpDispatchMixin, JsonRpcRouterMixin):
         self.test_runner_dispatch = test_runner_dispatch
         self.test_tree_observer = test_tree_observer
         self.test_backend_requires_attestation = test_backend_requires_attestation
+        self.test_receipt_verifier = test_receipt_verifier
         self.contract_hook = contract_hook
         self.supervisor = supervisor
         self.repo_root = repo_root.resolve()

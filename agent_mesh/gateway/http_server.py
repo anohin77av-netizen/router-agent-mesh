@@ -247,6 +247,7 @@ def create_a2a_http_server(
     include_kompas_pipe: bool = False,
     test_runner_dispatch: Any = None,
     test_tree_observer: Any = None,
+    test_receipt_verifier: Any = None,
     contract_hook: Any = None,
     modular_mcp_tools: bool | None = None,
     enforce_all_catalog: bool = False,
@@ -434,11 +435,20 @@ def create_a2a_http_server(
 
         test_runner_dispatch = partial(dispatch_router_test, token_provider=shared_token_provider)
         test_tree_observer = observe_router_test_workspace
+        if test_receipt_verifier is None:
+            try:
+                from router_mesh_extensions.receipts import verify_test_receipt
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"router_mesh_extensions", "router_mesh_extensions.receipts"}:
+                    raise
+            else:
+                test_receipt_verifier = verify_test_receipt
     gateway = _gateway_cls()(supervisor, repo_root=context.workspace,
                            token_registry=token_registry, state_dir=context.state_dir,
                            task_service=context.task_service, allow_custom_argv=allow_custom_argv,
                            test_runner_dispatch=test_runner_dispatch, test_tree_observer=test_tree_observer,
-                           test_backend_requires_attestation=use_shared_router,
+                           test_backend_requires_attestation=use_shared_router or test_receipt_verifier is not None,
+                           test_receipt_verifier=test_receipt_verifier,
                            contract_hook=contract_hook)
     registry = AppRegistry(context)
     board = CodexMessageBoard(storage_path=context.state_dir / "message_board.sqlite3")

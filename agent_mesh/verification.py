@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 _Dispatch = Callable[[str, dict[str, str]], Awaitable[str | Mapping[str, object]]]
@@ -76,6 +76,11 @@ class WorktreeLease:
             if self._mem_lock is not None:
                 self._mem_lock.release()
                 self._mem_lock = None
+
+
+def relative_test_path(path: str) -> bool:
+    # Validate both syntaxes before creating a worktree, including on POSIX.
+    return all(not p.anchor and ".." not in p.parts for p in (Path(path), PureWindowsPath(path)))
 
 
 def _resolve_selector(workspace: Path, path: str) -> tuple[Path, str]:

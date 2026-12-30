@@ -12,6 +12,11 @@ _LOCK = threading.Lock()
 _INDEX = OrderedDict()
 _BUDGET = 16 * 1024**2
 _TTL = 1800
+_PAGE_BYTES = 4096
+
+
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
 def remember(task_id, rows):
@@ -20,6 +25,11 @@ def remember(task_id, rows):
     size = sum(64 + 4 * len(x) for x in ids)
     ref = {"total": len(rows), "fetch": "artifact"}
     if not task_id or not ids or size > _BUDGET or len(ids) != len(rows):
+        return ref
+    # Reserve the complete response envelope, including worst-case offsets.
+    overhead = _size({"task_id": task_id, "total": len(ids), "offset": len(ids),
+                      "test_ids": [], "next_offset": max(len(ids), 1000)})
+    if any(overhead + _size(value) > _PAGE_BYTES for value in ids):
         return ref
     token = secrets.token_hex(16)
     with _LOCK:
@@ -56,10 +66,12 @@ def page(task_id, task, offset):
             ids = item[2]
             if offset >= len(ids):
                 raise ValueError("Invalid failure_offset")
-            end, used = offset, 0
+            end = offset
+            used = _size({"task_id": task_id, "total": len(ids), "offset": offset,
+                          "test_ids": [], "next_offset": max(len(ids), 1000)})
             for value in ids[offset:offset + 64]:
-                used += len(json.dumps(value, ensure_ascii=False).encode()) + 1
-                if used > 4096 and end != offset:
+                used += _size(value) + (2 if end != offset else 0)
+                if used > _PAGE_BYTES:
                     break
                 end += 1
             return {"task_id": task_id, "total": len(ids), "offset": offset, "test_ids": list(ids[offset:end]),

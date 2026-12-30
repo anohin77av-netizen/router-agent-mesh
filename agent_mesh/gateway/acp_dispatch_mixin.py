@@ -786,6 +786,7 @@ class AcpDispatchMixin:
                                     dispatch=dispatch,
                                     observe_tree=self.test_tree_observer,
                                     require_attestation=bool(getattr(self, "test_backend_requires_attestation", False)),
+                                    verify_receipt_fn=getattr(self, "test_receipt_verifier", None),
                                     expected_request_id=req_id,
                                     lease_held=True,
                                     lease_id=lease.lease_id,

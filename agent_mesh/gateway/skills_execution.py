@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from agent_mesh.events import EventProvenance
-from agent_mesh.verification import WorktreeLease, WorktreeLeaseBusyError, verify_tests
+from agent_mesh.verification import WorktreeLease, WorktreeLeaseBusyError, relative_test_path, verify_tests
 from agent_mesh.qwen_serve_supervisor import (
     QwenTransportError,
 )
@@ -270,8 +270,7 @@ class SkillsExecutionMixin:
                 or (verification.get("filter") is not None and not isinstance(verification["filter"], str))
             ):
                 raise QwenTransportError("verification requires a test path and optional filter")
-            selector = Path(verification["path"])
-            if selector.is_absolute() or selector.drive or selector.root or selector.anchor or ".." in selector.parts:
+            if not relative_test_path(verification["path"]):
                 raise QwenTransportError("verification path must be relative to the assigned worktree")
             if assigned_task_id and payload.get("task_id") not in (None, assigned_task_id):
                 raise QwenTransportError("verification must use the task assigned by Mesh")
@@ -350,6 +349,7 @@ class SkillsExecutionMixin:
                             dispatch=dispatch,
                             observe_tree=self.test_tree_observer,
                             require_attestation=bool(getattr(self, "test_backend_requires_attestation", False)),
+                            verify_receipt_fn=getattr(self, "test_receipt_verifier", None),
                             expected_request_id=req_id,
                             lease_held=True,
                             lease_id=lease.lease_id,
