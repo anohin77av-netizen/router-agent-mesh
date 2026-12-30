@@ -74,17 +74,24 @@ def trusted_python_paths() -> tuple[str, ...]:
     out: list[str] = []
     seen: set[str] = set()
     for cand in candidates:
+        if not cand.is_absolute():
+            continue
+        forms: list[Path] = [cand]
         try:
-            resolved = cand.resolve()
+            forms.append(cand.resolve())
         except (OSError, RuntimeError, ValueError):
-            continue
-        if not resolved.is_file():
-            continue
-        text = str(resolved)
-        key = text.casefold() if os.name == "nt" else text
-        if key not in seen:
-            seen.add(key)
-            out.append(text)
+            pass
+        for form in forms:
+            try:
+                if not form.is_file():
+                    continue
+            except OSError:
+                continue
+            text = os.path.normpath(str(form))
+            key = text.casefold() if os.name == "nt" else text
+            if key not in seen:
+                seen.add(key)
+                out.append(text)
     return tuple(out)
 
 
@@ -111,18 +118,12 @@ def is_trusted_python_head(raw: str) -> bool:
         return False
     try:
         candidate = Path(cleaned)
-        if not candidate.is_absolute() or candidate.is_symlink():
+        if not candidate.is_absolute() or not candidate.is_file():
             return False
-        normalized = os.path.normpath(str(candidate))
-        resolved = candidate.resolve()
     except (OSError, RuntimeError, ValueError):
         return False
-    if not resolved.is_file():
-        return False
+    normalized = os.path.normpath(str(candidate))
     norm_key = normalized.casefold() if os.name == "nt" else normalized
-    resolved_key = str(resolved).casefold() if os.name == "nt" else str(resolved)
-    if norm_key != resolved_key:
-        return False
     for trusted in trusted_python_paths():
         trusted_key = trusted.casefold() if os.name == "nt" else trusted
         if norm_key == trusted_key:

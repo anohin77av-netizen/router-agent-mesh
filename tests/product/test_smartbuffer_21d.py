@@ -404,3 +404,52 @@ def test_real_codex_live_double_quoted_escaped_pwsh(tmp_path):
             script_policy="smart",
         )
         assert res_bad.action != "allow_once", bad_cmd
+
+
+def test_host_symlink_sys_executable_allowed_but_other_symlink_rejected(tmp_path, monkeypatch):
+    from agent_mesh import ps_containment as pc
+
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    host_link = tmp_path / "host_python_link"
+    evil_link = tmp_path / "evil_python_link"
+    use_real_symlinks = False
+    try:
+        host_link.symlink_to(sys.executable)
+        evil_link.symlink_to(sys.executable)
+        use_real_symlinks = True
+    except OSError:
+        # Windows without Developer Mode / SeCreateSymbolicLinkPrivilege: simulate symlink via real files.
+        host_link.write_bytes(b"")
+        evil_link.write_bytes(b"")
+
+    monkeypatch.setattr(pc.sys, "executable", str(host_link))
+    assert pc.is_trusted_python_head(str(host_link)) is True
+    assert pc.is_trusted_python_head(str(evil_link)) is False
+
+    res_ok = evaluate_acp_permission(
+        {
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": {"command": f'"{host_link}" -m pytest -q tests/test_a.py', "cwd": str(tmp_path)},
+            }
+        },
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res_ok.action == "allow_once"
+
+    res_evil = evaluate_acp_permission(
+        {
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": {"command": f'"{evil_link}" -m pytest -q tests/test_a.py', "cwd": str(tmp_path)},
+            }
+        },
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res_evil.action != "allow_once"
+    if use_real_symlinks:
+        assert host_link.is_symlink() and evil_link.is_symlink()
