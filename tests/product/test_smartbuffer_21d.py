@@ -227,3 +227,180 @@ def test_bad_deadline_cancels_without_creating_review(tmp_path, timeout):
 def test_repeated_directory_arguments_require_review(tmp_path):
     script = "New-Item -ItemType Directory -Path scratch/one -Path scratch/two"
     assert decide(tmp_path, script, ("*",)) != "allow_once"
+
+
+def test_real_qwen_direct_sys_executable_pytest_and_ruff_allowed(tmp_path):
+    (tmp_path / "tests" / "sub").mkdir(parents=True)
+    for cmd in (
+        f'"{sys.executable}" -m pytest -q --tb=short tests/test_a.py tests/sub/test_b.py',
+        f'"{sys.executable}" -m ruff check tests/test_a.py',
+    ):
+        res = evaluate_acp_permission(
+            {
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": {"command": cmd, "directory": str(tmp_path)},
+                }
+            },
+            workspace=tmp_path,
+            allowed_change_scope=("*",),
+            script_policy="smart",
+        )
+        assert res.action == "allow_once", cmd
+        assert res.reason == "Targeted check"
+
+
+def test_real_codex_pwsh_trusted_python_and_pwd_temp_allowed(tmp_path):
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    script = f'$env:TEMP=$env:TMP=$PWD.Path; & "{sys.executable}" -m pytest -q --tb=short tests/test_a.py'
+    res = evaluate_acp_permission(
+        request(script, cwd=str(tmp_path)),
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res.action == "allow_once"
+    assert res.reason == "Safe worktree verification script"
+
+    if pb._find_powershell_binary() is not None:
+        script_pipe = (
+            f'$env:TEMP=$env:TMP=$PWD.Path; & "{sys.executable}" -m pytest -q --tb=short tests/test_a.py '
+            "2>&1 | Select-Object -First 20"
+        )
+        res_pipe = evaluate_acp_permission(
+            request(script_pipe, cwd=str(tmp_path)),
+            workspace=tmp_path,
+            allowed_change_scope=("*",),
+            script_policy="smart",
+        )
+        assert res_pipe.action == "allow_once"
+
+
+def test_real_codex_pwsh_with_env_path_escalates_not_outside_workspace(tmp_path):
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    cmd = (
+        '"C:\\Program Files (x86)\\PowerShell\\7\\pwsh.exe" -Command '
+        '\'$env:TEMP=$env:TMP=$PWD.Path; '
+        "$env:PATH='C:\\Program Files\\Python312;C:\\Windows\\System32;C:\\Windows'; "
+        f'& "{sys.executable}" -m pytest -q --tb=short tests/test_a.py\''
+    )
+    res = evaluate_acp_permission(
+        {"toolCall": {"kind": "execute", "rawInput": {"command": cmd, "cwd": str(tmp_path)}}},
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res.action == "escalate"
+    assert res.reason != "Outside workspace"
+
+
+@pytest.mark.parametrize("cmd", [
+    '"C:\\evil\\python.exe" -m pytest -q tests/test_a.py',
+    'py -m pytest -q tests/test_a.py',
+    '"pytest -q tests/test_a.py',
+    f'"{sys.executable}" -m pytest -q "tests/test_a.py',
+    f'"\\\\?\\{sys.executable}" -m pytest -q tests/test_a.py',
+    f'"{sys.executable}." -m pytest -q tests/test_a.py',
+    f'"{sys.executable}" -c "print(1)"',
+    f'"{sys.executable}" -m http.server',
+    "pwsh -NoProfile -Command '& \"C:\\evil\\python.exe\" -m pytest -q tests/test_a.py'",
+    f"pwsh -NoProfile -Command '& \"{sys.executable}\" -m pytest -q tests/test_a.py & calc.exe'",
+    f"cmd /c '& \"{sys.executable}\" -m pytest -q tests/test_a.py'",
+    "pwsh -NoProfile -Command '& $cmd'",
+    "pwsh -NoProfile -Command '& calc.exe'",
+    f"pwsh -NoProfile -Command '$env:TEMP=\"C:/outside\"; & \"{sys.executable}\" -m pytest -q tests/test_a.py'",
+])
+def test_trusted_python_security_negatives_blocked(tmp_path, cmd):
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    res = evaluate_acp_permission(
+        {"toolCall": {"kind": "execute", "rawInput": {"command": cmd, "cwd": str(tmp_path)}}},
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res.action != "allow_once", cmd
+
+
+def test_trusted_python_path_escape_still_rejected(tmp_path):
+    res = evaluate_acp_permission(
+        {
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": {"command": f'"{sys.executable}" -m pytest ../outside.py', "cwd": str(tmp_path)},
+            }
+        },
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res.action == "reject_once"
+    assert res.reason == "Outside workspace"
+
+
+def test_real_qwen_live_timeout_and_risk_metadata(tmp_path):
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    base = {
+        "command": f'"{sys.executable}" -m pytest -q --tb=short tests/test_context_levels.py',
+        "description": "Run pytest smoke test",
+        "directory": str(tmp_path),
+    }
+    res_ok = evaluate_acp_permission(
+        {"toolCall": {"kind": "execute", "rawInput": {**base, "timeout": 300000, "risk": False}}},
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res_ok.action == "allow_once"
+    assert res_ok.reason == "Targeted check"
+
+    res_risk_true = evaluate_acp_permission(
+        {"toolCall": {"kind": "execute", "rawInput": {**base, "timeout": 300000, "risk": True}}},
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res_risk_true.action == "escalate"
+
+    for bad_meta in (
+        {"risk": "false"},
+        {"timeout": -1},
+        {"timeout": True},
+        {"timeout": "fast"},
+    ):
+        res_bad = evaluate_acp_permission(
+            {"toolCall": {"kind": "execute", "rawInput": {**base, **bad_meta}}},
+            workspace=tmp_path,
+            allowed_change_scope=("*",),
+            script_policy="smart",
+        )
+        assert res_bad.action == "reject_once", bad_meta
+
+
+def test_real_codex_live_double_quoted_escaped_pwsh(tmp_path):
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    escaped_exe = sys.executable.replace("\\", "\\\\")
+    cmd = (
+        '"C:\\\\Program Files (x86)\\\\PowerShell\\\\7\\\\pwsh.exe" -NoProfile -Command '
+        f'"& \\"{escaped_exe}\\" -m pytest -q --tb=short tests/test_context_levels.py"'
+    )
+    res = evaluate_acp_permission(
+        {"toolCall": {"kind": "execute", "rawInput": {"command": cmd, "cwd": str(tmp_path)}}},
+        workspace=tmp_path,
+        allowed_change_scope=("*",),
+        script_policy="smart",
+    )
+    assert res.action == "allow_once"
+    assert res.reason == "Safe worktree verification script"
+
+    for bad_cmd in (
+        'pwsh -NoProfile -Command "& \\"C:\\\\evil\\\\python.exe\\" -m pytest -q tests/test_a.py"',
+        'pwsh -NoProfile -Command "Write-Output \\"$(calc.exe)\\""',
+        'pwsh -NoProfile -Command "git status \\" ; calc.exe"',
+    ):
+        res_bad = evaluate_acp_permission(
+            {"toolCall": {"kind": "execute", "rawInput": {"command": bad_cmd, "cwd": str(tmp_path)}}},
+            workspace=tmp_path,
+            allowed_change_scope=("*",),
+            script_policy="smart",
+        )
+        assert res_bad.action != "allow_once", bad_cmd

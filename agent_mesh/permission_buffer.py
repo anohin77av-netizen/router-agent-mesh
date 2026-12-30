@@ -18,7 +18,7 @@ from __future__ import annotations
 import atexit
 import base64
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 import hashlib
 import json
@@ -31,7 +31,7 @@ import threading
 import time
 from typing import Any
 
-from .ps_containment import script_view
+from .ps_containment import script_view, trusted_python_paths
 
 # Set/reset by the ACP callback, never populated from request metadata.
 _permission_metrics: ContextVar[dict[str, Any] | None] = ContextVar("permission_metrics", default=None)
@@ -50,7 +50,7 @@ _SAFE_PWSH_ENV_KEYS = (
     "USERPROFILE",
 )
 
-_PWSH_AST_VERIFIER_SCRIPT = r"""
+_PWSH_AST_VERIFIER_TEMPLATE = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -79,6 +79,7 @@ function Get-NormalizedTokens($tokens, [bool]$DropStderrMerge) {
 $heads = @('git','git.exe','python','python.exe','py','pytest','pytest.exe','ruff','ruff.exe','rg','rg.exe',
     'Select-String','Select-Object','Get-ChildItem','Get-Content','Test-Path','Write-Output','New-Item',
     'Measure-Object','Out-File','Tee-Object','Out-String','Get-Location','Get-Item','Remove-Item')
+$trustedPythons = @(__TRUSTED_PYTHONS__)
 $parameters = @{
     'Out-File' = @('FilePath','LiteralPath','Encoding','Append','NoNewline','Force','Width')
     'Tee-Object' = @('FilePath','LiteralPath','Append')
@@ -91,7 +92,15 @@ function Test-CommandTree($tree) {
         param($n)
         if ($n -is [System.Management.Automation.Language.CommandAst]) {
             $head = $n.GetCommandName()
-            if ($n.InvocationOperator -ne 'Unknown' -or $head -notin $heads) { return $true }
+            if ($n.InvocationOperator -eq 'Ampersand') {
+                if ($n.CommandElements.Count -lt 1 -or
+                    $n.CommandElements[0] -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                    $head __NOTIN_OP__ $trustedPythons) { return $true }
+            } elseif ($n.InvocationOperator -eq 'Unknown') {
+                if ($head -notin $heads -and $head __NOTIN_OP__ $trustedPythons) { return $true }
+            } else {
+                return $true
+            }
             if ($parameters.ContainsKey($head)) {
                 foreach ($el in $n.CommandElements) {
                     if ($el -is [System.Management.Automation.Language.CommandParameterAst] -and
@@ -196,6 +205,20 @@ _REASON_CODE_MAP = {
 }
 
 
+def _build_pwsh_ast_verifier_script(trusted_pythons: Sequence[str] = ()) -> str:
+    """Build the PowerShell AST verifier script with exact trusted Python literals."""
+    items = ",".join("'" + p.replace("'", "''") + "'" for p in trusted_pythons if p)
+    notin_op = "-notin" if os.name == "nt" else "-cnotin"
+    return (
+        _PWSH_AST_VERIFIER_TEMPLATE
+        .replace("__TRUSTED_PYTHONS__", items, 1)
+        .replace("__NOTIN_OP__", notin_op)
+    )
+
+
+_PWSH_AST_VERIFIER_SCRIPT = _build_pwsh_ast_verifier_script()
+
+
 def _strip_outer_quotes(token: str) -> tuple[str, bool]:
     if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
         return token[1:-1], True
@@ -256,7 +279,8 @@ class PsAstCanonicalBuffer:
         binary = _find_powershell_binary()
         if not binary:
             return False, False
-        encoded = base64.b64encode(_PWSH_AST_VERIFIER_SCRIPT.encode("utf-16-le")).decode("ascii")
+        script = _build_pwsh_ast_verifier_script(trusted_python_paths())
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.Popen(

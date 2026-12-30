@@ -44,7 +44,8 @@ from .acp_client import (
     validate_auto_compact_override,
 )
 from .ps_containment import (
-    _foreach_body_contained, _ruff_args_readonly, pytest_override_ok, script_stays_contained, script_view,
+    _foreach_body_contained, _ruff_args_readonly, is_trusted_python_head,
+    pytest_override_ok, script_stays_contained, script_view,
 )
 from .permission_buffer import _permission_metrics, scratch_pipeline_stage_ok, smart_script_view
 from .governance_constants import BLOCKED_NESTED_CLIS
@@ -561,6 +562,31 @@ _PYTEST_VALUE_FLAGS = frozenset({"-k", "-m", "-o", "--basetemp", "--maxfail", "-
 _PYTEST_SIMPLE_FLAGS = frozenset({"-q", "-v", "-vv", "-x", "-s", "-rs", "--co", "--collect-only"})
 
 
+def _unescape_double_quoted_body(body: str) -> str | None:
+    """Safely unescape backslash-escaped quotes/backslashes inside a double-quoted body."""
+    if len(body) < 2 or body[0] != '"' or body[-1] != '"':
+        return None
+    inner = body[1:-1]
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\":
+            if i + 1 < n and inner[i + 1] in ('"', "\\"):
+                out.append(inner[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            return None
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _unwrap_shell_command(command: str) -> tuple[str, bool]:
     """Unwrap pwsh/powershell/cmd -Command '...' wrappers, returning (inner, was_wrapped)."""
     m = _SHELL_WRAPPER_RE.match(command)
@@ -573,7 +599,10 @@ def _unwrap_shell_command(command: str) -> tuple[str, bool]:
         inner = inner.replace("'\\''", "'").replace("''", "'")
         return inner, True
     if len(body) >= 2 and body[0] == body[-1] == '"':
-        return body[1:-1], True
+        unescaped = _unescape_double_quoted_body(body)
+        if unescaped is None:
+            return command, False
+        return unescaped, True
     return body, True
 
 
@@ -747,6 +776,7 @@ def _is_safe_worktree_script(
     effective_base: Path,
     validate_path_fn: Callable[..., tuple[str, PermissionDecision | None]],
     *, allow_empty_addopts: bool = False, allow_scratch_write: bool = False,
+    allow_call_operator: bool = True,
 ) -> tuple[bool, bool]:
     """Check if every statement in a wrapped/multi-line PowerShell script is safe for worktree verification.
 
@@ -786,19 +816,26 @@ def _is_safe_worktree_script(
             toks = re.findall(r"""(?<!\S)(?:"[^"]*"|'[^']*')|\S+""", stage)
             if not toks:
                 return False, False
-            head = toks[0].strip("'\"").lower()
-            if head in {"python", "python.exe"} and len(toks) >= 3 and toks[1] == "-m":
-                mod = toks[2].lower()
+            if allow_call_operator and toks[0] == "&" and len(toks) >= 2 and is_trusted_python_head(toks[1]):
+                head_tok = toks[1]
+                rest = toks[2:]
+            else:
+                head_tok = toks[0]
+                rest = toks[1:]
+            head = head_tok.strip("'\"").lower()
+            if is_trusted_python_head(head_tok) and len(rest) >= 2 and rest[0] == "-m":
+                mod = rest[1].lower()
+                mod_args = rest[2:]
                 if mod == "pytest":
                     uses_pytest = True
-                    if not _pytest_args_ok(toks[3:], effective_base, validate_path_fn,
+                    if not _pytest_args_ok(mod_args, effective_base, validate_path_fn,
                                            allow_empty_addopts=allow_empty_addopts):
                         return False, False
                     continue
-                if mod == "ruff" and len(toks) >= 4 and toks[3].lower() in {"check", "format"}:
-                    if not _ruff_args_readonly(toks[3].lower(), toks[4:]):
+                if mod == "ruff" and len(mod_args) >= 1 and mod_args[0].lower() in {"check", "format"}:
+                    if not _ruff_args_readonly(mod_args[0].lower(), mod_args[1:]):
                         return False, False
-                    for tok in toks[4:]:
+                    for tok in mod_args[1:]:
                         clean = tok.strip("'\"")
                         if clean.startswith("-"):
                             continue
@@ -807,7 +844,7 @@ def _is_safe_worktree_script(
                             return False, False
                     continue
                 if mod in {"py_compile", "compileall"}:
-                    for tok in toks[3:]:
+                    for tok in mod_args:
                         clean = tok.strip("'\"")
                         if clean.startswith("-"):
                             continue
@@ -963,7 +1000,7 @@ def evaluate_acp_permission(
             tokens = command
             command = " ".join(tokens)
         elif isinstance(command, str):
-            tokens = re.findall(r"""(?<!\S)(?:"[A-Za-z0-9_ ()]+"|'[A-Za-z0-9_ ()]+')(?=\s|$)|\S+""", command)
+            tokens = re.findall(r"""(?<!\S)(?:"[^"]*"|'[^']*')|\S+""", command)
         if not isinstance(command, str):
             return unknown
         args = inputs.get("args", [])
@@ -1002,6 +1039,20 @@ def evaluate_acp_permission(
             return PermissionDecision("reject_once", "Invalid is_background flag")
         if "description" in inputs and not isinstance(inputs["description"], str):
             return PermissionDecision("reject_once", "Invalid description metadata")
+        if "timeout" in inputs:
+            timeout_val = inputs["timeout"]
+            if (
+                not isinstance(timeout_val, (int, float))
+                or isinstance(timeout_val, bool)
+                or not math.isfinite(timeout_val)
+                or timeout_val < 0
+            ):
+                return PermissionDecision("reject_once", "Invalid timeout metadata")
+        if "risk" in inputs:
+            if not isinstance(inputs["risk"], bool):
+                return PermissionDecision("reject_once", "Invalid risk flag")
+            if inputs["risk"] is True:
+                return unknown
 
         if (
             allowed_change_scope
@@ -1009,7 +1060,8 @@ def evaluate_acp_permission(
             and kind in (None, "execute", "command", "shell", "terminal/create")
             and not location_paths
             and set(inputs) <= {"command", "args", "kind", "method", "operation",
-                                "description", "directory", "cwd", "is_background"}
+                                "description", "directory", "cwd", "is_background",
+                                "timeout", "risk"}
         ):
             # A comment can only be recognized in an explicit PowerShell script,
             # never in cmd.exe or a command assembled from separate argv fields.
@@ -1025,7 +1077,7 @@ def evaluate_acp_permission(
             )
             is_ps_double = (
                 was_wrapped and not args and isinstance(inputs["command"], str)
-                and re.fullmatch(_ps_prefix_re + r"\"[^\"$`]*\"\s*", command) is not None
+                and re.fullmatch(_ps_prefix_re + r"\"(?:\\[\"\\]|[^\"$`])*\"\s*", command) is not None
             )
             if script_policy not in ("balanced", "strict", "smart", "native"):
                 return PermissionDecision("escalate", "Unknown script policy")
@@ -1052,28 +1104,47 @@ def evaluate_acp_permission(
                 _metrics = _permission_metrics.get()
                 if _metrics is not None:
                     _metrics["ast_verified"] = True
+            is_cmd_wrapper = bool(re.match(r"(?i)^\W*(?:\S*[\\/])?cmd(?:\.exe)?\b", command))
             allow_scratch = script_policy in ("smart", "native")
             safe_script, uses_pytest = _is_safe_worktree_script(
                 view, effective_base, validate_path,
                 allow_empty_addopts=(script_policy in ("balanced", "smart") and allow_empty_addopts is True),
                 allow_scratch_write=allow_scratch,
+                allow_call_operator=not is_cmd_wrapper,
             )
             # The allowlist names the commands; the second gate checks they cannot do more than that.
             # cmd.exe expands %VAR% before the command runs, so its scripts with % go to review.
             if safe_script and script_stays_contained(
                 view, effective_base, validate_path, _split_ps_statements, _split_ps_pipeline,
-                allow_scratch_write=allow_scratch, validate_temp=validate_temp,
-            ) and not ("%" in inner_cmd and re.match(r"(?i)^\W*(?:\S*[\\/])?cmd(?:\.exe)?\b", command)):
+                allow_scratch_write=allow_scratch, allow_call_operator=not is_cmd_wrapper,
+                validate_temp=validate_temp,
+            ) and not ("%" in inner_cmd and is_cmd_wrapper):
                 return PermissionDecision(
                     "allow_once", "Safe worktree verification script", uses_pytest, cacheable=not checked_path,
                 )
 
-        if tokens[:2] == ["python", "-m"]:
+        def _balanced_token(tok: str) -> bool:
+            if not tok:
+                return False
+            if tok[0] in ("'", '"') or tok[-1] in ("'", '"'):
+                return len(tok) >= 2 and tok[0] == tok[-1]
+            return True
+
+        if not all(_balanced_token(t) for t in tokens):
+            return unknown
+        if len(tokens) >= 2 and is_trusted_python_head(tokens[0]) and tokens[1] == "-m":
             tokens = tokens[2:]
-        pytest = tokens[:1] == ["pytest"]
+        pytest = bool(tokens) and tokens[0].strip("'\"").lower() in {"pytest", "pytest.exe"}
+        is_ruff_check = (
+            len(tokens) >= 2
+            and tokens[0].strip("'\"").lower() in {"ruff", "ruff.exe"}
+            and tokens[1].strip("'\"").lower() == "check"
+        )
+        if not pytest and not is_ruff_check:
+            return unknown
         flags = {"-q", "-v", "-x", "-s", "-rs", "--tb=short", "--tb=line", "--tb=no"}
         targets = []
-        args_iter = iter(tokens[1:] if pytest else tokens)
+        args_iter = iter(tokens[1:] if pytest else tokens[2:])
         for token in args_iter:
             if pytest and token in flags:
                 continue
@@ -1082,20 +1153,18 @@ def evaluate_acp_permission(
                 if not re.fullmatch(r"""[A-Za-z0-9_]+|"[A-Za-z0-9_ ()]+"|'[A-Za-z0-9_ ()]+'""", expr):
                     return PermissionDecision("reject_once", "Invalid pytest expression")
                 continue
-            _, denied = validate_path(token.strip("\"'").split("::")[0], effective_base)
+            clean = token.strip("\"'")
+            _, denied = validate_path(clean.split("::")[0], effective_base)
             if denied:
                 return denied
-            targets.append(token)
-        if not pytest:
-            if tokens[:2] != ["ruff", "check"]:
-                return unknown
-            targets = targets[2:]
+            targets.append(clean)
         if (kind in (None, "execute", "command", "shell", "terminal/create")
                 and not location_paths and "\n" not in command and "\r" not in command
-                and targets and all(re.fullmatch(r"[\w./-]+\.py(?:::\w+)*", arg) and not arg.startswith("-")
+                and targets and all(re.fullmatch(r"[\w./\\-]+\.py(?:::\w+)*", arg) and not arg.startswith("-")
                             for arg in targets)
                 and set(inputs) <= {"command", "args", "kind", "method", "operation",
-                                    "description", "directory", "cwd", "is_background"}):
+                                    "description", "directory", "cwd", "is_background",
+                                    "timeout", "risk"}):
             return PermissionDecision("allow_once", "Targeted check", pytest)
         return unknown
 

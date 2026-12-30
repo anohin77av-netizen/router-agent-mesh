@@ -7,9 +7,14 @@ means the request goes to review, as it did before scripts were auto-approved; n
 """
 from __future__ import annotations
 
+import os
 import re
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+
+_BARE_PYTHON_HEADS = frozenset({"python", "python.exe"})
 
 _GUID = "$([guid]::NewGuid())"
 _ENV = r"\$env:(?:TMP|TEMP|PYTHONPATH|PYTHONUTF8|PYTHONDONTWRITEBYTECODE|PYTHONIOENCODING)"
@@ -58,6 +63,73 @@ def _bare(token: str) -> str:
     return token.strip().strip("'\"")
 
 
+def trusted_python_paths() -> tuple[str, ...]:
+    """Return exact canonical paths of the host Python interpreter only."""
+    candidates: list[Path] = []
+    if sys.executable:
+        candidates.append(Path(sys.executable))
+    if sys.base_prefix:
+        exe = "python.exe" if os.name == "nt" else "bin/python3"
+        candidates.append(Path(sys.base_prefix) / exe)
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if not resolved.is_file():
+            continue
+        text = str(resolved)
+        key = text.casefold() if os.name == "nt" else text
+        if key not in seen:
+            seen.add(key)
+            out.append(text)
+    return tuple(out)
+
+
+def is_trusted_python_head(raw: str) -> bool:
+    """Return True only for bare python names or the exact canonical host Python path."""
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    if stripped[0] in ("'", '"') or stripped[-1] in ("'", '"'):
+        if len(stripped) < 2 or stripped[0] != stripped[-1]:
+            return False
+        cleaned = stripped[1:-1]
+    else:
+        cleaned = stripped
+    if not cleaned or "$" in cleaned or "`" in cleaned:
+        return False
+    if cleaned.lower() in _BARE_PYTHON_HEADS:
+        return True
+    unified = cleaned.replace("\\", "/")
+    if unified.startswith(("//?/", "//./")):
+        return False
+    parts = [p for p in unified.split("/") if p]
+    if ".." in parts or (os.name == "nt" and any(p.endswith((" ", ".")) for p in parts)):
+        return False
+    try:
+        candidate = Path(cleaned)
+        if not candidate.is_absolute() or candidate.is_symlink():
+            return False
+        normalized = os.path.normpath(str(candidate))
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not resolved.is_file():
+        return False
+    norm_key = normalized.casefold() if os.name == "nt" else normalized
+    resolved_key = str(resolved).casefold() if os.name == "nt" else str(resolved)
+    if norm_key != resolved_key:
+        return False
+    for trusted in trusted_python_paths():
+        trusted_key = trusted.casefold() if os.name == "nt" else trusted
+        if norm_key == trusted_key:
+            return True
+    return False
+
+
 def _is_safe_temp_target(raw: str) -> bool:
     cleaned = _bare(raw).replace("\\", "/")
     if not cleaned or ".." in cleaned.split("/"):
@@ -102,23 +174,39 @@ def _stage_ok(
     variables: set[str],
     *,
     allow_scratch_write: bool = False,
+    allow_call_operator: bool = True,
     validate_temp: PathCheck,
 ) -> bool:
+    tokens = _TOKEN_RE.findall(stage)
+    if not tokens:
+        return False
+    is_trusted_call = (
+        allow_call_operator
+        and len(tokens) >= 2
+        and tokens[0] == "&"
+        and not re.search(r"[$`]", tokens[1])
+        and is_trusted_python_head(tokens[1])
+    )
     without_literals = _LITERAL_RE.sub(" ", stage)
+    check_without = re.sub(r"^\s*&", " ", without_literals, count=1) if is_trusted_call else without_literals
     # What is left must have no way to run, redirect, group, or interpolate inside double quotes.
     # Single-quoted '...' and $-free "..." literals were already stripped above.
-    if re.search(r'[&`<>{}()@"]|\$\(', without_literals):
+    if re.search(r'[&`<>{}()@"]|\$\(', check_without):
         return False
     allowed_vars = variables | {"_", "null", "true", "false"}
-    for raw_tok in without_literals.split():
+    for raw_tok in check_without.split():
         if "$" in raw_tok:
             match = re.fullmatch(r"\$(\w+)(?:\[\d+\])?", raw_tok)
             if not match or match.group(1).lower() not in allowed_vars:
                 return False
-    tokens = _TOKEN_RE.findall(stage)
-    if not tokens:
-        return False
-    head = _bare(tokens[0]).lower()
+    if is_trusted_call:
+        head_raw = _bare(tokens[1])
+        args = tokens[2:]
+    else:
+        head_raw = _bare(tokens[0])
+        args = tokens[1:]
+    head = head_raw.lower()
+    is_python = is_trusted_python_head(head_raw)
     if head in {"out-string", "out-file", "tee-object"}:
         from .permission_buffer import scratch_pipeline_stage_ok
 
@@ -130,7 +218,6 @@ def _stage_ok(
             allow_scratch_write=allow_scratch_write,
         )
         return scratch_ok is True
-    args = tokens[1:]
     words = [_bare(a).lower() for a in args]
     if head == "git":
         if any(
@@ -145,10 +232,10 @@ def _stage_ok(
         return False
     if head == "ruff" and (not words or not _ruff_args_readonly(words[0], args[1:])):
         return False
-    if head in {"python", "python.exe"} and words[:2] == ["-m", "ruff"]:
+    if is_python and words[:2] == ["-m", "ruff"]:
         if len(words) < 3 or not _ruff_args_readonly(words[2], args[3:]):
             return False
-    is_pytest = head == "pytest" or (head in {"python", "python.exe"} and words[:2] == ["-m", "pytest"])
+    is_pytest = head == "pytest" or (is_python and words[:2] == ["-m", "pytest"])
     if head == "new-item":
         # Only one destination. Free positional arguments are not part of this contract.
         it = iter(args)
@@ -309,7 +396,8 @@ def pytest_override_ok(value: str, *, allow_empty_addopts: bool) -> bool:
 def script_stays_contained(
     script: str, base: Any, validate: PathCheck,
     split_statements: Callable[[str], list[str]], split_pipeline: Callable[[str], list[str]],
-    *, allow_scratch_write: bool = False, validate_temp: PathCheck | None = None,
+    *, allow_scratch_write: bool = False, allow_call_operator: bool = True,
+    validate_temp: PathCheck | None = None,
 ) -> bool:
     if validate_temp is None:
         validate_temp = validate
@@ -325,7 +413,13 @@ def script_stays_contained(
             continue
         env = _ENV_ASSIGN_RE.match(text)
         if env:
+            lhs = text[: env.start("value")]
             value = env.group("value").strip()
+            if (
+                value.lower() in {"$pwd.path", "(get-location).path"}
+                and re.fullmatch(r"(?:\$env:(?:TMP|TEMP)\s*=\s*)+", lhs, re.IGNORECASE)
+            ):
+                continue
             if value.startswith('"') and value.endswith('"'):
                 # "src;$env:PYTHONPATH" only reads another allowed variable; check the rest as a literal.
                 value = re.sub(_ENV, "", value, flags=re.IGNORECASE)
@@ -354,7 +448,7 @@ def script_stays_contained(
         stages = split_pipeline(text)
         if not stages or not all(
             _stage_ok(stage, base, validate, variables, allow_scratch_write=allow_scratch_write,
-                      validate_temp=validate_temp)
+                      allow_call_operator=allow_call_operator, validate_temp=validate_temp)
             for stage in stages
         ):
             return False
